@@ -127,6 +127,8 @@ export function expireRequest(paneId: string, requestId?: string): void {
     ? current.get(requestId)
     : Array.from(current.values()).find((item) => item.targetPane === paneId);
   if (!req || req.targetPane !== paneId) return;
+  // Snoozed or left to time out: the human stepped away, so stop reviewing.
+  reviewing = false;
   const t = reqTimers.get(req.id);
   if (t) {
     clearTimeout(t);
@@ -163,6 +165,43 @@ export function clearRequest(paneId: string, requestId?: string): void {
   }
   if (expiredChanged) emitExpired();
   if (changed) emit(paneId);
+  reviewNext('request');
+}
+
+// ---------------------------------------------------------------------------
+// Pill review: once the human opens the queue from a pill, each answer opens
+// the next waiting prompt in the middle of the window, so they don't have to
+// click the pill again for every one. A snooze or a timeout ends it.
+// ---------------------------------------------------------------------------
+let reviewing = false;
+
+function oldest<T>(items: Map<string, T>): T | undefined {
+  return items.values().next().value;
+}
+
+function reviewNext(prefer: 'request' | 'toast'): void {
+  if (!reviewing || current.size > 0 || toasts.size > 0) return;
+  const req = oldest(expired);
+  const toast = oldest(expiredToasts);
+  if (toast && (prefer === 'toast' || !req)) reviveToast(toast.id);
+  else if (req) reviveRequest(req.targetPane, req.id);
+  else reviewing = false;
+}
+
+/** Pill click: open the oldest waiting pane-access prompt and keep going. */
+export function reviewRequests(): void {
+  const req = oldest(expired);
+  if (!req) return;
+  reviewing = true;
+  reviveRequest(req.targetPane, req.id);
+}
+
+/** Pill click: open the oldest waiting create prompt and keep going. */
+export function reviewToasts(): void {
+  const toast = oldest(expiredToasts);
+  if (!toast) return;
+  reviewing = true;
+  reviveToast(toast.id);
 }
 
 /** Keep a pane's approval indicator until all its requests are resolved. */
@@ -264,6 +303,7 @@ export function setToast(req: ToastRequest): void {
 export function expireToast(id: string): void {
   const req = toasts.get(id);
   if (!req) return;
+  reviewing = false;
   const t = toastTimers.get(id);
   if (t) {
     clearTimeout(t);
@@ -290,6 +330,7 @@ export function clearToast(id: string): void {
   }
   if (expiredToasts.delete(id)) emitExpiredToasts();
   if (toasts.delete(id)) emitToasts();
+  reviewNext('toast');
 }
 
 export function subscribeToasts(cb: (reqs: ToastRequest[]) => void): () => void {

@@ -16,8 +16,37 @@ export type ConsentVariant = {
   showDuration: boolean;
 };
 
-/** `here`: the target is the pane the human is in (its tab doesn't flash). */
-export function consentVariant(action?: string, here = false): ConsentVariant {
+/**
+ * Where the target pane is, for the pane-access wording: the pane the human is
+ * in, in a tab that is flashing right now, or neither (the active tab, another
+ * window, or a tab already looked at), where nothing flashes.
+ */
+export type ConsentWhere = 'here' | 'flashing' | 'quiet';
+
+type BellState = {activeUid?: string | null; bellMarkers?: Record<string, boolean | 'seen'>};
+type GroupState = {
+  activeRootGroup?: string | null;
+  termGroups?: Record<string, {uid: string; sessionUid: string | null; parentUid: string | null}>;
+};
+
+/** The same rule the tab bar uses: a background tab flashes while its pane's bell is unseen. */
+export function consentWhere(targetPane: string, ui: BellState, groups: GroupState): ConsentWhere {
+  if (ui.activeUid === targetPane) return 'here';
+  const all = groups.termGroups || {};
+  let group = Object.values(all).find((g) => g.sessionUid === targetPane);
+  if (!group) return 'quiet';
+  for (let hops = 0; group.parentUid && all[group.parentUid] && hops < 64; hops++) group = all[group.parentUid];
+  if (group.uid === groups.activeRootGroup) return 'quiet';
+  return ui.bellMarkers?.[targetPane] === true ? 'flashing' : 'quiet';
+}
+
+const ACCESS_TAIL: Record<ConsentWhere, string> = {
+  here: "— that's the pane you're in. Approving releases the waiting operation.",
+  flashing: '— its tab is flashing 🔔. Approving releases the waiting operation.',
+  quiet: '— approving releases the waiting operation.'
+};
+
+export function consentVariant(action?: string, where: ConsentWhere = 'quiet'): ConsentVariant {
   if (action?.startsWith('message:')) {
     return {
       kind: 'message',
@@ -60,9 +89,7 @@ export function consentVariant(action?: string, here = false): ConsentVariant {
   return {
     kind: 'access',
     verb: ' wants to control ',
-    tail: here
-      ? "— that's the pane you're in. Approving releases the waiting operation."
-      : '— its tab is flashing 🔔. Approving releases the waiting operation.',
+    tail: ACCESS_TAIL[where],
     accessChip: null,
     showDuration: true
   };

@@ -8,11 +8,12 @@ import {
   subscribeExpiredRequests,
   clearRequest,
   expireRequest,
-  reviveRequest,
+  reviewRequests,
   type PermRequest
 } from '../permissions-bus';
 import {onToastLayerAction, setLayerToasts, useToastLayer} from '../toast-layer';
-import {consentSubject, consentTargetName, consentUrl, consentVariant} from '../utils/consent-variant';
+import {consentSubject, consentTargetName, consentUrl, consentVariant, consentWhere} from '../utils/consent-variant';
+import type {ConsentWhere} from '../utils/consent-variant';
 import {refocusTermIfLost} from '../utils/refocus-term';
 import {useSuppressWebPanes} from '../utils/web-pane-suppress';
 
@@ -100,10 +101,9 @@ export default function ConsentModal(): React.ReactElement | null {
   React.useEffect(() => {
     if (!layer) return undefined;
     return onToastLayerAction(({toastId}) => {
-      const first = expiredReqs[0];
-      if (toastId === CONSENT_PILL_ID && first) reviveRequest(first.targetPane, first.id);
+      if (toastId === CONSENT_PILL_ID) reviewRequests();
     });
-  }, [layer, expiredReqs]);
+  }, [layer]);
 
   // Resolve the friendly "where": the recipient agent for messaging, else the
   // target pane's name from the store (see consentTargetName).
@@ -112,19 +112,20 @@ export default function ConsentModal(): React.ReactElement | null {
     const sess = s?.sessions?.sessions?.[req.targetPane];
     return consentTargetName(req, (sess && (sess.shellName || sess.title)) || undefined);
   });
-  // The pane you're in never flashes, so the prompt mustn't say it does.
-  const targetIsHere = useSelector((s: any) => !!req && s?.ui?.activeUid === req.targetPane);
+  // Say the tab is flashing only when the tab bar really flashes it.
+  const where = useSelector(
+    (s: any): ConsentWhere => (req ? consentWhere(req.targetPane, s?.ui || {}, s?.termGroups || {}) : 'quiet')
+  );
 
   // No ACTIVE prompt — but pending (expired/snoozed) requests collapse into a
-  // persistent pill instead of vanishing. Click re-opens the full prompt. The
-  // request also re-opens by itself when the agent re-asks or retries the
-  // gated action (the sidecar re-notifies → setRequest revives it).
+  // persistent pill instead of vanishing. A click opens them one after another
+  // (reviewRequests). The request also re-opens by itself when the agent
+  // re-asks or retries the gated action (the sidecar re-notifies → setRequest).
   if (!req) {
     if (expiredReqs.length === 0 || layer) return null;
-    const first = expiredReqs[0];
     return (
       <div
-        onClick={() => reviveRequest(first.targetPane, first.id)}
+        onClick={reviewRequests}
         title="Click to review"
         className="hy-consent-pill"
         // position stays inline: the web-pane-occluders test counts it per file
@@ -137,7 +138,7 @@ export default function ConsentModal(): React.ReactElement | null {
   }
 
   // Wording + which rows apply (pane access / messaging / mailbox binding).
-  const variant = consentVariant(req.action, targetIsHere);
+  const variant = consentVariant(req.action, where);
   const subject = consentSubject(req);
   const page = consentUrl(req);
 

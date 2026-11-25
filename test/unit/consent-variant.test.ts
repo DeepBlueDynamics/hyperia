@@ -5,7 +5,8 @@ import {
   consentSubject,
   consentTargetName,
   consentUrl,
-  consentVariant
+  consentVariant,
+  consentWhere
 } from '../../lib/utils/consent-variant';
 
 // The consent prompt has three variants keyed off `action`. They share one
@@ -13,7 +14,7 @@ import {
 
 test('pane access: interactive scope + duration rows, flashing-tab tail', (t) => {
   for (const action of [undefined, 'drive', 'cap:audio']) {
-    const v = consentVariant(action);
+    const v = consentVariant(action, 'flashing');
     t.is(v.kind, 'access');
     t.is(v.verb, ' wants to control ');
     t.is(v.accessChip, null);
@@ -23,9 +24,36 @@ test('pane access: interactive scope + duration rows, flashing-tab tail', (t) =>
 });
 
 test("pane access to the pane you're in doesn't claim a flashing tab", (t) => {
-  const v = consentVariant('drive', true);
+  const v = consentVariant('drive', 'here');
   t.is(v.tail, "— that's the pane you're in. Approving releases the waiting operation.");
   t.false(v.tail.includes('flashing'));
+});
+
+test('pane access with nothing flashing makes no flashing claim', (t) => {
+  t.is(consentVariant('drive').tail, '— approving releases the waiting operation.');
+});
+
+// Window with two tabs: tab A (active) holds panes a1, a2; tab B holds b1 in a split.
+const groups = {
+  activeRootGroup: 'A',
+  termGroups: {
+    A: {uid: 'A', sessionUid: null, parentUid: null},
+    ga1: {uid: 'ga1', sessionUid: 'a1', parentUid: 'A'},
+    ga2: {uid: 'ga2', sessionUid: 'a2', parentUid: 'A'},
+    B: {uid: 'B', sessionUid: null, parentUid: null},
+    split: {uid: 'split', sessionUid: null, parentUid: 'B'},
+    gb1: {uid: 'gb1', sessionUid: 'b1', parentUid: 'split'}
+  }
+};
+
+test('consentWhere matches what the tab bar actually shows', (t) => {
+  const ui = {activeUid: 'a1', bellMarkers: {a2: true, b1: true} as Record<string, boolean | 'seen'>};
+  t.is(consentWhere('a1', ui, groups), 'here');
+  t.is(consentWhere('a2', ui, groups), 'quiet', 'the active tab never flashes');
+  t.is(consentWhere('b1', ui, groups), 'flashing', 'a background tab with an unseen bell flashes');
+  t.is(consentWhere('b1', {activeUid: 'a1', bellMarkers: {b1: 'seen'}}, groups), 'quiet', 'already looked at');
+  t.is(consentWhere('b1', {activeUid: 'a1', bellMarkers: {}}, groups), 'quiet', 'no bell');
+  t.is(consentWhere('elsewhere', ui, groups), 'quiet', 'pane in another window');
 });
 
 test('messaging: fixed "This recipient" chip, keeps the For row, delivery tail', (t) => {

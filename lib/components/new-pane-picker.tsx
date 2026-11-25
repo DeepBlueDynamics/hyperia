@@ -980,7 +980,8 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
       const total = ws.panes + ws.webPanes;
       return {
         key: ws.name,
-        label: ws.name + (total ? `  ·  ${total}▢` : ''),
+        // Words, not a "▢" glyph: in the list it read as a broken emoji.
+        label: ws.name + (total ? `  ·  ${total} ${total === 1 ? 'pane' : 'panes'}` : ''),
         iconClass: 'ti ti-bookmark',
         iconStyle: {color: 'var(--info-text)'},
         onSelect: () => this.restoreSession(ws.name),

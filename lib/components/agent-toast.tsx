@@ -1,7 +1,7 @@
 import {ipcRenderer} from 'electron';
 import React from 'react';
 
-import {subscribeToasts, subscribeExpiredToasts, reviveToast, clearToast, type ToastRequest} from '../permissions-bus';
+import {subscribeToasts, subscribeExpiredToasts, reviewToasts, clearToast, type ToastRequest} from '../permissions-bus';
 import {onToastLayerAction, setLayerToasts, useToastLayer} from '../toast-layer';
 import type {ToastLayerItem} from '../toast-layer';
 
@@ -130,13 +130,13 @@ export default function AgentToast(): React.ReactElement | null {
     if (!layer) return undefined;
     return onToastLayerAction(({toastId, buttonId}) => {
       if (toastId === AGENT_PILL_ID) {
-        if (expired[0]) reviveToast(expired[0].id);
+        reviewToasts();
         return;
       }
       const body = DECISIONS[buttonId];
       if (body && reqs.some((r) => r.id === toastId)) respond(toastId, body);
     });
-  }, [layer, reqs, expired]);
+  }, [layer, reqs]);
 
   if (layer) return null;
 
@@ -146,10 +146,9 @@ export default function AgentToast(): React.ReactElement | null {
     // sidecar-side, and the agent is still waiting on it. Click to re-open.
     // Parked below the consent pill's spot so the two never overlap.
     if (!expired.length) return null;
-    const first = expired[0];
     return (
       <div
-        onClick={() => reviveToast(first.id)}
+        onClick={reviewToasts}
         title="Click to review"
         className="hy-toast-agent-pill"
         // position stays inline: the web-pane-occluders test counts it per file
