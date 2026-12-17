@@ -282,9 +282,8 @@ pub fn spawn(bridge: Bridge) {
     });
 }
 
-/// Use a sign: the pane it names, after giving that pane a fresh sign.
-/// Spend a heard sign: returns (pane, the sign as issued) and gives the pane a new one.
-pub fn consume(sign: &str) -> Option<(String, String)> {
+/// Spend a heard sign: returns (pane, the sign as issued, the fresh rotated sign).
+pub fn consume(sign: &str) -> Option<(String, String, String)> {
     let want = normalize(sign);
     if want.split(' ').count() != 2 {
         return None;
@@ -298,10 +297,10 @@ pub fn consume(sign: &str) -> Option<(String, String)> {
         }
         let taken: HashSet<String> = s.signs.values().map(|v| normalize(v)).collect();
         let fresh = new_sign(&taken, &s.recent);
-        s.signs.insert(uid.clone(), fresh);
+        s.signs.insert(uid.clone(), fresh.clone());
         s.rotated = Some((uid.clone(), now_ms()));
         s.heard_at = Some(Instant::now());
-        Some((uid, old))
+        Some((uid, old, fresh))
     })
 }
 
@@ -345,28 +344,41 @@ pub struct DeliverReq {
     #[serde(default)]
     subject: String,
     body: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
-/// POST /api/radio/deliver {callsign, subject, body} — hertz-radio only. Mails
-/// the pane holding that sign (normal consent rules apply) and rotates the sign.
+/// POST /api/radio/deliver {callsign, subject, body, idempotency_key?} — hertz-radio only.
+/// Mails the pane holding that sign (normal consent rules apply), rotates the sign,
+/// and returns the retained operation payload enriched with `callsign`, `next_callsign`, and `pane`.
 pub async fn deliver(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<DeliverReq>) -> Response {
     if !is_radio_agent(&state, &headers).await {
         return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "only the radio agent can deliver by call sign"}))).into_response();
     }
-    let Some((pane, sign)) = consume(&req.callsign) else {
+    let Some((pane, sign, next_sign)) = consume(&req.callsign) else {
         return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "no pane holds that call sign (it may have rotated)"}))).into_response();
     };
     push(&state.bridge, false).await;
     let send = crate::messaging::SendRequest {
         window: None,
         tab: None,
-        pane: Some(pane),
+        pane: Some(pane.clone()),
         to_label: None,
         subject: req.subject,
         body: addressed_body(&sign, &req.body),
-        idempotency_key: None,
+        idempotency_key: req.idempotency_key,
     };
-    crate::delivery_service::send_mail(State(state), headers, Json(send)).await.into_response()
+    match crate::delivery_service::send_mail(State(state), headers, Json(send)).await {
+        Ok((status, Json(mut body))) => {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("callsign".into(), json!(sign));
+                obj.insert("next_callsign".into(), json!(next_sign));
+                obj.insert("pane".into(), json!(pane));
+            }
+            (status, Json(body)).into_response()
+        }
+        Err(err) => err.into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -396,10 +408,13 @@ mod tests {
             s.signs.clear();
             s.signs.insert("pane-a".into(), "Bravo Tango".into());
         });
-        assert_eq!(consume("bravo tango"), Some(("pane-a".to_string(), "Bravo Tango".to_string())));
-        // The heard sign is spent; the pane has a new one.
+        let (pane, old, next_sign) = consume("bravo tango").expect("sign consumed");
+        assert_eq!(pane, "pane-a");
+        assert_eq!(old, "Bravo Tango");
+        // The heard sign is spent; the pane has a new one matching next_sign.
         assert!(consume("Bravo Tango").is_none());
         let fresh = with(|s| s.signs.get("pane-a").cloned()).unwrap();
+        assert_eq!(next_sign, fresh);
         assert_ne!(normalize(&fresh), "bravo tango");
         assert_eq!(fresh.split(' ').count(), 2);
         assert!(consume("Bravo").is_none());

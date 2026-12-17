@@ -1061,6 +1061,8 @@ pub struct RadioDeliverRequest {
     pub subject: Option<String>,
     /// Mail body (the transcript).
     pub body: String,
+    /// Optional idempotency key for safe retries of the same radio call.
+    pub idempotency_key: Option<String>,
 }
 
 // -- MCP Server --
@@ -2333,7 +2335,10 @@ impl HyperiaMcp {
         Parameters(req): Parameters<RadioDeliverRequest>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        let body = serde_json::json!({"callsign": req.callsign, "subject": req.subject.unwrap_or_default(), "body": req.body});
+        let mut body = serde_json::json!({"callsign": req.callsign, "subject": req.subject.unwrap_or_default(), "body": req.body});
+        if let Some(key) = req.idempotency_key {
+            body["idempotency_key"] = serde_json::json!(key);
+        }
         let mut rb = self.client.post(format!("{}/api/radio/deliver", self.base_url)).json(&body);
         if let Some(a) = forwarded_auth(&ctx) {
             rb = rb.header(reqwest::header::AUTHORIZATION, a);

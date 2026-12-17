@@ -1436,7 +1436,8 @@ async fn post_identity_agent(State(state): State<AppState>, headers: HeaderMap, 
     // Optional and unvalidated beyond its type: older clients omit it, and
     // unknown fields are ignored so every n8 build can mint against any sidecar.
     let single_session = p["single_session"].as_bool();
-    let rec = match state.bridge.identity().register_with(&name, may_retrieve, single_session).await {
+    let rotate = p["rotate"].as_bool().unwrap_or(false);
+    let rec = match state.bridge.identity().register_opts(&name, may_retrieve, single_session, rotate).await {
         Ok(rec) => rec,
         // `code` is the stable, machine-readable reason (clients such as
         // nemesis8 retry with a new name on "identity_exists"); `error` stays prose.

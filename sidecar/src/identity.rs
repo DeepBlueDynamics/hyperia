@@ -276,10 +276,24 @@ impl IdentityStore {
     /// minted before the flag existed) but never silently turns it off:
     /// dropping it would split a container agent's mailbox across children.
     pub async fn register_with(&self, name: &str, may_retrieve: bool, single_session: Option<bool>) -> Result<AgentRecord, &'static str> {
+        self.register_opts(name, may_retrieve, single_session, false).await
+    }
+
+    /// `register_with` plus optional `rotate`: when `rotate` is true for an
+    /// existing identity (requires `may_retrieve`), mints a fresh `hyp_agent_`
+    /// token in place, persists `agents.json`, and invalidates the old token
+    /// while keeping the same agent name and permission grants.
+    pub async fn register_opts(
+        &self,
+        name: &str,
+        may_retrieve: bool,
+        single_session: Option<bool>,
+        rotate: bool,
+    ) -> Result<AgentRecord, &'static str> {
         if !valid_agent_name(name) { return Err("Invalid or reserved identity name."); }
         {
             let mut agents = self.agents.lock().await;
-            if agents.iter().any(|a| a.name == name) {
+            if agents.iter().any(|a| a.name == name) && !rotate {
                 return self.retrieve_existing(&mut agents, name, may_retrieve, single_session);
             }
         }
@@ -287,6 +301,19 @@ impl IdentityStore {
         let created_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         let mut agents = self.agents.lock().await;
         if agents.iter().any(|a| a.name == name) {
+            if rotate {
+                const EXISTS: &str = "Identity already exists; present its credential.";
+                if !may_retrieve { return Err(EXISTS); }
+                let rec = agents.iter_mut().find(|a| a.name == name).ok_or(EXISTS)?;
+                rec.token = token;
+                rec.created_ms = created_ms;
+                if single_session == Some(true) {
+                    rec.single_session = true;
+                }
+                let updated = rec.clone();
+                self.persist_agents(&agents);
+                return Ok(updated);
+            }
             return self.retrieve_existing(&mut agents, name, may_retrieve, single_session);
         }
         if self.sessions.reserved(name).map_err(|_| "MCP session storage unavailable.")? {
@@ -462,6 +489,24 @@ mod tests {
         // Omitting the flag, or sending false, keeps it on.
         assert!(store.register_with("solo", true, None).await.unwrap().single_session);
         assert!(store.register_with("solo", true, Some(false)).await.unwrap().single_session);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rotate_mints_new_token_and_invalidates_old_one() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-fixtures")
+            .join(format!("identity-rotate-{}", crate::util::random_token(6).await));
+        let store = IdentityStore::for_tests(dir.join("sessions.json"), vec![record("hertz-radio", true)]);
+        // Unauthenticated rotation is refused and leaves the old token intact.
+        assert!(store.register_opts("hertz-radio", false, None, true).await.is_err());
+        assert_eq!(store.resolve("t-hertz-radio").await.unwrap().name, "hertz-radio");
+        // Authorized rotation replaces the token and preserves single_session.
+        let rotated = store.register_opts("hertz-radio", true, None, true).await.unwrap();
+        assert_ne!(rotated.token, "t-hertz-radio");
+        assert!(rotated.token.starts_with("hyp_agent_"));
+        assert!(rotated.single_session);
+        assert!(store.resolve("t-hertz-radio").await.is_none());
+        assert_eq!(store.resolve(&rotated.token).await.unwrap().name, "hertz-radio");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
