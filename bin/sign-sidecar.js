@@ -8,7 +8,21 @@ const path = require('path');
 const fs = require('fs');
 const {spawnSync} = require('child_process');
 
-const SIGNTOOL = 'C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64\\signtool.exe';
+function resolveSigntool() {
+  const base = 'C:\\Program Files (x86)\\Windows Kits\\10\\bin';
+  try {
+    const vers = fs.readdirSync(base).filter((d) => /^10\./.test(d)).sort().reverse();
+    for (const v of vers) {
+      const cand = path.join(base, v, 'x64', 'signtool.exe');
+      if (fs.existsSync(cand)) return cand;
+    }
+  } catch {
+    /* fall through to the last-known path */
+  }
+  return path.join(base, '10.0.26100.0', 'x64', 'signtool.exe');
+}
+
+const SIGNTOOL = resolveSigntool();
 const DLIB = path.join(__dirname, '..', 'build', 'win', 'trustedsigning', 'bin', 'x64', 'Azure.CodeSigning.Dlib.dll');
 
 function loadSigningEnv() {
@@ -28,6 +42,10 @@ function loadSigningEnv() {
 
 exports.default = async function (context) {
   if (process.platform !== 'win32') return;
+  if (process.env.HYPERIA_SKIP_SIGNING) {
+    console.warn('HYPERIA_SKIP_SIGNING set — shipping hyperia-sidecar.exe UNSIGNED');
+    return;
+  }
 
   loadSigningEnv();
 
@@ -67,11 +85,13 @@ exports.default = async function (context) {
       {env, encoding: 'utf8', timeout: 60000}
     );
 
-    if (result.status === 0) {
+    if (result.error) {
+      console.warn(`Sidecar signing failed — signtool could not be run (${SIGNTOOL}): ${result.error.message}`);
+    } else if (result.status === 0) {
       console.log('Signed: hyperia-sidecar.exe');
     } else {
       const msg = (result.stderr || result.stdout || '').slice(0, 400);
-      console.warn('Sidecar signing failed:', msg);
+      console.warn(`Sidecar signing failed (exit ${result.status}):`, msg);
     }
   } finally {
     try { fs.unlinkSync(configPath); } catch { /* ignore */ }

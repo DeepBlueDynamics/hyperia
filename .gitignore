@@ -106,3 +106,6 @@ CLAUDE.md
 
 # Agent-local state (memory, skills) — local notes, not repo material
 .claude/
+# nemesis8 local Lume index & session transcripts
+.nemesis8/
+.lumeignore

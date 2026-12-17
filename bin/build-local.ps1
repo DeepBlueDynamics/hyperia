@@ -298,7 +298,7 @@ function checkAssets(dir = '') {
     }
     if (name === 'package.json' || name === 'package-lock.json' || !/\.(js|json|html|css)$/.test(name)) continue;
     if (!files.has(name)) throw Error('Packaged asset missing: ' + name);
-    if (!fs.readFileSync(path.join('target', name)).equals(asar.extractFile(archive, name)))
+    if (!fs.readFileSync(path.join('target', name)).equals(asar.extractFile(archive, name.replace(/\//g, path.sep))))
       throw Error('Packaged asset differs: ' + name);
     count++;
   }
