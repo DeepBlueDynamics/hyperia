@@ -71,12 +71,13 @@ mv -f "${TOKEN_FILE}.tmp" "$TOKEN_FILE"
    - Returns every window, tab, and pane with stable UUID `paneId`, `kind` (`"terminal"` | `"web"`), `name`, `cwd`, `process`, and `app.cmdline` (e.g. `n8 --danger ...`).
    - Pane UUIDs remain stable for the lifetime of the pane; Hertz filters to user-checked allowed pane IDs.
 2. **Active callsigns (`GET /api/radio/callsigns`, Bearer `hertz-radio`):**
-   - Returns live two-word NATO callsigns (no `Quebec`) for panes that BOTH have a `message:pane:<uid>` grant for `agent:hertz-radio` AND are currently running an agent (including Nemesis8 containers, with a 120 s `SIGN_GRACE` window during brief tool subshells).
-   - Non-agent shell panes are not issued callsigns.
-3. **Deliver by callsign (`POST /api/radio/deliver`, Bearer `hertz-radio`):**
-   - **Use `/api/radio/deliver`, not bare `/api/msg/send`**, when routing a matched radio callsign.
-   - Atomically consumes the heard callsign, rotates that pane to a fresh unused callsign, notifies the UI badge, prefixes the mail body with `[radio] You were called as “<heard>”…`, and creates a retained delivery operation via `delivery_service::send_mail`.
-   - Pass `idempotency_key` for safe retries.
+   - Returns live two-word NATO callsigns (no `Quebec`) plus a `panes` map (`paneId -> callsign`, without display names) for panes that BOTH have a `message:pane:<uid>` grant for `agent:hertz-radio` AND are currently running an agent (including Nemesis8 containers, with a 120 s `SIGN_GRACE` window during brief tool subshells).
+   - Hertz can intersect `panes` with its user-checked allowlist of pane UUIDs. Non-agent shell panes are not issued callsigns.
+3. **Deliver by callsign (`POST /api/radio/deliver` and MCP `radio_deliver`, Bearer `hertz-radio`):**
+   - **Use `/api/radio/deliver` (or MCP `radio_deliver`), not bare `/api/msg/send`**, when routing a matched radio callsign.
+   - Pass `expected_pane_id` to enforce Hertz's pane allowlist atomically: if the heard callsign does not belong to `expected_pane_id`, Hyperia returns `409 Conflict` (`code: "pane_mismatch"`) **before** sending mail or rotating the sign.
+   - Pass `idempotency_key` for safe retries. Both `expected_pane_id` and `idempotency_key` are exposed identically on HTTP `POST /api/radio/deliver` and MCP `radio_deliver`.
+   - On match, atomically consumes the heard callsign, rotates that pane to a fresh unused callsign, notifies the UI badge, prefixes the mail body with `[radio] You were called as “<heard>”…`, and creates a retained delivery operation via `delivery_service::send_mail` (message grant checks unchanged).
 4. **Pending status polling (`GET /api/delivery/status?id=<op_id>`, Bearer `hertz-radio`):**
    - Read-only inspection of your own retained operation (`operation.state`, `operation.consent_id`, `operation.outcome`).
    - Polling **never** re-prompts the user and **never** marks the recipient's message as read (`outcome.read` reflects recipient `msg_check`/`msg_read` only).
@@ -91,7 +92,11 @@ mv -f "${TOKEN_FILE}.tmp" "$TOKEN_FILE"
 {
   "ok": true,
   "running": true,
-  "callsigns": ["Bravo Tango", "Delta Echo"]
+  "callsigns": ["Bravo Tango", "Delta Echo"],
+  "panes": {
+    "00000000-0000-0000-0000-000000000001": "Bravo Tango",
+    "00000000-0000-0000-0000-000000000002": "Delta Echo"
+  }
 }
 ```
 
@@ -101,9 +106,22 @@ Request:
 ```json
 {
   "callsign": "Bravo Tango",
+  "expected_pane_id": "00000000-0000-0000-0000-000000000001",
   "subject": "Radio call",
   "body": "Bravo Tango, check the build logs.",
   "idempotency_key": "hertz-tx-019c8e12"
+}
+```
+
+### `POST /api/radio/deliver` — Mismatched `expected_pane_id` (`409 Conflict`, sign NOT consumed/rotated)
+
+```json
+{
+  "ok": false,
+  "code": "pane_mismatch",
+  "error": "call sign does not belong to expected_pane_id (sign was not consumed or rotated)",
+  "expected_pane_id": "00000000-0000-0000-0000-000000000009",
+  "actual_pane_id": "00000000-0000-0000-0000-000000000001"
 }
 ```
 

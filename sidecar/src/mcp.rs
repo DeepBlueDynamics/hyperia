@@ -1061,6 +1061,8 @@ pub struct RadioDeliverRequest {
     pub subject: Option<String>,
     /// Mail body (the transcript).
     pub body: String,
+    /// Optional pane UUID guard: atomically refuses (409) before sending or rotating if the callsign belongs to another pane.
+    pub expected_pane_id: Option<String>,
     /// Optional idempotency key for safe retries of the same radio call.
     pub idempotency_key: Option<String>,
 }
@@ -2336,6 +2338,9 @@ impl HyperiaMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let mut body = serde_json::json!({"callsign": req.callsign, "subject": req.subject.unwrap_or_default(), "body": req.body});
+        if let Some(expected) = req.expected_pane_id {
+            body["expected_pane_id"] = serde_json::json!(expected);
+        }
         if let Some(key) = req.idempotency_key {
             body["idempotency_key"] = serde_json::json!(key);
         }

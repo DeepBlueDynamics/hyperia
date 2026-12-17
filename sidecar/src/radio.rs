@@ -282,15 +282,38 @@ pub fn spawn(bridge: Bridge) {
     });
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConsumeError {
+    NotFound,
+    PaneMismatch { expected: String, actual: String },
+}
+
 /// Spend a heard sign: returns (pane, the sign as issued, the fresh rotated sign).
 pub fn consume(sign: &str) -> Option<(String, String, String)> {
+    consume_checked(sign, None).ok()
+}
+
+/// Atomically verify optional `expected_pane_id`, then consume and rotate the heard sign.
+/// On mismatch, returns `Err(ConsumeError::PaneMismatch)` without consuming or rotating.
+pub fn consume_checked(sign: &str, expected_pane_id: Option<&str>) -> Result<(String, String, String), ConsumeError> {
     let want = normalize(sign);
     if want.split(' ').count() != 2 {
-        return None;
+        return Err(ConsumeError::NotFound);
     }
+    let expected = expected_pane_id.map(str::trim).filter(|s| !s.is_empty());
     with(|s| {
-        let uid = s.signs.iter().find(|(_, v)| normalize(v) == want).map(|(u, _)| u.clone())?;
-        let old = s.signs.remove(&uid)?;
+        let uid = s
+            .signs
+            .iter()
+            .find(|(_, v)| normalize(v) == want)
+            .map(|(u, _)| u.clone())
+            .ok_or(ConsumeError::NotFound)?;
+        if let Some(exp) = expected {
+            if uid != exp {
+                return Err(ConsumeError::PaneMismatch { expected: exp.to_string(), actual: uid });
+            }
+        }
+        let old = s.signs.remove(&uid).ok_or(ConsumeError::NotFound)?;
         s.recent.push_back(old.clone());
         while s.recent.len() > RECENT {
             s.recent.pop_front();
@@ -300,7 +323,7 @@ pub fn consume(sign: &str) -> Option<(String, String, String)> {
         s.signs.insert(uid.clone(), fresh.clone());
         s.rotated = Some((uid.clone(), now_ms()));
         s.heard_at = Some(Instant::now());
-        Some((uid, old, fresh))
+        Ok((uid, old, fresh))
     })
 }
 
@@ -328,14 +351,15 @@ async fn is_radio_agent(state: &AppState, headers: &HeaderMap) -> bool {
     state.bridge.identity().sessions.by_name(name).filter(|s| !s.parent_is_pane).is_some_and(|s| s.parent == agent)
 }
 
-/// GET /api/radio/callsigns — hertz-radio only: the live signs (no pane names).
+/// GET /api/radio/callsigns — hertz-radio only: the live signs plus a `paneId -> callsign`
+/// map (no display names) so Hertz can enforce its user-checked pane allowlist.
 pub async fn get_callsigns(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_radio_agent(&state, &headers).await {
         return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "only the radio agent can read call signs"}))).into_response();
     }
     refresh(&state.bridge).await;
-    let (running, signs) = with(|s| (s.running, s.signs.values().cloned().collect::<Vec<_>>()));
-    Json(json!({"ok": true, "running": running, "callsigns": signs})).into_response()
+    let (running, signs, panes) = with(|s| (s.running, s.signs.values().cloned().collect::<Vec<_>>(), s.signs.clone()));
+    Json(json!({"ok": true, "running": running, "callsigns": signs, "panes": panes})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -345,18 +369,38 @@ pub struct DeliverReq {
     subject: String,
     body: String,
     #[serde(default)]
+    expected_pane_id: Option<String>,
+    #[serde(default)]
     idempotency_key: Option<String>,
 }
 
-/// POST /api/radio/deliver {callsign, subject, body, idempotency_key?} — hertz-radio only.
-/// Mails the pane holding that sign (normal consent rules apply), rotates the sign,
-/// and returns the retained operation payload enriched with `callsign`, `next_callsign`, and `pane`.
+/// POST /api/radio/deliver {callsign, subject, body, expected_pane_id?, idempotency_key?} —
+/// hertz-radio only. When `expected_pane_id` is supplied, atomically rejects a mismatched pane
+/// with 409 Conflict before sending or rotating. Otherwise mails the pane holding that sign
+/// (normal consent rules apply), rotates the sign, and returns the retained operation payload
+/// enriched with `callsign`, `next_callsign`, and `pane`.
 pub async fn deliver(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<DeliverReq>) -> Response {
     if !is_radio_agent(&state, &headers).await {
         return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "only the radio agent can deliver by call sign"}))).into_response();
     }
-    let Some((pane, sign, next_sign)) = consume(&req.callsign) else {
-        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "no pane holds that call sign (it may have rotated)"}))).into_response();
+    let (pane, sign, next_sign) = match consume_checked(&req.callsign, req.expected_pane_id.as_deref()) {
+        Ok(hit) => hit,
+        Err(ConsumeError::NotFound) => {
+            return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "no pane holds that call sign (it may have rotated)"}))).into_response();
+        }
+        Err(ConsumeError::PaneMismatch { expected, actual }) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "code": "pane_mismatch",
+                    "error": "call sign does not belong to expected_pane_id (sign was not consumed or rotated)",
+                    "expected_pane_id": expected,
+                    "actual_pane_id": actual,
+                })),
+            )
+                .into_response();
+        }
     };
     push(&state.bridge, false).await;
     let send = crate::messaging::SendRequest {
@@ -400,8 +444,11 @@ mod tests {
         }
     }
 
+    static STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn signs_normalize_and_rotate_once() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(normalize("X-ray, Tango."), "xray tango");
         assert_eq!(normalize("xray tango"), normalize("X-ray Tango"));
         with(|s| {
@@ -420,6 +467,26 @@ mod tests {
         assert!(consume("Bravo").is_none());
     }
 
+    #[test]
+    fn expected_pane_id_mismatch_does_not_consume_or_rotate() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with(|s| {
+            s.signs.clear();
+            s.signs.insert("pane-a".into(), "Delta Echo".into());
+        });
+        assert_eq!(
+            consume_checked("Delta Echo", Some("pane-b")),
+            Err(ConsumeError::PaneMismatch { expected: "pane-b".into(), actual: "pane-a".into() })
+        );
+        // Sign must remain intact on pane-a after rejected delivery.
+        assert_eq!(with(|s| s.signs.get("pane-a").cloned()), Some("Delta Echo".into()));
+        // Matching expected_pane_id succeeds and rotates.
+        let (pane, old, next_sign) = consume_checked("Delta Echo", Some("pane-a")).expect("matching pane succeeds");
+        assert_eq!(pane, "pane-a");
+        assert_eq!(old, "Delta Echo");
+        assert_ne!(normalize(&next_sign), "delta echo");
+        assert_eq!(with(|s| s.signs.get("pane-a").cloned()), Some(next_sign));
+    }
     #[test]
     fn new_signs_avoid_taken_and_recent() {
         let mut taken = HashSet::new();
