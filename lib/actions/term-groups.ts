@@ -22,6 +22,7 @@ import {savedBirthSize} from '../utils/saved-birth-size';
 import {bindRestoredTab} from '../utils/tab-autosave';
 import {openTabDisplayNames} from '../utils/tab-display-name';
 import findBySession, {countPathHorizontalStacks} from '../utils/term-groups';
+import {filterLayoutToTab} from '../utils/workspace-tab';
 
 import {setActiveSession, ptyExitSession, userExitSession} from './sessions';
 
@@ -446,6 +447,12 @@ export function restoreLayoutState(savedState: any) {
       type: RESTORE_LAYOUT_STATE,
       savedState
     });
+    for (const g of Object.values<any>(savedState?.termGroups || {})) {
+      if (g && !g.parentUid && typeof g.autosaveName === 'string' && g.autosaveName) {
+        const tabLayout = filterLayoutToTab(savedState, g.uid);
+        if (tabLayout) bindRestoredTab(g.uid, g.autosaveName, tabLayout);
+      }
+    }
 
     if (savedState.sessions) {
       Object.keys(savedState.sessions).forEach((uid) => {

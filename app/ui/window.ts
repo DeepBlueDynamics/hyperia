@@ -55,6 +55,8 @@ import {initWebPaneManager, destroyPanesForWindow, setWindowWebPanesSuppressed} 
 import {
   deliverLayoutReply,
   saveLastSession,
+  scheduleLastSessionSave,
+  saveOnWindowsSessionEnd,
   saveTabWorkspaceViaSidecar,
   toWorkspaceLayout,
   listTabWorkspaces,
@@ -269,6 +271,7 @@ export function newWindow(
   window.profileName = profileName;
   (window as any).tabCount = 1;
   (window as any).paneCount = 1;
+  (window as any).layoutReady = false;
 
   // Enable remote module on this window
   remoteEnable(window.webContents);
@@ -771,6 +774,7 @@ export function newWindow(
       // an unfocused window shouldn't decide where the next terminal opens.
       if (window.isFocused()) recordLastCwd(cwd);
       rpc.emit('session cwd', {uid: options.uid, cwd});
+      if ((window as any).layoutReady) scheduleLastSessionSave();
     });
 
     session.on('shellstate', (shellState: any) => {
@@ -858,6 +862,11 @@ export function newWindow(
   // (#82) reads URLs without a close-time renderer roundtrip.
   rpc.on('session web url', ({urls}: {urls: Record<string, string>}) => {
     updateWindowWebUrls(window.id, urls || {});
+    if ((window as any).layoutReady) scheduleLastSessionSave();
+  });
+  rpc.on('layout-ready', () => {
+    (window as any).layoutReady = true;
+    scheduleLastSessionSave();
   });
   rpc.on(
     'session layout sync',
@@ -896,11 +905,13 @@ export function newWindow(
       renderedUids = new Set<string>();
       payload.forEach((tab) => tab.panes?.forEach((p) => renderedUids.add(p.uid)));
       layoutSynced = true;
+      if (payload.length > 0) (window as any).layoutReady = true;
       renderedUids.forEach((uid) => {
         orphanSince.delete(uid);
         reattachedUids.delete(uid);
       });
       updateSessionLayout(payload);
+      if ((window as any).layoutReady) scheduleLastSessionSave();
     }
   );
   rpc.on('info renderer', ({uid, type}) => {
@@ -973,6 +984,7 @@ export function newWindow(
   const onGeometryChange = () => {
     rpc.emit('windowGeometry change', {isMaximized: window.isMaximized()});
     updateWindowBounds(window);
+    if ((window as any).layoutReady) scheduleLastSessionSave();
   };
   window.on('maximize', onGeometryChange);
   window.on('unmaximize', onGeometryChange);
@@ -982,7 +994,10 @@ export function newWindow(
   let _boundsT: ReturnType<typeof setTimeout> | null = null;
   window.on('resize', () => {
     if (_boundsT) clearTimeout(_boundsT);
-    _boundsT = setTimeout(() => updateWindowBounds(window), 200);
+    _boundsT = setTimeout(() => {
+      updateWindowBounds(window);
+      if ((window as any).layoutReady) scheduleLastSessionSave();
+    }, 200);
   });
   window.once('ready-to-show', () => updateWindowBounds(window));
   window.on('restore', onGeometryChange);
@@ -998,14 +1013,26 @@ export function newWindow(
   window.on('move', () => {
     const position = window.getPosition();
     rpc.emit('move', {bounds: {x: position[0], y: position[1]}});
+    if ((window as any).layoutReady) scheduleLastSessionSave();
   });
+
+  // Windows shutdown/restart/logoff skips before-quit; flush last-session here.
+  if (process.platform === 'win32') {
+    const handleSessionEnd = () => {
+      (app as {isSessionEnding?: boolean}).isSessionEnding = true;
+      void saveOnWindowsSessionEnd();
+    };
+    window.on('query-session-end', handleSessionEnd);
+    window.on('session-end', handleSessionEnd);
+  }
+
   let isClosingAndWaitingForSave = false;
   window.on('close', (e) => {
     // A real app quit (tray → Quit) must NOT be blocked by the save-on-close
     // preventDefault below — otherwise Electron aborts the quit and the app +
     // helper processes + stickies linger (the "Hyperia still running" bug). Let
     // the window close immediately when we're quitting.
-    if ((app as {isQuitting?: boolean}).isQuitting) {
+    if ((app as {isQuitting?: boolean; isSessionEnding?: boolean}).isQuitting || (app as any).isSessionEnding) {
       return;
     }
     if (isClosingAndWaitingForSave) {
@@ -1124,9 +1151,9 @@ export function newWindow(
   });
 
   rpc.on('layout-state-reply', (layoutState) => {
-    // A reply carrying a requestId belongs to a workspace capture
-    // (app/workspace.ts) — consume it there and skip the legacy writer.
-    if (layoutState?.requestId && deliverLayoutReply(layoutState.requestId, window, layoutState)) {
+    // Replies carrying a requestId belong exclusively to workspace capture; drop late ones.
+    if (layoutState?.requestId) {
+      deliverLayoutReply(layoutState.requestId, window, layoutState);
       return;
     }
     try {
@@ -1134,7 +1161,7 @@ export function newWindow(
       if (existsSync(cfgPath)) {
         currentConfig = JSON.parse(readFileSync(cfgPath, 'utf8'));
       }
-      currentConfig.savedLayoutState = layoutState;
+      currentConfig.savedLayoutState = {...toWorkspaceLayout(layoutState || {}), savedAt: new Date().toISOString()};
       writeFileSync(cfgPath, JSON.stringify(currentConfig, null, 2), 'utf8');
       console.log('[window] Successfully saved layout state to hyperia.json');
     } catch (err) {
@@ -1284,6 +1311,7 @@ export function newWindow(
   let i = 0;
   window.webContents.on('did-navigate', () => {
     if (i++) {
+      (window as any).layoutReady = false;
       deleteSessions();
       // The reloaded page forgets its web panes; drop their native views too, or
       // they stay painted over every tab with nothing owning them.

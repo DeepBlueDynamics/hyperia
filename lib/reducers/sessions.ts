@@ -258,20 +258,23 @@ function deleteSession(state: sessionState, uid: string) {
   });
 }
 
+// Merge live PTY fields (including resolved cwd) onto a restored session placeholder.
+export function mergeRestoredSessionFields(s: Record<string, any>, act: Record<string, any>): Record<string, any> {
+  return {
+    cols: act.cols ?? s.cols,
+    rows: act.rows ?? s.rows,
+    pid: act.pid ?? s.pid,
+    shell: act.shell ? act.shell.split('/').pop() : s.shell,
+    cwd: act.cwd || s.cwd
+  };
+}
+
 const reducer: ISessionReducer = (state = initialState, action) => {
   switch (action.type) {
     case SESSION_ADD: {
       const act = action as any;
       if (act.isRestore && state.sessions[act.uid]) {
-        // Merge process fields into existing restored session
-        return state.updateIn(['sessions', act.uid], (s) =>
-          (s as any).merge({
-            cols: act.cols ?? s.cols,
-            rows: act.rows ?? s.rows,
-            pid: act.pid ?? s.pid,
-            shell: act.shell ? act.shell.split('/').pop() : s.shell
-          })
-        );
+        return state.updateIn(['sessions', act.uid], (s) => (s as any).merge(mergeRestoredSessionFields(s, act)));
       }
 
       const inheritedTabName =

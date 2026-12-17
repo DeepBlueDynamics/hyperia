@@ -14,9 +14,9 @@
  * are not touched here (window.ts routes them to the old writer).
  */
 import {randomBytes} from 'crypto';
-import {existsSync, readFileSync, writeFileSync} from 'fs';
+import {existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync} from 'fs';
 import {homedir} from 'os';
-import {join} from 'path';
+import {dirname, join} from 'path';
 
 import {app, screen} from 'electron';
 import type {BrowserWindow} from 'electron';
@@ -318,6 +318,10 @@ export const restoreWorkspace = (ws: {
 // ---------------------------------------------------------------------------
 
 export const LAST_SESSION_NAME = 'last-session';
+export const CAPTURE_TIMEOUT_MS = 3000;
+export const SAVE_LAST_SESSION_TIMEOUT_MS = 4500;
+export const LAST_SESSION_DEBOUNCE_MS = 5000;
+export const LAST_SESSION_MAX_WAIT_MS = 60000;
 
 /** Mirrors workspace.rs SCHEMA_VERSION — bump together. */
 const MAX_BOOT_SCHEMA_VERSION = 1;
@@ -326,33 +330,282 @@ const sidecarPort = () => Number(process.env.HYPERIA_PORT) || 9800;
 
 export const lastSessionPath = (): string => join(homedir(), '.hyperia', 'workspaces', `${LAST_SESSION_NAME}.json`);
 
-/**
- * Ask the sidecar to capture + save the whole app as 'last-session'.
- * Best-effort and bounded: close/quit must never hang on a wedged sidecar.
- * Returns false on any failure so callers can fall back to the legacy write.
- */
-export const saveLastSession = async (reason: 'close' | 'quit', timeoutMs = 2500): Promise<boolean> => {
-  const t0 = Date.now();
+const safeAppVersion = (): string | undefined => {
   try {
+    return typeof app?.getVersion === 'function' ? app.getVersion() : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+// Race 4 guard: never snapshot before every live window finishes initial restore/init.
+export const areAllWindowsReadyForSave = (
+  windows: Array<{isDestroyed?: () => boolean; layoutReady?: boolean}>
+): boolean => {
+  const live = windows.filter((w) => w && !w.isDestroyed?.());
+  return live.length > 0 && live.every((w) => w.layoutReady === true);
+};
+
+// Race 3 guard: reject partial captures (`missing` non-empty) or all-empty layouts.
+export const canSaveLastSessionCapture = (capture: CaptureResult): boolean => {
+  if (!capture || capture.missing.length > 0 || capture.windows.length === 0) return false;
+  let anyContent = false;
+  for (const w of capture.windows) {
+    const tg = w?.layout?.termGroups;
+    const ss = w?.layout?.sessions;
+    if (!tg || typeof tg !== 'object' || Array.isArray(tg)) return false;
+    if (!ss || typeof ss !== 'object' || Array.isArray(ss)) return false;
+    for (const s of Object.values<any>(ss)) {
+      if (s && Object.prototype.hasOwnProperty.call(s, 'pid')) return false;
+    }
+    if (Object.keys(tg).length > 0 || Object.keys(ss).length > 0) anyContent = true;
+  }
+  return anyContent;
+};
+
+// Build a schema-v1 workspace JSON document matching sidecar/src/workspace.rs.
+export const buildWorkspaceDocument = (args: {
+  name: string;
+  scope?: 'tab';
+  windows: CapturedWindow[];
+  stickys?: StickyRefSnapshot[];
+  appVersion?: string;
+  savedAt?: string;
+}): Record<string, any> => {
+  const windows = args.windows.map((w) => ({
+    geometry: {
+      x: Math.round(Number(w.geometry?.x) || 0),
+      y: Math.round(Number(w.geometry?.y) || 0),
+      width: Math.max(0, Math.round(Number(w.geometry?.width) || 0)),
+      height: Math.max(0, Math.round(Number(w.geometry?.height) || 0)),
+      ...(w.geometry?.displayId !== undefined ? {displayId: w.geometry.displayId} : {}),
+      isMaximized: !!w.geometry?.isMaximized,
+      isFullScreen: !!w.geometry?.isFullScreen
+    },
+    layout: w.layout
+  }));
+  const stickys = (args.stickys || []).map((s) => ({
+    id: s.id,
+    x: Math.round(Number(s.x) || 0),
+    y: Math.round(Number(s.y) || 0),
+    width: Math.max(0, Math.round(Number(s.width) || 0)),
+    height: Math.max(0, Math.round(Number(s.height) || 0)),
+    open: !!s.open
+  }));
+  return {
+    kind: 'hyperia-workspace',
+    schemaVersion: MAX_BOOT_SCHEMA_VERSION,
+    name: args.name,
+    savedAt: args.savedAt || new Date().toISOString(),
+    ...(args.appVersion ? {appVersion: args.appVersion} : {}),
+    ...(args.scope ? {scope: args.scope} : {}),
+    windows,
+    ...(stickys.length > 0 && args.scope !== 'tab' ? {stickys} : {})
+  };
+};
+
+// Write JSON atomically via a sibling temp file + rename.
+export const writeWorkspaceFileAtomic = (filePath: string, doc: Record<string, any>): void => {
+  mkdirSync(dirname(filePath), {recursive: true});
+  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(doc, null, 2), 'utf8');
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* temp file never landed */
+    }
+    throw err;
+  }
+};
+
+export const lastSessionSignature = (capture: Pick<CaptureResult, 'windows' | 'stickys'>): string =>
+  JSON.stringify({windows: capture.windows, stickys: capture.stickys || []});
+
+// Debounce live last-session writes (~5s) with a hard max-wait cap (~60s).
+export const createLastSessionAutosave = (deps: {
+  save: () => Promise<boolean>;
+  debounceMs?: number;
+  maxWaitMs?: number;
+  now?: () => number;
+}) => {
+  const debounceMs = deps.debounceMs ?? LAST_SESSION_DEBOUNCE_MS;
+  const maxWaitMs = deps.maxWaitMs ?? LAST_SESSION_MAX_WAIT_MS;
+  const nowFn = deps.now ?? Date.now;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let burstStart = 0;
+  let inFlight = false;
+  let dirtyWhileInFlight = false;
+
+  const run = () => {
+    timer = null;
+    burstStart = 0;
+    if (inFlight) {
+      dirtyWhileInFlight = true;
+      return;
+    }
+    inFlight = true;
+    void deps
+      .save()
+      .catch(() => false)
+      .finally(() => {
+        inFlight = false;
+        if (dirtyWhileInFlight) {
+          dirtyWhileInFlight = false;
+          schedule();
+        }
+      });
+  };
+
+  const schedule = () => {
+    if (inFlight) {
+      dirtyWhileInFlight = true;
+      return;
+    }
+    const t = nowFn();
+    if (!timer) {
+      burstStart = t;
+    } else if (t - burstStart < maxWaitMs) {
+      clearTimeout(timer);
+    } else {
+      return;
+    }
+    const remainingMax = Math.max(0, maxWaitMs - (t - burstStart));
+    timer = setTimeout(run, Math.min(debounceMs, remainingMax || debounceMs));
+  };
+
+  const cancel = () => {
+    dirtyWhileInFlight = false;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    burstStart = 0;
+  };
+
+  return {schedule, cancel, isPending: () => timer !== null};
+};
+
+let lastSavedSessionSig = '';
+let lastPartialCapture: CapturedWindow | null = null;
+const pendingTabSaves = new Set<Promise<unknown>>();
+
+export const awaitPendingTabSaves = async (timeoutMs = 1500): Promise<void> => {
+  if (pendingTabSaves.size === 0) return;
+  await Promise.race([Promise.allSettled([...pendingTabSaves]), new Promise((r) => setTimeout(r, timeoutMs))]);
+};
+
+export const writeLegacySavedLayoutFallback = (cfgFilePath: string, layout: Record<string, any> | null): boolean => {
+  if (!layout || typeof layout !== 'object') return false;
+  try {
+    const base = existsSync(cfgFilePath) ? JSON.parse(readFileSync(cfgFilePath, 'utf8')) : {};
+    base.savedLayoutState = {...toWorkspaceLayout(layout), savedAt: new Date().toISOString()};
+    writeWorkspaceFileAtomic(cfgFilePath, base);
+    return true;
+  } catch (err) {
+    console.warn('[workspace] legacy fallback write failed:', String(err));
+    return false;
+  }
+};
+
+export const getLastPartialCaptureLayout = (): Record<string, any> | null => lastPartialCapture?.layout || null;
+
+// Capture all ready windows and persist last-session (sidecar first on close/quit, atomic disk fallback).
+export const saveLastSession = async (
+  reason: 'close' | 'quit' | 'autosave' | 'session-end',
+  timeoutMs = SAVE_LAST_SESSION_TIMEOUT_MS
+): Promise<boolean> => {
+  const t0 = Date.now();
+  if (reason !== 'autosave') {
+    liveLastSessionAutosave.cancel();
+  }
+  const windows: BrowserWindow[] = Array.from((app as any).getWindows?.() || []);
+  if (!areAllWindowsReadyForSave(windows)) {
+    return false;
+  }
+  if (reason === 'session-end' || reason === 'quit') {
+    for (const w of windows) {
+      if (!w.isDestroyed()) (w as any).rpc?.emit('flush-tab-autosave');
+    }
+  }
+  const capture = await captureAllWindows(windows, Math.min(CAPTURE_TIMEOUT_MS, timeoutMs));
+  if (reason !== 'autosave') {
+    await awaitPendingTabSaves(1500);
+  }
+  lastPartialCapture = capture.windows[0] || null;
+  if (!canSaveLastSessionCapture(capture)) {
+    if (reason !== 'autosave') {
+      console.warn(
+        `[workspace] last-session save (${reason}) skipped: incomplete capture (windows=${capture.windows.length}, missing=${capture.missing.length})`
+      );
+    }
+    return false;
+  }
+  const sig = lastSessionSignature(capture);
+  if (reason === 'autosave' && sig === lastSavedSessionSig && existsSync(lastSessionPath())) {
+    return true;
+  }
+  const writeDirect = (): boolean => {
+    try {
+      const doc = buildWorkspaceDocument({
+        name: LAST_SESSION_NAME,
+        windows: capture.windows,
+        stickys: capture.stickys,
+        appVersion: safeAppVersion()
+      });
+      writeWorkspaceFileAtomic(lastSessionPath(), doc);
+      lastSavedSessionSig = sig;
+      return true;
+    } catch (err) {
+      console.warn(`[workspace] direct last-session write (${reason}) failed:`, String(err));
+      return false;
+    }
+  };
+  if (reason === 'autosave' || reason === 'session-end') {
+    return writeDirect();
+  }
+  try {
+    const httpBudget = Math.max(1000, timeoutMs - (Date.now() - t0));
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    const timer = setTimeout(() => ctl.abort(), httpBudget);
     const res = await fetch(`http://127.0.0.1:${sidecarPort()}/api/workspace/save`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({name: LAST_SESSION_NAME, overwrite: true}),
+      body: JSON.stringify({name: LAST_SESSION_NAME, overwrite: true, snapshot: capture}),
       signal: ctl.signal
     });
     clearTimeout(timer);
-    if (!res.ok) {
-      console.warn(`[workspace] last-session save (${reason}) failed: HTTP ${res.status} after ${Date.now() - t0}ms`);
-    } else {
+    if (res.ok) {
+      lastSavedSessionSig = sig;
       console.log(`[workspace] last-session save (${reason}) ok in ${Date.now() - t0}ms`);
+      return true;
     }
-    return res.ok;
+    console.warn(`[workspace] last-session save (${reason}) HTTP ${res.status}; writing directly`);
   } catch (err) {
-    console.warn(`[workspace] last-session save (${reason}) unreachable after ${Date.now() - t0}ms:`, String(err));
-    return false;
+    console.warn(`[workspace] last-session save (${reason}) sidecar unreachable; writing directly:`, String(err));
   }
+  return writeDirect();
+};
+
+const liveLastSessionAutosave = createLastSessionAutosave({
+  save: () => saveLastSession('autosave')
+});
+
+export const scheduleLastSessionSave = (): void => liveLastSessionAutosave.schedule();
+export const cancelScheduledLastSessionSave = (): void => liveLastSessionAutosave.cancel();
+
+let sessionEndSavePromise: Promise<boolean> | null = null;
+export const saveOnWindowsSessionEnd = (): Promise<boolean> => {
+  if (!sessionEndSavePromise) {
+    sessionEndSavePromise = saveLastSession('session-end').finally(() => {
+      setTimeout(() => {
+        sessionEndSavePromise = null;
+      }, 500);
+    });
+  }
+  return sessionEndSavePromise;
 };
 
 /**
@@ -452,53 +705,114 @@ export const deleteTabWorkspace = (name: string): boolean => {
  * writer: validation + atomic write + the workspace safety checks). Returns
  * conflict=true on a name collision so the save toast can offer overwrite.
  */
-export const saveTabWorkspaceViaSidecar = async (args: {
+export const saveTabWorkspaceViaSidecar = (args: {
   name: string;
   overwrite: boolean;
   geometry: Record<string, any>;
   layout: Record<string, any>;
 }): Promise<{ok: boolean; error?: string; conflict?: boolean}> => {
-  try {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 4000);
-    const res = await fetch(`http://127.0.0.1:${sidecarPort()}/api/workspace/save`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        name: args.name,
-        overwrite: args.overwrite,
-        scope: 'tab',
-        snapshot: {windows: [{geometry: args.geometry, layout: args.layout}], missing: []}
-      }),
-      signal: ctl.signal
-    });
-    clearTimeout(timer);
-    if (res.ok) {
-      return {ok: true};
+  const job = (async (): Promise<{ok: boolean; error?: string; conflict?: boolean}> => {
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 4000);
+      const res = await fetch(`http://127.0.0.1:${sidecarPort()}/api/workspace/save`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          name: args.name,
+          overwrite: args.overwrite,
+          scope: 'tab',
+          snapshot: {windows: [{geometry: args.geometry, layout: args.layout}], missing: []}
+        }),
+        signal: ctl.signal
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        return {ok: true};
+      }
+      const text = await res.text();
+      return {ok: false, error: text, conflict: text.includes('already exists')};
+    } catch (err) {
+      if (args.overwrite && args.name && !/[/\\]|\.\./.test(args.name)) {
+        try {
+          const doc = buildWorkspaceDocument({
+            name: args.name,
+            scope: 'tab',
+            windows: [{geometry: args.geometry as WindowGeometry, layout: args.layout}],
+            appVersion: safeAppVersion()
+          });
+          writeWorkspaceFileAtomic(join(workspacesDir(), `${args.name}.json`), doc);
+          return {ok: true};
+        } catch {
+          /* fall through to unreachable error */
+        }
+      }
+      return {ok: false, error: `sidecar unreachable: ${String(err)}`};
     }
-    const text = await res.text();
-    return {ok: false, error: text, conflict: text.includes('already exists')};
-  } catch (err) {
-    return {ok: false, error: `sidecar unreachable: ${String(err)}`};
+  })();
+  pendingTabSaves.add(job);
+  void job.finally(() => pendingTabSaves.delete(job));
+  return job;
+};
+
+export const readLegacySavedLayoutForBoot = (cfgPath: string): Record<string, any> | null => {
+  try {
+    if (!existsSync(cfgPath)) return null;
+    const raw = JSON.parse(readFileSync(cfgPath, 'utf8'))?.savedLayoutState;
+    if (!raw || typeof raw !== 'object') return null;
+    if (!raw.termGroups || typeof raw.termGroups !== 'object') return null;
+    if (!raw.sessions || typeof raw.sessions !== 'object') return null;
+    return raw;
+  } catch {
+    return null;
   }
 };
 
-/**
- * Retire a leftover legacy `savedLayoutState` blob once a last-session
- * restore ran — otherwise every window's init hook would ALSO apply it
- * (double restore). Harmless if the key is absent.
- */
-export const clearLegacySavedLayoutState = (cfgPath: string): void => {
+// True when hyperia.json holds a valid savedLayoutState newer than last-session.json.
+export const isLegacySavedLayoutNewer = (
+  lastSession: Record<string, any> | null,
+  legacy: Record<string, any> | null,
+  lastSessionMtimeMs = 0
+): boolean => {
+  if (!legacy || typeof legacy !== 'object') return false;
+  if (!legacy.termGroups || typeof legacy.termGroups !== 'object') return false;
+  if (!legacy.sessions || typeof legacy.sessions !== 'object') return false;
+  const legacyMs = typeof legacy.savedAt === 'string' ? Date.parse(legacy.savedAt) : NaN;
+  if (!Number.isFinite(legacyMs)) return false;
+  const lastParsed = typeof lastSession?.savedAt === 'string' ? Date.parse(lastSession.savedAt) : NaN;
+  const lastMs = Number.isFinite(lastParsed) ? lastParsed : lastSessionMtimeMs;
+  return legacyMs > lastMs;
+};
+
+// Retire a legacy savedLayoutState only when it is not newer than the restored last-session.
+export const clearLegacySavedLayoutState = (
+  cfgPath: string,
+  restoredSavedAt?: string,
+  restoredMtimeMs = 0
+): boolean => {
   try {
-    if (!existsSync(cfgPath)) return;
+    if (!existsSync(cfgPath)) return false;
     const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
     if (cfg && Object.prototype.hasOwnProperty.call(cfg, 'savedLayoutState')) {
+      if (isLegacySavedLayoutNewer({savedAt: restoredSavedAt}, cfg.savedLayoutState, restoredMtimeMs)) {
+        return false;
+      }
       delete cfg.savedLayoutState;
-      writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
+      writeWorkspaceFileAtomic(cfgPath, cfg);
       console.log('[workspace] retired legacy savedLayoutState (last-session restored instead)');
+      return true;
     }
   } catch (err) {
     console.warn('[workspace] could not clear legacy savedLayoutState:', String(err));
+  }
+  return false;
+};
+
+export const getFileMtimeMs = (filePath: string): number => {
+  try {
+    return statSync(filePath).mtimeMs;
+  } catch {
+    return 0;
   }
 };
 

@@ -30,7 +30,7 @@ import {
 import {isWebPageUrl} from './sticky/external-url';
 import {SYSTEM_TOKEN} from './system-token';
 import {sessionReplayMessages} from './utils/session-replay';
-import {capturePaneJpeg, captureWindowImage} from './web-pane-manager';
+import {capturePaneJpeg, captureWindowImage, reloadFailedSidecarPanes} from './web-pane-manager';
 import {captureAllWindows, restoreWorkspace} from './workspace';
 
 const RECONNECT_BASE_MS = 2000;
@@ -171,6 +171,7 @@ function connect() {
     } catch {
       /* best-effort */
     }
+    reloadFailedSidecarPanes();
     startHeartbeat();
   });
 

@@ -122,7 +122,20 @@ import {newWindow} from './ui/window';
 import {installCLI} from './utils/cli-install';
 import * as windowUtils from './utils/window-utils';
 import {restoreFor} from './window-state';
-import {saveLastSession, readLastSessionForBoot, restoreWorkspace, clearLegacySavedLayoutState} from './workspace';
+import {
+  saveLastSession,
+  readLastSessionForBoot,
+  lastSessionPath,
+  getFileMtimeMs,
+  readLegacySavedLayoutForBoot,
+  isLegacySavedLayoutNewer,
+  restoreWorkspace,
+  clearLegacySavedLayoutState,
+  scheduleLastSessionSave,
+  cancelScheduledLastSessionSave,
+  writeLegacySavedLayoutFallback,
+  getLastPartialCaptureLayout
+} from './workspace';
 
 // Electron's DEFAULT uncaught-exception behavior is a BLOCKING modal error
 // dialog in the main process — one bad config value (an unparseable color)
@@ -681,6 +694,10 @@ app.on('ready', () => {
           // "new window" failed. Use the id captured while the window was alive.
           hwin.clean();
           windowSet.delete(hwin);
+          if (!(app as any).isQuitting && !(app as any).isSessionEnding) {
+            if (windowSet.size > 0) scheduleLastSessionSave();
+            else cancelScheduledLastSessionSave();
+          }
           console.log(`[window] closed: id=${winId}; ${windowSet.size} window(s) remain`);
         });
 
@@ -700,12 +717,14 @@ app.on('ready', () => {
       let bootWins: BrowserWindow[] = [];
       try {
         const lastSession = readLastSessionForBoot();
-        if (lastSession) {
+        const lastMtime = lastSession ? getFileMtimeMs(lastSessionPath()) : 0;
+        const legacySaved = readLegacySavedLayoutForBoot(cfgPath);
+        if (lastSession && !isLegacySavedLayoutNewer(lastSession, legacySaved, lastMtime)) {
           restoreWorkspace(lastSession as any);
           // Only terminal windows belong to the app startup presenter. Hidden
           // stickies are also BrowserWindows, but must never be shown here.
           bootWins = Array.from(windowSet);
-          clearLegacySavedLayoutState(cfgPath);
+          clearLegacySavedLayoutState(cfgPath, lastSession.savedAt, lastMtime);
           console.log(`[workspace] restored last-session (${bootWins.length} window(s))`);
         }
       } catch (err) {
@@ -815,12 +834,16 @@ app.on('ready', () => {
           e.preventDefault();
           quitSaveInFlight = true;
           qlog('saving last-session');
-          void saveLastSession('quit').finally(() => {
-            qlog('last-session save settled');
-            teardown();
-            qlog('app.quit()');
-            app.quit();
-          });
+          void saveLastSession('quit')
+            .then((ok) => {
+              if (!ok) writeLegacySavedLayoutFallback(cfgPath, getLastPartialCaptureLayout());
+            })
+            .finally(() => {
+              qlog('last-session save settled');
+              teardown();
+              qlog('app.quit()');
+              app.quit();
+            });
           return;
         }
         // Busy → confirm via the focused window's in-app modal (the native-dialog
@@ -835,16 +858,20 @@ app.on('ready', () => {
           app.quit();
           return;
         }
-        void confirmFn({scope: 'quit', names: running}).then((ok) => {
-          if (ok) {
+        void confirmFn({scope: 'quit', names: running}).then((confirmed) => {
+          if (confirmed) {
             quitSaveInFlight = true;
             qlog('confirmed; saving last-session');
-            void saveLastSession('quit').finally(() => {
-              qlog('last-session save settled');
-              teardown();
-              qlog('app.quit()');
-              app.quit();
-            });
+            void saveLastSession('quit')
+              .then((saved) => {
+                if (!saved) writeLegacySavedLayoutFallback(cfgPath, getLastPartialCaptureLayout());
+              })
+              .finally(() => {
+                qlog('last-session save settled');
+                teardown();
+                qlog('app.quit()');
+                app.quit();
+              });
           }
           // else: user cancelled — stay open (isQuitting stays false).
         });

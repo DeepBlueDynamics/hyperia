@@ -8,7 +8,8 @@ import type {HyperState} from '../../typings/hyper';
 
 export const serializeLayoutState = (
   state: Pick<HyperState, 'termGroups' | 'sessions'>,
-  getCommandLine: (uid: string) => string | undefined
+  getCommandLine: (uid: string) => string | undefined,
+  getAutosaveName?: (rootUid: string) => string | undefined
 ): Record<string, any> => {
   const {termGroups, sessions} = state;
 
@@ -46,6 +47,7 @@ export const serializeLayoutState = (
   Object.keys(termGroups.termGroups).forEach((uid) => {
     const g = termGroups.termGroups[uid];
     if (g) {
+      const autosaveName = !g.parentUid ? getAutosaveName?.(g.uid) ?? (g as any).autosaveName : undefined;
       serializedTermGroups[uid] = {
         uid: g.uid,
         sessionUid: g.sessionUid,
@@ -57,7 +59,8 @@ export const serializeLayoutState = (
         webName: (g as any).webName,
         tabName: g.tabName,
         manualTabName: !!(g as any).manualTabName,
-        pinned: (g as any).pinned
+        pinned: (g as any).pinned,
+        ...(autosaveName ? {autosaveName} : {})
       };
     }
   });

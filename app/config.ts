@@ -122,10 +122,10 @@ export const getDefaultProfile = () => {
   // ever picked. Agents never qualify; a stale or missing shell falls through.
   const lastUsed = getLastUsedShell();
   if (lastUsed) {
-    const profile = cfg.config.profiles?.find((p) => p.name === lastUsed) as any;
+    const profile = findMatchingProfile(cfg.config.profiles, lastUsed) as any;
     if (profile?.config?.shell && profile.kind !== 'agent') {
       try {
-        if (existsSync(profile.config.shell)) return lastUsed;
+        if (existsSync(profile.config.shell)) return profile.name;
       } catch {
         // fall through
       }
@@ -134,11 +134,11 @@ export const getDefaultProfile = () => {
 
   // If defaultProfile is specified and valid, use it
   if (cfg.config.defaultProfile) {
-    const profile = cfg.config.profiles?.find((p) => p.name === cfg.config.defaultProfile);
+    const profile = findMatchingProfile(cfg.config.profiles, cfg.config.defaultProfile);
     if (profile?.config?.shell) {
       try {
         if (existsSync(profile.config.shell)) {
-          return cfg.config.defaultProfile;
+          return profile.name;
         }
       } catch {
         // configured default doesn't exist, fall through
@@ -159,9 +159,31 @@ export const getProfiles = () => {
   return cfg.config.profiles;
 };
 
+// Match exact profile name, falling back across PowerShell version/timeout label flips.
+export const findMatchingProfile = <T extends {name: string; kind?: string; config?: any}>(
+  profiles: T[] | undefined,
+  profileName: string
+): T | undefined => {
+  if (!profiles?.length || !profileName) return undefined;
+  const exact = profiles.find((p) => p.name === profileName);
+  if (exact) return exact;
+  const trimmed = profileName.trim();
+  if (!/^powershell(?:\s+\d+(?:\.\S*)?)?$/i.test(trimmed)) return undefined;
+  const major = /^powershell\s+(\d+)\b/i.exec(trimmed)?.[1];
+  return profiles.find((p) => {
+    if ((p as any).kind === 'agent') return false;
+    const n = p.name.trim();
+    if (!/^powershell(?:\s+\d+(?:\.\S*)?)?$/i.test(n)) return false;
+    const pMajor = /^powershell\s+(\d+)\b/i.exec(n)?.[1];
+    if (major === '5') return pMajor === '5';
+    if (major) return pMajor === major || !pMajor;
+    return pMajor !== '5';
+  });
+};
+
 export const getProfileConfig = (profileName: string): configOptions => {
   const {profiles, defaultProfile, ...baseConfig} = cfg.config;
-  const profileConfig = profiles.find((p) => p.name === profileName)?.config || {};
+  const profileConfig = findMatchingProfile(profiles, profileName)?.config || {};
   for (const key in profileConfig) {
     if (typeof baseConfig[key] === 'object' && !Array.isArray(baseConfig[key])) {
       baseConfig[key] = {...baseConfig[key], ...profileConfig[key]};

@@ -284,6 +284,15 @@ const replaceParent = (state: ITermState, parent: ITermGroup, child: ITermGroup)
     if (parent.tabName !== undefined) {
       updatedChild = updatedChild.set('tabName', parent.tabName);
     }
+    if ((parent as any).manualTabName !== undefined) {
+      updatedChild = updatedChild.set('manualTabName', (parent as any).manualTabName);
+    }
+    if ((parent as any).pinned !== undefined) {
+      updatedChild = updatedChild.set('pinned', (parent as any).pinned);
+    }
+    if ((parent as any).autosaveName !== undefined) {
+      updatedChild = updatedChild.set('autosaveName', (parent as any).autosaveName);
+    }
     if (parent.disableTitleInheritance !== undefined) {
       updatedChild = updatedChild.set('disableTitleInheritance', parent.disableTitleInheritance);
     }

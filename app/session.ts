@@ -155,6 +155,12 @@ export default class Session extends EventEmitter {
       });
       this.shell = null;
       this.ended = false;
+      const pickerCwd = this.cwd;
+      if (pickerCwd) {
+        setImmediate(() => {
+          if (!this.ended && this.cwd === pickerCwd) this.emit('cwd', pickerCwd);
+        });
+      }
       return;
     }
     this.shellState = {state: 'idle'};
@@ -413,8 +419,12 @@ fi
     // over the PTY (e.g. n8/docker) never reports its cwd via OSC 7, so the
     // path bar stays on home / terminal_status reports empty. The OSC 7 handler
     // below still updates cwd on every real prompt change.
-    if (this.cwd) {
-      this.emit('cwd', this.cwd);
+    // Defer initial cwd emit until window.ts attaches session listeners.
+    const initialCwd = this.cwd;
+    if (initialCwd) {
+      setImmediate(() => {
+        if (!this.ended && this.cwd === initialCwd) this.emit('cwd', initialCwd);
+      });
     }
 
     this.batcher = new DataBatcher(uid);

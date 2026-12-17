@@ -36,8 +36,14 @@ export const AUTOSAVE_MAX_WAIT_MS = 10000;
 export const TAB_AUTOSAVED_EVENT = 'hyperia-tab-autosaved';
 
 const bindings = new Map<string, TabAutosave>();
+const trackedSubtrees = new Map<string, Set<string>>();
+let activeFlush: (() => number) | null = null;
+let activeSeedSubtree: ((rootUid: string) => void) | null = null;
 
 export const getTabAutosave = (rootUid: string): TabAutosave | undefined => bindings.get(rootUid);
+
+/** Flush any dirty bound tab autosaves immediately (e.g. before quit or session-end). */
+export const flushTabAutosave = (): number => (activeFlush ? activeFlush() : 0);
 
 // Which saved names autosave, kept across restarts so restoring the saved tab
 // re-binds it. The bindings themselves stay per-tab and in memory.
@@ -60,14 +66,21 @@ export const isAutosaveName = (name: string): boolean => !!readNames()[name];
 
 export const setTabAutosave = (rootUid: string, binding: TabAutosave): void => {
   // One writer per saved name: the newest binding wins.
-  for (const [uid, b] of bindings) if (uid !== rootUid && b.name === binding.name) bindings.delete(uid);
+  for (const [uid, b] of bindings) {
+    if (uid !== rootUid && b.name === binding.name) {
+      bindings.delete(uid);
+      trackedSubtrees.delete(uid);
+    }
+  }
   bindings.set(rootUid, binding);
+  activeSeedSubtree?.(rootUid);
   writeNames({...readNames(), [binding.name]: true});
 };
 
 export const clearTabAutosave = (rootUid: string): void => {
   const b = bindings.get(rootUid);
   bindings.delete(rootUid);
+  trackedSubtrees.delete(rootUid);
   if (b) {
     const names = readNames();
     delete names[b.name];
@@ -77,7 +90,12 @@ export const clearTabAutosave = (rootUid: string): void => {
 
 /** The saved tab is gone (deleted): end every binding to it and forget the name. */
 export const forgetAutosaveName = (name: string): void => {
-  for (const [uid, b] of bindings) if (b.name === name) bindings.delete(uid);
+  for (const [uid, b] of bindings) {
+    if (b.name === name) {
+      bindings.delete(uid);
+      trackedSubtrees.delete(uid);
+    }
+  }
   const names = readNames();
   if (names[name]) {
     delete names[name];
@@ -99,7 +117,31 @@ export const bindRestoredTab = (rootUid: string, name: string | undefined, layou
     }
   }
   setTabAutosave(rootUid, {name, approved});
+  const groupKeys = Object.keys(layout.termGroups || {});
+  if (groupKeys.length > 0) trackedSubtrees.set(rootUid, new Set(groupKeys));
   return true;
+};
+
+// Resolve the current root UID for a bound tab when replaceParent re-keys a 2-pane unsplit.
+export const resolveAutosaveRootUid = (
+  full: SerializedLayout,
+  rootUid: string,
+  binding: TabAutosave,
+  knownGroupUids?: Set<string>
+): string | null => {
+  const tg = full.termGroups || {};
+  if (tg[rootUid] && !tg[rootUid].parentUid) return rootUid;
+  const roots = Object.values<any>(tg).filter((g) => g && !g.parentUid);
+  const byAttr = roots.find((g) => g.autosaveName === binding.name);
+  if (byAttr) return byAttr.uid;
+  if (knownGroupUids && knownGroupUids.size > 0) {
+    const promoted = roots.filter((g) => g.uid !== rootUid && knownGroupUids.has(g.uid));
+    if (promoted.length === 1) return promoted[0].uid;
+    if (promoted.length > 1) {
+      return (promoted.find((g) => g.uid !== full.activeRootGroup) || promoted[0]).uid;
+    }
+  }
+  return null;
 };
 
 /**
@@ -175,21 +217,90 @@ export const startTabAutosave = (
   // Saved name -> tab, so a result (which carries only the name) finds its tab.
   const inFlight = new Map<string, string>();
 
-  const flush = () => {
-    timer = null;
+  const childrenOf = (g: any): string[] => {
+    const raw = typeof g?.children?.asMutable === 'function' ? g.children.asMutable() : g?.children;
+    return Array.isArray(raw) ? raw : [];
+  };
+
+  const collectSubtreeUids = (tg: Record<string, any>, rootUid: string): Set<string> | null => {
+    const root = tg[rootUid];
+    if (!root || root.parentUid) return null;
+    const seen = new Set<string>();
+    const queue = [rootUid];
+    while (queue.length > 0) {
+      const uid = queue.shift()!;
+      const g = tg[uid];
+      if (!g || seen.has(uid)) continue;
+      seen.add(uid);
+      for (const child of childrenOf(g)) queue.push(child);
+    }
+    return seen;
+  };
+
+  const seedSubtree = (uid: string) => {
+    const tg = store.getState()?.termGroups?.termGroups || {};
+    const sub = collectSubtreeUids(tg, uid);
+    if (sub) trackedSubtrees.set(uid, sub);
+  };
+  activeSeedSubtree = seedSubtree;
+  for (const uid of bindings.keys()) seedSubtree(uid);
+
+  const syncSubtrees = (state: HyperState) => {
+    if (bindings.size === 0) return;
+    const tg = state.termGroups?.termGroups || {};
+    for (const [uid, binding] of [...bindings.entries()]) {
+      if (tg[uid] && !tg[uid].parentUid) {
+        const sub = collectSubtreeUids(tg, uid);
+        if (sub) trackedSubtrees.set(uid, sub);
+        continue;
+      }
+      const nextUid = resolveAutosaveRootUid(
+        {termGroups: tg, sessions: {}, activeRootGroup: state.termGroups?.activeRootGroup},
+        uid,
+        binding,
+        trackedSubtrees.get(uid)
+      );
+      if (nextUid && nextUid !== uid) {
+        bindings.delete(uid);
+        trackedSubtrees.delete(uid);
+        bindings.set(nextUid, binding);
+        const sub = collectSubtreeUids(tg, nextUid);
+        if (sub) trackedSubtrees.set(nextUid, sub);
+      }
+    }
+  };
+
+  const flush = (): number => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
     burstStart = 0;
     if (bindings.size === 0) {
-      return;
+      return 0;
     }
     const state = store.getState();
     const full = serializeLayoutState(state, getCommandLine) as SerializedLayout;
-    for (const [rootUid, binding] of bindings) {
-      const layout = buildAutosaveLayout(full, state.sessions.sessions as any, rootUid, binding.approved);
-      if (!layout) {
-        // Tab closed: the binding ends with it.
-        bindings.delete(rootUid);
+    let count = 0;
+    for (const [origUid, binding] of [...bindings.entries()]) {
+      const rootUid = resolveAutosaveRootUid(full, origUid, binding, trackedSubtrees.get(origUid));
+      if (!rootUid) {
+        bindings.delete(origUid);
+        trackedSubtrees.delete(origUid);
         continue;
       }
+      if (rootUid !== origUid) {
+        bindings.delete(origUid);
+        trackedSubtrees.delete(origUid);
+        bindings.set(rootUid, binding);
+      }
+      const layout = buildAutosaveLayout(full, state.sessions.sessions as any, rootUid, binding.approved);
+      if (!layout) {
+        bindings.delete(rootUid);
+        trackedSubtrees.delete(rootUid);
+        continue;
+      }
+      trackedSubtrees.set(rootUid, new Set(Object.keys(layout.termGroups)));
       const sig = autosaveSignature(layout);
       if (sig === binding.lastSaved) {
         continue;
@@ -197,19 +308,24 @@ export const startTabAutosave = (
       binding.lastSaved = sig;
       inFlight.set(binding.name, rootUid);
       rpc.emit('save tab workspace', {name: binding.name, overwrite: true, layout, autosave: true});
+      count += 1;
     }
+    return count;
   };
+  activeFlush = flush;
 
   const unsubscribe = store.subscribe(() => {
     if (bindings.size === 0) {
       return;
     }
-    const {termGroups, sessions} = store.getState();
+    const state = store.getState();
+    const {termGroups, sessions} = state;
     if (termGroups === seenGroups && sessions === seenSessions) {
       return;
     }
     seenGroups = termGroups;
     seenSessions = sessions;
+    syncSubtrees(state);
     const now = Date.now();
     if (!timer) {
       burstStart = now;
@@ -250,11 +366,28 @@ export const startTabAutosave = (
     }
   };
   rpc.on('save tab workspace result', onResult);
+  const onFlushReq = () => {
+    flush();
+  };
+  rpc.on('flush-tab-autosave', onFlushReq);
+  const hasWinEvents =
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function' &&
+    typeof window.removeEventListener === 'function';
+  if (hasWinEvents) {
+    window.addEventListener('beforeunload', onFlushReq);
+  }
 
   return () => {
     unsubscribe();
+    if (activeFlush === flush) activeFlush = null;
+    if (activeSeedSubtree === seedSubtree) activeSeedSubtree = null;
     rpc.removeListener('save tab workspace result', onResult);
     rpc.removeListener('tab workspaces list', onList);
+    rpc.removeListener('flush-tab-autosave', onFlushReq);
+    if (hasWinEvents) {
+      window.removeEventListener('beforeunload', onFlushReq);
+    }
     if (timer) {
       clearTimeout(timer);
     }

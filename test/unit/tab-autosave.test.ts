@@ -262,3 +262,47 @@ test('autosaveSignature ignores titles, focus, sizes and pids but not cwd, split
   resumed.sessions.s1.resumeOnce = {command: 'npm run dev', source: 'shell'};
   t.not(mod.autosaveSignature(resumed), mod.autosaveSignature(a));
 });
+
+test.serial('autosave survives un-splitting a 2-pane tab and flushes dirty changes immediately', (t) => {
+  const {mod, rpc} = load();
+  const store = fakeStore(hyperState('/a'));
+  const stop = mod.startTabAutosave(store, () => undefined, 5000);
+  t.teardown(stop);
+
+  mod.setTabAutosave('root', {name: 'SplitTab', approved: []});
+  // Un-split:leafB closed, replaceParent promotes leafA to root and removes root.
+  const wrap = (o: any) => ({...o, asMutable: () => o});
+  const unsplitState = {
+    termGroups: {
+      termGroups: {
+        leafA: {uid: 'leafA', parentUid: null, sessionUid: 's1', children: wrap([])}
+      },
+      activeRootGroup: 'leafA',
+      activeTermGroup: 'leafA',
+      activeSessions: wrap({leafA: 's1'})
+    },
+    sessions: {activeUid: 's1', sessions: {s1: {uid: 's1', cwd: '/after-unsplit'}}}
+  };
+  store.set(unsplitState);
+
+  // Still inside the 5s debounce window; flushTabAutosave writes immediately.
+  t.is(rpc.sent.filter(([ch]) => ch === 'save tab workspace').length, 0);
+  const flushed = mod.flushTabAutosave();
+  t.is(flushed, 1);
+  t.is(mod.getTabAutosave('root'), undefined);
+  t.is(mod.getTabAutosave('leafA')?.name, 'SplitTab');
+  const saves = rpc.sent.filter(([ch]) => ch === 'save tab workspace');
+  t.is(saves.length, 1);
+  t.is(saves[0][1].layout.activeRootGroup, 'leafA');
+  t.is(saves[0][1].layout.sessions.s1.cwd, '/after-unsplit');
+
+  // Subsequent change on the promoted root also flushes on 'flush-tab-autosave' RPC.
+  store.set({
+    ...unsplitState,
+    sessions: {activeUid: 's1', sessions: {s1: {uid: 's1', cwd: '/next-dir'}}}
+  });
+  rpc.emit('flush-tab-autosave');
+  const savesAfter = rpc.sent.filter(([ch]) => ch === 'save tab workspace');
+  t.is(savesAfter.length, 2);
+  t.is(savesAfter[1][1].layout.sessions.s1.cwd, '/next-dir');
+});

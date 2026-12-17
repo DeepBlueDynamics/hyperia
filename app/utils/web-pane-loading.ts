@@ -22,6 +22,30 @@ export type WebPaneLoadState = {
 
 export const ERR_ABORTED = -3;
 
+const SIDECAR_RETRY_ERRORS = new Set([-2, -100, -101, -102, -109, -118]);
+
+// True when `rawUrl` targets the local Hyperia sidecar HTTP server.
+export function isSidecarWebUrl(rawUrl: string | undefined, port: number | string = 9800): boolean {
+  if (!rawUrl) return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (u.hostname !== 'localhost' && u.hostname !== '127.0.0.1' && u.hostname !== '[::1]') return false;
+    return u.port === String(port);
+  } catch {
+    return false;
+  }
+}
+
+// True when a main-frame fail-load is a transient sidecar connection failure at boot.
+export function isSidecarConnectFailure(
+  rawUrl: string | undefined,
+  errorCode: number,
+  port: number | string = 9800
+): boolean {
+  return SIDECAR_RETRY_ERRORS.has(errorCode) && isSidecarWebUrl(rawUrl, port);
+}
+
 export const initialLoadState: WebPaneLoadState = {loading: false, pending: false, navSeq: 0};
 
 /** The loading state after `ev`. Returns `s` itself when nothing changed. */

@@ -37,7 +37,13 @@ export const filterLayoutToTab = (layout: SerializedLayout, rootUid: string): Se
     if (!g || termGroups[uid]) {
       continue;
     }
-    termGroups[uid] = g;
+    if ('autosaveName' in g) {
+      const rest = {...g};
+      delete rest.autosaveName;
+      termGroups[uid] = rest;
+    } else {
+      termGroups[uid] = g;
+    }
     for (const child of g.children || []) {
       queue.push(child);
     }

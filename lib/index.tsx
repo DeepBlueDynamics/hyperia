@@ -42,6 +42,7 @@ import {toNavigableUrl} from './utils/navigable-url';
 import {readLastUsedShell, reportLastUsedShell} from './utils/picker-shell';
 import {installLayoutScrollPin} from './utils/pin-layout-scroll';
 import * as plugins from './utils/plugins';
+import {flushTabAutosave, getTabAutosave} from './utils/tab-autosave';
 import {groupForPane} from './utils/term-groups';
 import {syncWebUrls} from './utils/web-url-sync';
 
@@ -924,17 +925,17 @@ rpc.on('open web pane req', ({url, isAgentInitiated}: {url?: string; isAgentInit
 const getSessionCommandLine = (uid: string): string | undefined => activeTerminals.get(uid)?.getCurrentCommandLine();
 
 rpc.on('get-layout-state-req', (req) => {
+  flushTabAutosave();
   const layoutState = {
-    // Echo the correlation id so main can route this reply to a workspace
-    // capture; absent for the legacy close-time save.
     requestId: req?.requestId,
-    ...serializeLayoutState(store_.getState(), getSessionCommandLine)
+    ...serializeLayoutState(store_.getState(), getSessionCommandLine, (uid) => getTabAutosave(uid)?.name)
   };
   rpc.emit('layout-state-reply', layoutState);
 });
 
 rpc.on('restore-layout-state', (savedState) => {
   store_.dispatch(termGroupActions.restoreLayoutState(savedState));
+  rpc.emit('layout-ready');
 });
 
 // Tab-scoped restore (#183): graft ONE saved tab (uids already remapped by

@@ -23,7 +23,7 @@ import {getConfig} from './config';
 import {raiseToastLayer} from './toast-layer';
 import {blitBitmap} from './utils/bitmap-blit';
 import {fullPageClip} from './utils/fullpage-clip';
-import {ERR_ABORTED, initialLoadState, nextLoadState} from './utils/web-pane-loading';
+import {ERR_ABORTED, initialLoadState, isSidecarConnectFailure, nextLoadState} from './utils/web-pane-loading';
 import type {WebPaneLoadEvent, WebPaneLoadState} from './utils/web-pane-loading';
 import {attachWebDownloads, initWebDownloads} from './web-downloads';
 
@@ -73,6 +73,8 @@ interface WebPaneEntry {
   // (hide-after-still / clear-still-after-show) can tell whether a newer
   // transition superseded it and bail instead of racing.
   swapToken?: number;
+  awaitingSidecar?: boolean;
+  sidecarRetries?: number;
 }
 
 // Keyed by pane uid (unique across windows).
@@ -313,6 +315,56 @@ function handleLoadFailure(
   }
   loadStates.set(wc, nextLoadState(loadStates.get(wc) ?? initialLoadState, ev));
   pushState(uid, {loading: false, error: {code: f.errorCode, description: f.description, url: f.url}});
+  const entry = panes.get(uid);
+  if (
+    entry &&
+    isSidecarConnectFailure(f.url || entry.url, f.errorCode, currentSidecarPort()) &&
+    (entry.sidecarRetries ?? 0) < 5
+  ) {
+    entry.awaitingSidecar = true;
+    scheduleSidecarProbe();
+  }
+}
+
+const currentSidecarPort = () => Number(process.env.HYPERIA_PORT) || 9800;
+let sidecarProbeTimer: ReturnType<typeof setTimeout> | null = null;
+let sidecarProbeAttempts = 0;
+
+function scheduleSidecarProbe() {
+  if (sidecarProbeTimer) return;
+  if (![...panes.values()].some((e) => e.awaitingSidecar && !viewGone(e))) return;
+  sidecarProbeTimer = setTimeout(() => {
+    sidecarProbeTimer = null;
+    if (sidecarProbeAttempts++ >= 40) {
+      sidecarProbeAttempts = 0;
+      return;
+    }
+    void fetch(`http://127.0.0.1:${currentSidecarPort()}/api/status`)
+      .then((res) => {
+        if (res.ok) reloadFailedSidecarPanes();
+        else scheduleSidecarProbe();
+      })
+      .catch(() => scheduleSidecarProbe());
+  }, 400);
+}
+
+// Reload sidecar-hosted web panes that failed with ERR_CONNECTION_REFUSED before sidecar startup.
+export function reloadFailedSidecarPanes(): number {
+  if (sidecarProbeTimer) {
+    clearTimeout(sidecarProbeTimer);
+    sidecarProbeTimer = null;
+  }
+  sidecarProbeAttempts = 0;
+  let count = 0;
+  for (const [uid, entry] of panes) {
+    if (!entry.awaitingSidecar || viewGone(entry)) continue;
+    entry.awaitingSidecar = false;
+    entry.sidecarRetries = (entry.sidecarRetries ?? 0) + 1;
+    pushState(uid, {loading: true, error: null});
+    if (entry.url) void entry.view.webContents.loadURL(entry.url).catch(() => {});
+    count += 1;
+  }
+  return count;
 }
 
 function stopPane(uid: string, wc: WebContents) {
@@ -385,7 +437,13 @@ function wireWebContents(initialUid: string, wc: WebContents) {
     });
   });
   wc.on('did-finish-load', () => {
-    applyLoadEvent(u(), wc, {type: 'finish-load'});
+    const uid = u();
+    const entry = panes.get(uid);
+    if (entry) {
+      entry.awaitingSidecar = false;
+      entry.sidecarRetries = 0;
+    }
+    applyLoadEvent(uid, wc, {type: 'finish-load'});
   });
   // Electron also emits did-fail-load for every non-aborted provisional failure; take only aborts here.
   wc.on('did-fail-provisional-load', (_e, errorCode, description, url, isMainFrame) => {

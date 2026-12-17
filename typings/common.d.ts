@@ -64,6 +64,7 @@ export type MainEvents = {
   close: never;
   /** Close this window without re-prompting about active processes (#148). */
   'close-no-confirm': never;
+  'layout-ready': never;
   command: string;
   data: {uid: string | null; data: string; escaped?: boolean};
   exit: {uid: string};
@@ -306,6 +307,7 @@ export type RendererEvents = {
   // requestId correlates a workspace capture (app/workspace.ts); the legacy
   // close-time save passes undefined and its reply routes to the old writer.
   'get-layout-state-req': {requestId?: string} | undefined;
+  'flush-tab-autosave': never;
   'restore-layout-state': any;
   /** Graft one saved tab into the running window (#183); uids pre-remapped. */
   'restore-tab-state': {layout: any; name?: string};

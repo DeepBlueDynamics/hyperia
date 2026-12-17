@@ -1,6 +1,12 @@
 import test from 'ava';
 
-import {ERR_ABORTED, initialLoadState, nextLoadState} from '../../app/utils/web-pane-loading';
+import {
+  ERR_ABORTED,
+  initialLoadState,
+  isSidecarConnectFailure,
+  isSidecarWebUrl,
+  nextLoadState
+} from '../../app/utils/web-pane-loading';
 import type {WebPaneLoadEvent, WebPaneLoadState} from '../../app/utils/web-pane-loading';
 
 const mainNav: WebPaneLoadEvent = {type: 'start-navigation', isMainFrame: true, isSameDocument: false};
@@ -107,4 +113,14 @@ test('a late abort of the old navigation does not clear the new pending one', (t
   t.true(s.pending);
   s = nextLoadState(s, settleNow(s));
   t.true(s.loading);
+});
+
+test('isSidecarWebUrl and isSidecarConnectFailure match only sidecar boot connection failures', (t) => {
+  t.true(isSidecarWebUrl('http://localhost:9800/shell', 9800));
+  t.true(isSidecarWebUrl('http://127.0.0.1:9800/dashboard#proto_viz', 9800));
+  t.false(isSidecarWebUrl('http://localhost:3000/app', 9800));
+  t.false(isSidecarWebUrl('https://example.com/shell', 9800));
+  t.true(isSidecarConnectFailure('http://localhost:9800/dashboard', -102, 9800));
+  t.false(isSidecarConnectFailure('http://localhost:9800/dashboard', ERR_ABORTED, 9800));
+  t.false(isSidecarConnectFailure('http://localhost:3000/dashboard', -102, 9800));
 });
