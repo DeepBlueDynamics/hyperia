@@ -54,8 +54,8 @@ const INSTALL_CATALOG: InstallEntry[] = [
   },
   {
     name: 'Nemesis8',
-    unix: 'curl -fsSL https://nemesis8.nuts.services/install.sh | sh',
-    win: 'irm https://nemesis8.nuts.services/install.ps1 | iex'
+    unix: 'curl -fsSL https://deepbluedynamics.com/nemesis8/install.sh | sh',
+    win: 'irm https://deepbluedynamics.com/nemesis8/install.ps1 | iex'
   },
   {
     name: 'Claude Code',
@@ -115,9 +115,9 @@ const writeStoredDefault = (key: string, value: string) => {
 const updateCommandFor = (nativeIsPowerShell: boolean): string =>
   isWindows
     ? nativeIsPowerShell
-      ? 'irm https://hyperia.nuts.services/install.ps1 | iex'
-      : 'powershell -c "irm https://hyperia.nuts.services/install.ps1 | iex"'
-    : 'curl -fsSL https://hyperia.nuts.services/install.sh | sh';
+      ? 'irm https://deepbluedynamics.com/hyperia/install.ps1 | iex'
+      : 'powershell -c "irm https://deepbluedynamics.com/hyperia/install.ps1 | iex"'
+    : 'curl -fsSL https://deepbluedynamics.com/hyperia/install.sh | sh';
 
 // Version strings compare with or without a leading "v" ("0.15.11" == "v0.15.11").
 const normalizeVersion = (v?: string): string => (v || '').trim().replace(/^v/i, '');
@@ -544,7 +544,7 @@ interface NewPanePickerState {
   lastUsedShell?: string;
   lastUsedAgent?: string;
   // Running Hyperia version (sidecar /api/status) and the latest published
-  // one (hyperia.nuts.services/version) — drives the footer's update row.
+  // one (deepbluedynamics.com/api/hyperia/version) — drives the footer's update row.
   currentVersion?: string;
   latestVersion?: string;
   // 'install' swaps the picker content for the agent install-instructions view.
@@ -610,7 +610,7 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
       })
       .catch(() => {});
     // The endpoint may return plain text ("0.15.11") or JSON ({version: …}).
-    fetch('https://hyperia.nuts.services/version')
+    fetch('https://deepbluedynamics.com/api/hyperia/version')
       .then((r) => r.text())
       .then((t) => {
         let v = t.trim();

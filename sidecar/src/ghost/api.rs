@@ -1023,7 +1023,7 @@ pub async fn get_agent_services() -> Json<serde_json::Value> {
 /// Curated Ollama allowlist — single source of truth: crate::models.
 const OLLAMA_CURATED: &[&str] = crate::models::OLLAMA_CURATED;
 
-/// GET /api/agent/models — the nemesis8.nuts.services/models catalog, cached
+/// GET /api/agent/models — the deepbluedynamics.com/api/nemesis8/models catalog, cached
 /// for its TTL (1h), with the ollama list filtered to the curated set.
 pub async fn get_agent_models() -> Json<serde_json::Value> {
     use std::sync::{Mutex, OnceLock};
@@ -1092,7 +1092,7 @@ pub async fn get_agent_models() -> Json<serde_json::Value> {
     }
     let fetched = async {
         let resp = reqwest::Client::new()
-            .get("https://nemesis8.nuts.services/models")
+            .get("https://deepbluedynamics.com/api/nemesis8/models")
             .timeout(Duration::from_secs(10))
             .send()
             .await

@@ -213,11 +213,17 @@ const SVC_DEFS = [
   {id:'grub', label:'Grub crawler', desc:'', port:6792, install:'grub'},
   {id:'transcription', label:'Transcription', desc:'', port:8765, install:'transcription'},
 ];
-const installLine = (name) => name === 'ollama'
-  ? (IS_WIN ? 'winget install Ollama.Ollama' : 'curl -fsSL https://ollama.com/install.sh | sh')
-  : IS_WIN
-  ? `irm https://${name}.nuts.services/install.ps1 | iex`
-  : `curl -fsSL https://${name}.nuts.services/install.sh | sh`;
+const installLine = (name) => {
+  if (name === 'ollama') return IS_WIN ? 'winget install Ollama.Ollama' : 'curl -fsSL https://ollama.com/install.sh | sh';
+  if (name === 'nemesis8') {
+    return IS_WIN
+      ? 'irm https://deepbluedynamics.com/nemesis8/install.ps1 | iex'
+      : 'curl -fsSL https://deepbluedynamics.com/nemesis8/install.sh | sh';
+  }
+  return IS_WIN
+    ? `irm https://${name}.nuts.services/install.ps1 | iex`
+    : `curl -fsSL https://${name}.nuts.services/install.sh | sh`;
+};
 let svcOpen = {};
 let svcState = {};
 

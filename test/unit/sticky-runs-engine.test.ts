@@ -222,7 +222,7 @@ test.serial('agent: n8 not installed halts and appends a notice to the result', 
   t.is(n.run_state.last_status, 'halted');
   t.regex(n.run_state.last_error, /isn't installed/);
   t.true(n.result.startsWith("old result\n\n> nemesis8 isn't installed. See Config → nemesis8 ("));
-  t.true(n.result.includes('https://nemesis8.nuts.services'));
+  t.true(n.result.includes('https://deepbluedynamics.com/nemesis'));
   t.is(n.text, 'weather', 'the prompt is never touched');
 });
 

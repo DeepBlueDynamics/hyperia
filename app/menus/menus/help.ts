@@ -13,7 +13,7 @@ const helpMenu = (commands: Record<string, string>, showAbout: () => void): Menu
     {
       label: `${app.name} Website`,
       click() {
-        void shell.openExternal('https://hyperia.nuts.services');
+        void shell.openExternal('https://deepbluedynamics.com/hyperia');
       }
     },
     {

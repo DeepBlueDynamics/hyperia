@@ -15,16 +15,12 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use tokio::sync::{Mutex, OnceCell};
 
-/// Kokoro V1.0 model assets. CPU inference only; ~120 MB total across the two
-/// files. Each is fetched from OUR CDN first (hyperia.nuts.services, served off
-/// our own Cloud Run site) and only falls back to the crate's upstream GitHub
-/// release if that fails — first URL that succeeds wins.
+/// Kokoro V1.0 model assets (~120 MB total across the two files), fetched
+/// directly from the upstream GitHub release.
 const ONNX_URLS: &[&str] = &[
-    "https://hyperia.nuts.services/models/kokoro-v1.0.int8.onnx",
     "https://github.com/mzdk100/kokoro/releases/download/V1.0/kokoro-v1.0.int8.onnx",
 ];
 const VOICES_URLS: &[&str] = &[
-    "https://hyperia.nuts.services/models/voices.bin",
     "https://github.com/mzdk100/kokoro/releases/download/V1.0/voices.bin",
 ];
 

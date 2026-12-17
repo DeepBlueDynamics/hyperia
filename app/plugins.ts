@@ -213,7 +213,7 @@ function syncPackageJSON() {
     version: '0.0.1',
     repository: 'DeepBlueDynamics/hyperia',
     license: 'MIT',
-    homepage: 'https://hyperia.nuts.services',
+    homepage: 'https://deepbluedynamics.com/hyperia',
     dependencies
   };
 

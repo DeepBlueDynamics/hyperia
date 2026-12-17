@@ -143,35 +143,17 @@ gh release edit vX.Y.Z --notes-file release-notes.md --prerelease --draft=false
 
 **Mark it `--prerelease`, not `--latest`, while signing is incomplete on any platform.** Promote to latest only when all artifacts are signed from a single source.
 
-### Step 8 — Deploy install scripts to hyperia-web
+### Step 8 — Deploy install scripts to `dbd-site` (`deepblue-517019`)
 
-The install scripts live in `site/` in this repo. After a release, copy them to the
-`DeepBlueDynamics/hyperia-web` repo root so they're served at the correct URLs:
+The install scripts live in `site/` in this repo and are served from `https://deepbluedynamics.com` via `dbd-site` (Cloud Run service `deepblue-site` in GCP project `deepblue-517019`):
 
-| Script | URL |
+| Script / Endpoint | URL |
 |--------|-----|
-| `site/install.ps1` | `https://hyperia.nuts.services/install.ps1` |
-| `site/install.sh` | `https://hyperia.nuts.services/install.sh` |
+| `site/install.ps1` | `https://deepbluedynamics.com/hyperia/install.ps1` |
+| `site/install.sh` | `https://deepbluedynamics.com/hyperia/install.sh` |
+| Version check API | `https://deepbluedynamics.com/api/hyperia/version` |
 
-Both scripts auto-detect platform/arch and pull the latest release from GitHub.
-The nginx server in `hyperia-web` serves them as `text/plain` — no changes needed
-to `nginx.conf` as long as the files are in the repo root.
-
-```bash
-# quick copy — assumes hyperia-web is cloned alongside this repo
-cp site/install.ps1 site/install.sh ../hyperia-web/
-cd ../hyperia-web && git add install.ps1 install.sh && git commit -m "Update install scripts for vX.Y.Z" && git push
-```
-
-After pushing, redeploy hyperia-web:
-
-```bash
-cd ../hyperia-web
-gcloud builds submit --tag gcr.io/gnosis-459403/hyperia-site --project gnosis-459403 --quiet
-gcloud run deploy hyperia-site --image gcr.io/gnosis-459403/hyperia-site --platform managed --region us-central1 --project gnosis-459403 --quiet
-```
-
-**hyperia-web is cloned at** `C:/Users/<you>/Code/DeepBlueDynamics/hyperia-web`.
+Both install scripts auto-detect platform/arch and pull the latest release from GitHub, and `/api/hyperia/version` serves the latest release version for the in-app picker check. Sync any `site/install.ps1` or `site/install.sh` updates to `dbd-site` and redeploy `deepblue-site` in project `deepblue-517019`.
 
 ### install.ps1 known pitfalls
 
@@ -205,7 +187,7 @@ gh api repos/DeepBlueDynamics/.github/contents/.github/profile/README.md
 | `.signing.env` missing or empty secret | Build succeeds but installer is unsigned |
 | Used secret ID instead of secret Value | Signing fails silently or with auth error |
 | Forgot to update DeepBlueDynamics profile | GitHub org page shows stale version |
-| Forgot to deploy install scripts to hyperia-web | `install.ps1` / `install.sh` download old version |
+| Forgot to sync install scripts to `dbd-site` | `install.ps1` / `install.sh` download old version |
 | Used `HttpClient` in install.ps1 | `Unable to find type [System.Net.Http.HttpClient]` via `irm \| iex` — use `HttpWebRequest` |
 | Published GH release without swapping CI Windows .exe for the local signed one | Users download an unsigned `.exe` even though signing is configured |
 | Marked release as `--latest` while macOS / Linux artifacts are unsigned | Misleading signal — users assume all artifacts are production-trusted |

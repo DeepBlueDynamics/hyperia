@@ -68,12 +68,12 @@ Any client supporting MCP streamable-HTTP can connect to `${HYPERIA_MCP_URL:-htt
 
 **macOS / Linux:**
 ```bash
-curl -fsSL https://hyperia.nuts.services/install.sh | sh
+curl -fsSL https://deepbluedynamics.com/hyperia/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-powershell -c "irm https://hyperia.nuts.services/install.ps1 | iex"
+powershell -c "irm https://deepbluedynamics.com/hyperia/install.ps1 | iex"
 ```
 
 *Prebuilt, signed release installers and nightly builds are also available on the [Releases](https://github.com/DeepBlueDynamics/hyperia/releases) page.*

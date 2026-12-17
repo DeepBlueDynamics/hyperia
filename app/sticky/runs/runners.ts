@@ -24,7 +24,7 @@ export type RunContext = {
   now?: () => number;
 };
 
-export const N8_INSTALL_URL = 'https://nemesis8.nuts.services';
+export const N8_INSTALL_URL = 'https://deepbluedynamics.com/nemesis';
 export const N8_POLL_MS = 5000;
 export const N8_TIMEOUT_MS = 15 * 60 * 1000;
 
