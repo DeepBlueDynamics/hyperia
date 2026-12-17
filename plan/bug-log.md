@@ -6,6 +6,7 @@ is committed but no installer has it yet.
 
 | # | Found | Bug | Cause | Fix | Status |
 |---|---|---|---|---|---|
+| 58 | 2026-11-27 | A terminal pane's screenshot often had the camera button's hover tooltip ("Click: screenshot · Shift+click…") in the image (Kord) | The screenshot captures the window's own paint for the pane's area, and the tooltip is plain DOM that shows on hover. The cursor is still on the button when the capture runs, so the tooltip hangs over the top-right of the terminal | Hide hovered tooltips for two painted frames around pane and tab capture, then restore them (`lib/utils/hide-for-capture.ts`); unit tests added | Fixed, unbuilt |
 | 57 | 2026-11-25 | The Saved Tabs pulldown in the new-pane chooser showed squares after tab names, which looked like broken emoji (Kord) | The row label added the pane count as "8▢", using the ▢ character as an icon | The label says "8 panes" | Fixed, unbuilt |
 | 56 | 2026-11-25 | The pane-access prompt blurred the whole window behind it (Kord: "remove the fuzz out") | A 1.5 px backdrop blur on the prompt's backdrop | Blur removed; the dim stays | Fixed, unbuilt |
 | 55 | 2026-11-25 | The pane-access prompt said "its tab is flashing" when no tab was flashing (Kord) | It said so for any pane but the one you're in, but the tab bar only flashes a background tab whose bell is unseen: never the active tab, a tab already looked at, or a pane in another window | The prompt uses the tab bar's own rule and says "flashing" only when the tab really flashes; tests added | Fixed, unbuilt |

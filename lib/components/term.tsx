@@ -24,6 +24,7 @@ import {altArrowSequence} from '../utils/alt-arrow-sequence';
 import {ctrlCaretSequence} from '../utils/ctrl-caret';
 import {isSafeExternalUrl} from '../utils/external-url';
 import {fileBrowserLabel, isLocalDir} from '../utils/file-browser';
+import {hideForCapture} from '../utils/hide-for-capture';
 import {acceleratorFor} from '../utils/keymaps';
 import {isPlainShell, pickNativeShell} from '../utils/native-shell';
 import {toNavigableUrl} from '../utils/navigable-url';
@@ -445,8 +446,10 @@ export default class Term extends React.PureComponent<
   // Mirrors the web pane's screenshot button; lives in the same nav cluster.
   captureScreenshot = async (e: React.MouseEvent): Promise<void> => {
     e.stopPropagation();
-    // Grab the icon BEFORE the await — React pools synthetic events.
-    const iconEl = (e.currentTarget as HTMLElement).querySelector('i');
+    // Grab the icon and tooltip BEFORE the await — React pools synthetic events.
+    const triggerEl = e.currentTarget as HTMLElement;
+    const iconEl = triggerEl.querySelector('i');
+    const tooltipEl = triggerEl.querySelector<HTMLElement>('.term_tooltip');
     const el = this.termWrapperRef;
     if (!el) return;
     const fullBuffer = e.shiftKey && !!this.term;
@@ -460,13 +463,15 @@ export default class Term extends React.PureComponent<
         }
       }
       if (!dataURL) {
-        const r = el.getBoundingClientRect();
-        // getBoundingClientRect is CSS px; capturePage wants window DIPs. They
-        // differ by the page zoom (Linux boots at 1.2), same as the web-pane
-        // bounds fix — scale so the captured rect lines up with the pane.
-        const zoom = webFrame.getZoomFactor() || 1;
-        dataURL = await ipcRenderer.invoke('term:capture', {
-          rect: {x: r.left * zoom, y: r.top * zoom, width: r.width * zoom, height: r.height * zoom}
+        dataURL = await hideForCapture(tooltipEl, () => {
+          const r = el.getBoundingClientRect();
+          // getBoundingClientRect is CSS px; capturePage wants window DIPs. They
+          // differ by the page zoom (Linux boots at 1.2), same as the web-pane
+          // bounds fix — scale so the captured rect lines up with the pane.
+          const zoom = webFrame.getZoomFactor() || 1;
+          return ipcRenderer.invoke('term:capture', {
+            rect: {x: r.left * zoom, y: r.top * zoom, width: r.width * zoom, height: r.height * zoom}
+          });
         });
       }
       if (!dataURL) return;

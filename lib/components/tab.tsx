@@ -2,6 +2,7 @@ import React, {forwardRef, useState, useRef, useEffect} from 'react';
 
 import type {TabProps} from '../../typings/hyper';
 import rpc from '../rpc';
+import {hideForCapture} from '../utils/hide-for-capture';
 import {clearTabAutosave, getTabAutosave, TAB_AUTOSAVED_EVENT} from '../utils/tab-autosave';
 
 import './tab.css';
@@ -213,7 +214,13 @@ const Tab = forwardRef<HTMLLIElement, TabProps>((props, ref) => {
       // window DIPs — scale by the page zoom (Linux boots at 1.2).
       const zoom = webFrame.getZoomFactor() || 1;
       const rectDip = {x: r.left * zoom, y: r.top * zoom, width: r.width * zoom, height: r.height * zoom};
-      const baseURL: string | null = await ipcRenderer.invoke('term:capture', {rect: rectDip});
+      // Hide any hovered DOM tooltips that hang into the active tab rect before capturing.
+      const tooltips = document.querySelectorAll<HTMLElement>(
+        '.terms_termGroupActive .term_tooltip, .terms_termGroupActive .pane-band-tooltip, .tabs_newTab_tooltip'
+      );
+      const baseURL: string | null = await hideForCapture(tooltips, () =>
+        ipcRenderer.invoke('term:capture', {rect: rectDip})
+      );
       if (!baseURL) return;
 
       // Composite native web-pane content over the blank areas of the base.
