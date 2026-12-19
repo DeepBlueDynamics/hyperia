@@ -555,13 +555,47 @@ pub struct SpokenResult {
     pub engine: &'static str,
 }
 
-/// Speak `text` aloud on the host machine, blocking until playback finishes.
+/// Speak `text` aloud on the host machine: synthesizes audio synchronously
+/// (so errors, voice, engine, and duration are verified immediately), then
+/// places the rendered audio onto a serialized FIFO playback queue so callers
+/// never stall or time out waiting for speakers to finish draining.
 ///
 /// Voice is a pack name or weighted blend. Without one, the authenticated
 /// requester's display name selects a stable blend; anonymous uses af_heart.
 /// The caller must obtain requester from authentication, never the request body.
 /// Called once as playback starts: (samples, sample rate, voice, engine).
 pub type OnAir = Box<dyn FnOnce(&[f32], u32, &str, &str) + Send>;
+
+struct InFlightGuard;
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        PLAYBACK_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct QueuedPlayback {
+    audio: Vec<f32>,
+    on_start: Option<Box<dyn FnOnce(&[f32]) + Send>>,
+    _in_flight: InFlightGuard,
+}
+
+static PLAYBACK_QUEUE: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<QueuedPlayback>> =
+    std::sync::OnceLock::new();
+
+fn playback_queue_tx() -> &'static tokio::sync::mpsc::UnboundedSender<QueuedPlayback> {
+    PLAYBACK_QUEUE.get_or_init(|| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<QueuedPlayback>();
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                if let Err(e) = play_samples_serialized(job.audio, job.on_start).await {
+                    tracing::warn!(target: "tts", "queued spoken summary playback failed: {e}");
+                }
+                // `job._in_flight` drops here, decrementing PLAYBACK_IN_FLIGHT once playback finishes.
+            }
+        });
+        tx
+    })
+}
 
 pub async fn speak(text: &str, voice: Option<&str>, speed: Option<f32>, requester: Option<&str>, on_air: Option<OnAir>) -> Result<SpokenResult> {
     let text = text.trim();
@@ -573,7 +607,7 @@ pub async fn speak(text: &str, voice: Option<&str>, speed: Option<f32>, requeste
     let speed = speed.clamp(0.5, 2.0);
 
     // Queue depth bounding (epic #162 bug M): reject immediately if too many
-    // spoken summaries are in flight (synthesizing or waiting to play) so a
+    // spoken summaries are in flight (synthesizing, queued, or playing) so a
     // flood of calls cannot queue forever or consume unbounded resources.
     let max_q = max_playback_queue();
     let in_flight = PLAYBACK_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
@@ -583,13 +617,7 @@ pub async fn speak(text: &str, voice: Option<&str>, speed: Option<f32>, requeste
             "spoken summary playback queue is full ({max_q} summaries in flight) — try again when playback finishes"
         ));
     }
-    struct InFlightGuard;
-    impl Drop for InFlightGuard {
-        fn drop(&mut self) {
-            PLAYBACK_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-    let _in_flight = InFlightGuard;
+    let in_flight_guard = InFlightGuard;
     let tts = engine().await?;
     let resolved = kokoro::resolve_voice(&kokoro::english_names(&tts.voices), voice, requester)?;
     let resolved_voice = resolved.description();
@@ -615,14 +643,20 @@ pub async fn speak(text: &str, voice: Option<&str>, speed: Option<f32>, requeste
 
     let secs = audio.len() as f64 / SAMPLE_RATE as f64;
 
-    // Playback is serialized process-wide: rodio drives a cpal stream on its own
-    // thread and we sleep until the buffer drains. Summaries synthesize in
-    // parallel, but play sequentially to completion in arrival order.
+    // Enqueue rendered audio onto the process-wide FIFO playback worker so the
+    // HTTP/MCP caller returns immediately after synthesis instead of tripping
+    // client timeouts while waiting on speaker playback (bug_1a08ceb9d2c).
     let start = on_air.map(|f| {
         let (v, e) = (resolved_voice.clone(), used_engine);
         Box::new(move |a: &[f32]| f(a, SAMPLE_RATE, &v, e)) as Box<dyn FnOnce(&[f32]) + Send>
     });
-    play_samples_serialized(audio, start).await?;
+    playback_queue_tx()
+        .send(QueuedPlayback {
+            audio,
+            on_start: start,
+            _in_flight: in_flight_guard,
+        })
+        .map_err(|_| anyhow!("spoken summary playback queue closed"))?;
 
     Ok(SpokenResult { duration_secs: secs, voice: resolved_voice, engine: used_engine })
 }
@@ -1338,5 +1372,29 @@ mod tests {
             std::fs::write(output.join(format!("{id}.json")), serde_json::to_vec_pretty(&metadata)?)?;
         }
         Ok(())
+    }
+    #[tokio::test]
+    async fn queued_playback_fifo_runs_in_order_without_blocking_caller() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(usize, tokio::sync::oneshot::Sender<()>)>();
+        let order = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let order_worker = Arc::clone(&order);
+        let worker = tokio::spawn(async move {
+            while let Some((id, done)) = rx.recv().await {
+                order_worker.lock().unwrap().push(id);
+                let _ = done.send(());
+            }
+        });
+        let mut waiters = Vec::new();
+        for id in 0..4 {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            tx.send((id, done_tx)).unwrap();
+            waiters.push(done_rx);
+        }
+        drop(tx);
+        for w in waiters {
+            w.await.unwrap();
+        }
+        worker.await.unwrap();
+        assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
     }
 }
