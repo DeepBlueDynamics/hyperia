@@ -1140,10 +1140,10 @@ async fn post_split(
     // Consent AFTER building the command so a pending prompt can HOLD the split
     // itself — approving then EXECUTES it (parity with held keystrokes) instead
     // of granting a permission the agent has to come back and re-use.
-    let split_purpose = if let Some(ref u) = url {
-        format!("Opening {} in a split web pane", toast_purpose_snippet(u, 110))
-    } else if let Some(ref c) = command {
-        format!("Splitting a pane to run: {}", toast_purpose_snippet(c, 90))
+    let split_purpose = if !url.trim().is_empty() {
+        format!("Opening {} in a split web pane", toast_purpose_snippet(&url, 110))
+    } else if !command.trim().is_empty() {
+        format!("Splitting a pane to run: {}", toast_purpose_snippet(&command, 90))
     } else {
         "Opening a new split shell pane".to_string()
     };
