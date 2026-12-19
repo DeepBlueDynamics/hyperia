@@ -243,12 +243,61 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		putCol(y++, title, C.mint, undefined, true)
 		if (large && y < base - 2) y++
 		const options = s.choices || []
-		const count = max(0, min(options.length, base - y - (s.notice ? 3 : 1), 8))
-		const offset = max(0, min(options.length - count, (s.choiceIndex ?? 0) - count + 1))
-		for (let n = offset; n < offset + count; n++) {
-			const curr = s.choiceIndex === n
-			link(start, y, bodyWidth, 'option:' + n)
-			putCol(y++, (curr ? '› ' : '  ') + options[n], curr ? C.mint : C.dim, curr ? '12332f' : undefined, curr)
+		const meta = Array.isArray(s.choiceMeta) ? s.choiceMeta : []
+		const hasGroups = meta.some(m => m && (m.group || m.badge))
+		if (!hasGroups) {
+			const count = max(0, min(options.length, base - y - (s.notice ? 3 : 1), 8))
+			const offset = max(0, min(options.length - count, (s.choiceIndex ?? 0) - count + 1))
+			for (let n = offset; n < offset + count; n++) {
+				const curr = s.choiceIndex === n
+				link(start, y, bodyWidth, 'option:' + n)
+				putCol(y++, (curr ? '› ' : '  ') + options[n], curr ? C.mint : C.dim, curr ? '12332f' : undefined, curr)
+			}
+		} else {
+			const rows = []
+			let lastGroup = ''
+			for (let n = 0; n < options.length; n++) {
+				const m = meta[n] || {}
+				const g = m.group || ''
+				if (g && g !== lastGroup) {
+					rows.push({kind: 'header', text: g})
+					lastGroup = g
+				}
+				rows.push({kind: 'option', idx: n, label: m.label || options[n], badge: m.badge || ''})
+			}
+			const room = max(0, min(rows.length, base - y - (s.notice ? 3 : 1), 16))
+			const selRow = rows.findIndex(r => r.kind === 'option' && r.idx === (s.choiceIndex ?? -1))
+			let offset = selRow >= 0 ? max(0, min(rows.length - room, selRow - room + 1)) : 0
+			if (selRow > 0 && rows[selRow - 1]?.kind === 'header' && offset === selRow && room > 1) {
+				offset = selRow - 1
+			}
+			for (let r = offset; r < offset + room; r++) {
+				const row = rows[r]
+				if (row.kind === 'header') {
+					const hdrColor = /container|nemesis/i.test(row.text) ? C.gold : /metal|local/i.test(row.text) ? C.blue : C.purple
+					putCol(y++, '▪ ' + row.text.toUpperCase(), hdrColor, undefined, true)
+					continue
+				}
+				const curr = s.choiceIndex === row.idx
+				const bg = curr ? '12332f' : undefined
+				const fg = curr ? C.mint : C.dim
+				link(start, y, bodyWidth, 'option:' + row.idx)
+				if (!centeredText && row.badge) {
+					const leftText = (curr ? '› ' : '  ') + row.label
+					const badgeLen = cells(row.badge).length
+					if (bg) put(start, y, ' '.repeat(bodyWidth), fg, bg, curr)
+					if (bodyWidth - badgeLen - 2 >= 8) {
+						put(start, y, clip(leftText, bodyWidth - badgeLen - 2), fg, bg, curr)
+						const badgeFg = curr ? C.mint : /container/i.test(row.badge) ? C.gold : /metal/i.test(row.badge) ? C.blue : C.low
+						put(start + bodyWidth - badgeLen, y, row.badge, badgeFg, bg, false)
+					} else {
+						put(start, y, clip(leftText, bodyWidth), fg, bg, curr)
+					}
+					y++
+				} else {
+					putCol(y++, (curr ? '› ' : '  ') + row.label, fg, bg, curr)
+				}
+			}
 		}
 		if (y < base - 1) putCol(y++, s.mode === 'restore' ? 'Enter a name to restore' : s.live ? 'Open beside the focused pane' : 'Preview beside the focused pane', C.low)
 	} else if (cfgMode) {

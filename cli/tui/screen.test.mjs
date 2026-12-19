@@ -83,3 +83,26 @@ test('Redraws are incremental, scrolling is bounded, resizes repaint', () => {
 	s.scroll = 0
 	assert.match(asText(frame(s, 60, 30).grid), /Last line/)
 })
+test('Grouped agent options render metal vs container sections and hit exact option indices', async () => {
+	const a = controller({
+		options: async () => [
+			{value: 'Claude Code', label: 'Claude Code', group: 'Local (metal)', badge: '[metal]'},
+			{value: 'Antigravity', label: 'Antigravity', group: 'Local (metal)', badge: '[metal]'},
+			{value: 'n8: opencode2', label: 'n8: opencode2', group: 'Nemesis8 (container)', badge: '[container]'},
+			{value: 'Hyperia', label: 'Hyperia', group: 'Built-in', badge: '[built-in]'}
+		]
+	})
+	await a.activate('agent')
+	const {grid, hits} = frame(a.state, 86, 36)
+	const text = asText(grid)
+	assert.match(text, /LOCAL \(METAL\)/)
+	assert.match(text, /NEMESIS8 \(CONTAINER\)/)
+	assert.match(text, /\[metal\]/)
+	assert.match(text, /\[container\]/)
+	const opt2 = hits.find(h => h.id === 'option:2')
+	assert.ok(opt2, 'expected hitbox for n8: opencode2')
+	// Row above option:2 is the NEMESIS8 (CONTAINER) header — must not be clickable
+	assert.equal(hitTest(a.state, 86, 36, opt2.x + 2, opt2.y - 1), null)
+	await a.activate(hitTest(a.state, 86, 36, opt2.x + 2, opt2.y))
+	assert.equal(a.state.input, 'n8: opencode2')
+})

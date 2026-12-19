@@ -352,6 +352,20 @@ export default class Term extends React.PureComponent<
           groupUid: (this.props as any).groupUid
         } as any);
       },
+      launchLocalAgent: (name: string, binPath: string) => {
+        const useCmdWrap = isWindows && (!binPath.includes('\\') || /\.(cmd|bat)$/i.test(binPath));
+        const launchShell = useCmdWrap ? 'C:\\Windows\\System32\\cmd.exe' : binPath;
+        const shellArgs = useCmdWrap ? ['/c', binPath] : [];
+        rpc.emit('new', {
+          isNewGroup: false,
+          cwd: (this.props as any).sessionCwd || (this.props as any).cwd,
+          activeUid: this.props.uid,
+          profile: name,
+          shell: launchShell,
+          shellArgs,
+          groupUid: (this.props as any).groupUid
+        } as any);
+      },
       submitUrl: (url: string) => this.submitUrl(url),
       openUrlInPane: (url: string) => {
         const groupUid = (this.props as any).groupUid;

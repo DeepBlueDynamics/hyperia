@@ -271,11 +271,11 @@ const Tabs = forwardRef<HTMLElement, TabsProps>((props, ref) => {
   }, []);
   const [layoutCloneDesc, setLayoutCloneDesc] = useState('');
   const openNewTabLayout = (layoutPattern: string, clone: boolean) => {
-    const launch = clone ? activeTabLaunch() : undefined;
-    if (launch && launch.profile !== 'picker') {
+    const launch = activeTabLaunch();
+    if (clone && launch && launch.profile !== 'picker') {
       rpc.emit('new', {isNewGroup: true, profile: launch.profile, cwd: launch.cwd, layoutPattern, clone: launch});
     } else {
-      rpc.emit('new', {isNewGroup: true, profile: 'picker', layoutPattern});
+      rpc.emit('new', {isNewGroup: true, profile: 'picker', cwd: launch?.cwd, layoutPattern});
     }
   };
   const layoutHint = `Click: new panes open pickers · Shift+click: clone ${layoutCloneDesc || 'the active pane'} into every pane`;

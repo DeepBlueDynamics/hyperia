@@ -8,7 +8,7 @@ const isWindows =
   (typeof navigator !== 'undefined' && ['Windows', 'Win16', 'Win32', 'WinCE'].includes(navigator.platform)) ||
   process.platform === 'win32';
 
-const AGENT_NAMES = new Set([
+export const AGENT_NAMES = new Set([
   'claude code',
   'nemesis8',
   'nemesis8 danger',
@@ -17,7 +17,14 @@ const AGENT_NAMES = new Set([
   'opencode',
   'grok',
   'hermes',
-  'pi'
+  'pi',
+  'gemini cli',
+  'aider',
+  'goose',
+  'amp',
+  'copilot cli',
+  'qwen code',
+  'cursor agent'
 ]);
 
 /** The shells a picker offers (non-agent, platform-fit; stock before custom). */

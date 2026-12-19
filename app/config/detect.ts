@@ -4,6 +4,7 @@
  */
 import {execSync} from 'child_process';
 import {existsSync} from 'fs';
+import {join} from 'path';
 import process from 'process';
 
 export interface DetectedProfile {
@@ -72,7 +73,19 @@ const AGENT_DEFS: AgentDef[] = [
     bins: ['pi'],
     installSh: 'npm install -g @earendil-works/pi-coding-agent --ignore-scripts',
     installPs: 'npm install -g @earendil-works/pi-coding-agent --ignore-scripts'
-  }
+  },
+  {
+    name: 'Gemini CLI',
+    bins: ['gemini'],
+    installSh: 'npm install -g @google/gemini-cli',
+    installPs: 'npm install -g @google/gemini-cli'
+  },
+  {name: 'Aider', bins: ['aider']},
+  {name: 'Goose', bins: ['goose']},
+  {name: 'Amp', bins: ['amp']},
+  {name: 'Copilot CLI', bins: ['copilot']},
+  {name: 'Qwen Code', bins: ['qwen']},
+  {name: 'Cursor Agent', bins: ['cursor-agent']}
 ];
 
 function safeExec(cmd: string, timeoutMs = 4000): string {
@@ -221,10 +234,23 @@ function detectWindows(): DetectedProfile[] {
   // Detection only: installed (binary on PATH) → launch profile. Missing agents
   // are NOT auto-installed — the picker's "install an agent" view shows the
   // install instructions and the user runs them.
+  const userHome = process.env.USERPROFILE || '';
+  const appData = process.env.APPDATA || '';
+  const extraWinDirs = [
+    userHome ? join(userHome, '.local', 'bin') : '',
+    appData ? join(appData, 'npm') : '',
+    userHome ? join(userHome, '.cargo', 'bin') : ''
+  ].filter(Boolean);
   const whereBin = (bins: string[]): string => {
     for (const b of bins) {
       const found = safeExec(`where ${b}`).trim();
       if (found && existsSync(found.split('\n')[0].trim())) return b;
+      for (const dir of extraWinDirs) {
+        for (const ext of ['.exe', '.cmd', '.bat', '']) {
+          const candidate = join(dir, `${b}${ext}`);
+          if (existsSync(candidate)) return candidate;
+        }
+      }
     }
     return '';
   };
@@ -271,10 +297,21 @@ function detectUnix(): DetectedProfile[] {
   // are NOT auto-installed — the picker's "install an agent" view shows the
   // install instructions and the user runs them.
   const unixShell = profiles[0]?.config.shell || '/bin/bash';
+  const unixHome = process.env.HOME || '';
+  const extraUnixDirs = [
+    unixHome ? join(unixHome, '.local', 'bin') : '',
+    unixHome ? join(unixHome, '.cargo', 'bin') : '',
+    '/opt/homebrew/bin',
+    '/usr/local/bin'
+  ].filter(Boolean);
   const whichBin = (bins: string[]): string => {
     for (const b of bins) {
       const found = safeExec(`which ${b}`).trim();
       if (found && existsSync(found)) return b;
+      for (const dir of extraUnixDirs) {
+        const candidate = join(dir, b);
+        if (existsSync(candidate)) return candidate;
+      }
     }
     return '';
   };

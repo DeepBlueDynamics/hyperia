@@ -118,6 +118,7 @@ export function controller({
 		history: [],
 		live,
 		choices: [],
+		choiceMeta: [],
 		choiceIndex: -1,
 		provider: live ? '' : 'ollama',
 		model: live ? 'Checking…' : 'qwen3:8b',
@@ -170,6 +171,7 @@ export function controller({
 		state.mode = mode
 		if (modes.includes(mode)) state.selected = modes.indexOf(mode)
 		state.choices = []
+		state.choiceMeta = []
 		state.choiceIndex = -1
 		state.scroll = 0
 		state.config.promptKind = ''
@@ -933,7 +935,28 @@ export function controller({
 		try {
 			const available = await options(mode, live)
 			if (id !== generation || state.mode !== mode || state.busy || !Array.isArray(available)) return
-			state.choices = available.filter(s => typeof s === 'string' && s && s === single(s))
+			const nextChoices = []
+			const nextMeta = []
+			for (const entry of available) {
+				if (typeof entry === 'string') {
+					if (entry && entry === single(entry)) {
+						nextChoices.push(entry)
+						nextMeta.push(null)
+					}
+				} else if (entry && typeof entry === 'object' && typeof entry.value === 'string') {
+					const val = entry.value
+					if (val && val === single(val)) {
+						nextChoices.push(val)
+						nextMeta.push({
+							label: typeof entry.label === 'string' && entry.label ? single(entry.label) : val,
+							group: typeof entry.group === 'string' ? single(entry.group) : '',
+							badge: typeof entry.badge === 'string' ? single(entry.badge) : ''
+						})
+					}
+				}
+			}
+			state.choices = nextChoices
+			state.choiceMeta = nextMeta
 			if (state.input === initialText && state.choices.length &&
 				(mode === 'restore' || (live && mode !== 'web' && !state.choices.includes(state.input)))) set(state.choices[0])
 			state.choiceIndex = state.choices.indexOf(state.input)

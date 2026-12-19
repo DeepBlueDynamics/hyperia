@@ -358,9 +358,90 @@ async fn docker_built_n8_providers() -> Vec<String> {
     }
 }
 
+/// Common local ("bare metal") coding agent harnesses detected on the host.
+const LOCAL_AGENT_DEFS: &[(&str, &[&str])] = &[
+    ("Claude Code", &["claude"]),
+    ("Antigravity", &["agy", "antigravity"]),
+    ("Codex", &["codex"]),
+    ("OpenCode", &["opencode"]),
+    ("Grok", &["grok"]),
+    ("Hermes", &["hermes"]),
+    ("Pi", &["pi"]),
+    ("Gemini CLI", &["gemini"]),
+    ("Aider", &["aider"]),
+    ("Goose", &["goose"]),
+    ("Amp", &["amp"]),
+    ("Copilot CLI", &["copilot"]),
+    ("Qwen Code", &["qwen"]),
+    ("Cursor Agent", &["cursor-agent"]),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LocalAgent {
+    pub name: String,
+    pub bin: String,
+    pub path: String,
+}
+
+fn candidate_bin_names(bin: &str) -> Vec<String> {
+    if cfg!(windows) {
+        vec![format!("{bin}.exe"), format!("{bin}.cmd"), format!("{bin}.bat"), bin.to_string()]
+    } else {
+        vec![bin.to_string()]
+    }
+}
+
+/// Fast, subprocess-free probe of local ("metal") agent CLIs in PATH and common
+/// per-user install directories (~/.local/bin, ~/.cargo/bin, %APPDATA%\npm, homebrew).
+pub fn detect_local_agents(
+    path_env: Option<&str>,
+    home: Option<&FsPath>,
+    appdata: Option<&FsPath>,
+) -> Vec<LocalAgent> {
+    let mut dirs: Vec<PathBuf> = path_env.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    if let Some(h) = home {
+        dirs.push(h.join(".local").join("bin"));
+        dirs.push(h.join(".cargo").join("bin"));
+    }
+    if let Some(a) = appdata {
+        dirs.push(a.join("npm"));
+    }
+    if !cfg!(windows) {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    let mut found = Vec::new();
+    for &(label, bins) in LOCAL_AGENT_DEFS {
+        'bins: for &bin in bins {
+            let names = candidate_bin_names(bin);
+            for dir in &dirs {
+                for n in &names {
+                    let p = dir.join(n);
+                    if p.is_file() {
+                        found.push(LocalAgent {
+                            name: label.to_string(),
+                            bin: bin.to_string(),
+                            path: p.to_string_lossy().to_string(),
+                        });
+                        break 'bins;
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn locate_local_agents() -> Vec<LocalAgent> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let appdata = if cfg!(windows) { std::env::var_os("APPDATA").map(PathBuf::from) } else { None };
+    detect_local_agents(std::env::var("PATH").ok().as_deref(), home.as_deref(), appdata.as_deref())
+}
+
 /// GET /api/n8/providers — loopback-only discovery of built Nemesis8 providers
-/// for the Hyperia picker's New Agent menu. Queries the local n8 gateway's
-/// `/providers` (when running) AND locally built `nemesis8-*` Docker images.
+/// and locally installed ("metal") coding harnesses for the Hyperia picker's
+/// New Agent menu. Queries the local n8 gateway's `/providers` (when running),
+/// locally built `nemesis8-*` Docker images, and local host CLIs in parallel.
 pub async fn get_providers(
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> ApiResult {
@@ -368,6 +449,7 @@ pub async fn get_providers(
         return err(StatusCode::FORBIDDEN, "n8 provider discovery is local-only.");
     }
     let bin = locate_n8();
+    let local_agents = locate_local_agents();
     let gw_fut = async {
         if health().await.is_none() {
             return None;
@@ -386,6 +468,7 @@ pub async fn get_providers(
             "installed": bin.is_some(),
             "path": bin.map(|b| b.to_string_lossy().to_string()),
             "providers": providers,
+            "local_agents": local_agents,
         })),
     )
 }
@@ -484,5 +567,32 @@ ubuntu
             extract_built_providers(Some(&gw), &["antigravity".into(), "opencode2".into()]),
             vec!["antigravity", "claude", "opencode2"]
         );
+    }
+
+    #[test]
+    fn detect_local_agents_finds_harnesses_in_path_and_user_dirs() {
+        let root = std::env::temp_dir().join(format!("n8-local-agents-{}", std::process::id()));
+        let path_dir = root.join("pathbin");
+        let home_dir = root.join("home");
+        let local_bin = home_dir.join(".local").join("bin");
+        let appdata = root.join("appdata");
+        let npm_dir = appdata.join("npm");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&npm_dir).unwrap();
+
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        std::fs::write(path_dir.join(format!("claude{ext}")), b"").unwrap();
+        std::fs::write(local_bin.join(format!("agy{ext}")), b"").unwrap();
+        std::fs::write(npm_dir.join(format!("gemini{ext}")), b"").unwrap();
+
+        let path_env = std::env::join_paths([path_dir.clone()]).unwrap();
+        let found = detect_local_agents(path_env.to_str(), Some(&home_dir), Some(&appdata));
+        let names: Vec<&str> = found.iter().map(|a| a.name.as_str()).collect();
+        assert!(names.contains(&"Claude Code"), "expected Claude Code in {names:?}");
+        assert!(names.contains(&"Antigravity"), "expected Antigravity in {names:?}");
+        assert!(names.contains(&"Gemini CLI"), "expected Gemini CLI in {names:?}");
+        assert!(!names.contains(&"Aider"), "unexpected Aider in {names:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

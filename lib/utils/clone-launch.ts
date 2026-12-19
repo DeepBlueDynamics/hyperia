@@ -25,12 +25,19 @@ const AGENT_PROFILE_NAMES = new Set([
   'opencode',
   'grok',
   'hermes',
-  'pi'
+  'pi',
+  'gemini cli',
+  'aider',
+  'goose',
+  'amp',
+  'copilot cli',
+  'qwen code',
+  'cursor agent'
 ]);
 
 export const isAgentProfile = (name: string, profiles: ProfileLike[] = []): boolean => {
   const lower = name.trim().toLowerCase();
-  if (AGENT_PROFILE_NAMES.has(lower)) return true;
+  if (lower.startsWith('n8: ') || AGENT_PROFILE_NAMES.has(lower)) return true;
   return profiles.some((p) => p?.name === name && p.kind === 'agent');
 };
 

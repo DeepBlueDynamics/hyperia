@@ -7,7 +7,7 @@ import rpc from '../rpc';
 import {profileFitsPlatform as fitsPlatform} from '../utils/native-shell';
 import {LS_LAST_SHELL, reportLastUsedShell, resolvePickerShell} from '../utils/picker-shell';
 
-import {pickerShellProfiles} from './new-pane-picker';
+import {AGENT_NAMES, pickerShellProfiles} from './new-pane-picker';
 
 type TuiController = ReturnType<typeof controller>;
 type TuiRenderer = ReturnType<typeof createRenderer>;
@@ -20,17 +20,20 @@ const isWindows =
   (typeof navigator !== 'undefined' && ['Windows', 'Win16', 'Win32', 'WinCE'].includes(navigator.platform)) ||
   process.platform === 'win32';
 
-const AGENT_NAMES = new Set([
-  'claude code',
-  'nemesis8',
-  'nemesis8 danger',
-  'antigravity',
-  'codex',
-  'opencode',
-  'grok',
-  'hermes',
-  'pi'
-]);
+const N8_WRAPPER_NAMES = new Set(['nemesis8', 'nemesis8 danger']);
+
+export interface PickerChoiceOption {
+  value: string;
+  label?: string;
+  group?: string;
+  badge?: string;
+}
+
+interface LocalAgentEntry {
+  name: string;
+  bin: string;
+  path: string;
+}
 
 const LS_DEFAULT_AGENT = 'hyperia.picker.defaultAgent';
 const LS_DEFAULT_SESSION = 'hyperia.picker.defaultSession';
@@ -110,6 +113,7 @@ export interface PickerTuiHostCallbacks {
   getDefaultProfile: () => string | undefined;
   launchProfile: (profile: string) => void;
   launchN8Provider: (provider: string, n8Path?: string) => void;
+  launchLocalAgent: (name: string, binPath: string) => void;
   submitUrl: (url: string) => void;
   openUrlInPane: (url: string) => void;
   openCustomModal: (kind: 'shell' | 'agent') => void;
@@ -128,6 +132,7 @@ export class PickerTuiHost {
   private savedWorkspaces: Array<{name: string; updatedAt?: string}> = [];
   private n8Providers: string[] = [];
   private n8Path = '';
+  private localAgents: LocalAgentEntry[] = [];
   private onWsList: (payload: {rows?: Array<{name: string; updatedAt?: string}>}) => void;
   private downPos: {x: number; y: number} | null = null;
   private boundEl: HTMLElement | null = null;
@@ -263,8 +268,22 @@ export class PickerTuiHost {
             (p: unknown): p is string => typeof p === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(p)
           )
         : [];
+      const locals: LocalAgentEntry[] = Array.isArray(data?.local_agents)
+        ? data.local_agents
+            .filter(
+              (a: any): a is LocalAgentEntry =>
+                a &&
+                typeof a.name === 'string' &&
+                a.name.trim().length > 0 &&
+                typeof a.bin === 'string' &&
+                typeof a.path === 'string' &&
+                a.path.trim().length > 0
+            )
+            .map((a: LocalAgentEntry) => ({name: a.name.trim(), bin: a.bin.trim(), path: a.path.trim()}))
+        : [];
       this.n8Providers = list;
       this.n8Path = typeof data?.path === 'string' ? data.path.trim() : '';
+      this.localAgents = locals;
       this.syncDefaults();
     } catch {
       /* sidecar or n8 unavailable */
@@ -276,22 +295,60 @@ export class PickerTuiHost {
     return pickerShellProfiles(this.cb.getProfiles() || []).map((p: any) => String(p.name));
   }
 
-  private agentNames(): string[] {
+  private agentEntries(): PickerChoiceOption[] {
     const profiles = (this.cb.getProfiles() || []).filter((p: any) => fitsPlatform(p, isWindows));
-    const names: string[] = [];
+    const metal: PickerChoiceOption[] = [];
+    const seenMetal = new Set<string>();
+    const container: PickerChoiceOption[] = [];
+    const seenContainer = new Set<string>();
+    const n8Wrappers: string[] = [];
+
     for (const p of profiles) {
       const n = String(p?.name || '').trim();
       if (!n) continue;
-      if (p.kind === 'agent' || AGENT_NAMES.has(n.toLowerCase())) {
-        if (!names.includes(n)) names.push(n);
+      const lower = n.toLowerCase();
+      if (N8_WRAPPER_NAMES.has(lower)) {
+        if (!n8Wrappers.includes(n)) n8Wrappers.push(n);
+        continue;
+      }
+      if (p.kind === 'agent' || AGENT_NAMES.has(lower)) {
+        if (!seenMetal.has(lower)) {
+          seenMetal.add(lower);
+          metal.push({value: n, label: n, group: 'Local (metal)', badge: '[metal]'});
+        }
+      }
+    }
+    for (const local of this.localAgents) {
+      const lower = local.name.toLowerCase();
+      if (!seenMetal.has(lower)) {
+        seenMetal.add(lower);
+        metal.push({value: local.name, label: local.name, group: 'Local (metal)', badge: '[metal]'});
       }
     }
     for (const prov of this.n8Providers) {
       const label = `n8: ${prov}`;
-      if (!names.includes(label)) names.push(label);
+      const lower = label.toLowerCase();
+      if (!seenContainer.has(lower)) {
+        seenContainer.add(lower);
+        container.push({value: label, label, group: 'Nemesis8 (container)', badge: '[container]'});
+      }
     }
-    if (!names.includes('Hyperia')) names.push('Hyperia');
-    return names;
+    for (const wrap of n8Wrappers) {
+      const lower = wrap.toLowerCase();
+      if (!seenContainer.has(lower)) {
+        seenContainer.add(lower);
+        container.push({value: wrap, label: wrap, group: 'Nemesis8 (container)', badge: '[container]'});
+      }
+    }
+
+    const builtIn: PickerChoiceOption[] = [
+      {value: 'Hyperia', label: 'Hyperia', group: 'Built-in', badge: '[built-in]'}
+    ];
+    return [...metal, ...container, ...builtIn];
+  }
+
+  private agentNames(): string[] {
+    return this.agentEntries().map((e) => e.value);
   }
 
   private computeDefaults(): {shell: string; agent: string; restore: string} {
@@ -323,14 +380,17 @@ export class PickerTuiHost {
     });
   }
 
-  private loadOptions(mode: string): Promise<string[]> {
+  private loadOptions(mode: string): Promise<Array<string | PickerChoiceOption>> {
     if (mode === 'web') return Promise.resolve(readWebHistory());
     if (mode === 'shell') {
       const shells = this.shellNames();
       return Promise.resolve([...shells, ADD_SHELL_LABEL]);
     }
     if (mode === 'agent') {
-      return this.refreshN8Providers().then(() => [...this.agentNames(), ADD_AGENT_LABEL]);
+      return this.refreshN8Providers().then(() => [
+        ...this.agentEntries(),
+        {value: ADD_AGENT_LABEL, label: ADD_AGENT_LABEL, group: 'Built-in', badge: ''}
+      ]);
     }
     if (mode === 'restore') {
       return Promise.resolve(this.savedWorkspaces.map((w) => w.name).filter(Boolean));
@@ -390,6 +450,16 @@ export class PickerTuiHost {
         return null;
       }
       writeStore(LS_DEFAULT_AGENT, value);
+      const hasProfile = (this.cb.getProfiles() || []).some(
+        (p: any) => String(p?.name || '').toLowerCase() === value.toLowerCase()
+      );
+      if (!hasProfile) {
+        const local = this.localAgents.find((a) => a.name.toLowerCase() === value.toLowerCase());
+        if (local) {
+          this.cb.launchLocalAgent(local.name, local.path || local.bin);
+          return null;
+        }
+      }
       this.cb.launchProfile(value);
       return null;
     }
