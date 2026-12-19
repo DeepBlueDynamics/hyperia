@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use crate::screen::ScreenBuffer;
 use crate::AppState;
 #[path = "pane_class.rs"]
-mod pane_class;
+pub(crate) mod pane_class;
 
 pub use pane_class::{
     ClassEvidence, Classification, DeliveryCandidate, FocusFacts, InputDisposition, NoticeDisposition,

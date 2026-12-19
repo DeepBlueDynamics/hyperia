@@ -47,7 +47,7 @@ impl MaximusMeta {
         }
     }
 
-    fn passthrough(chars_in: usize, reason: &str) -> Self {
+    pub(crate) fn passthrough(chars_in: usize, reason: &str) -> Self {
         Self {
             content_type: "unknown".into(),
             pattern: "none".into(),
