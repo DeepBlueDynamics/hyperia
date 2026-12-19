@@ -5131,6 +5131,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/pane/send", axum::routing::post(delivery_service::pane_send))
         .route("/api/terminal/run", axum::routing::post(delivery_service::terminal_run))
         .route("/api/delivery/status", axum::routing::get(delivery_service::status))
+        .route("/api/delivery/cancel", axum::routing::post(delivery_service::cancel))
         .route("/api/delivery/release-held", axum::routing::post(delivery_service::release_held))
         .route("/api/msg/inbox", axum::routing::get(messaging::inbox))
         .route("/api/msg/read", axum::routing::post(messaging::read))

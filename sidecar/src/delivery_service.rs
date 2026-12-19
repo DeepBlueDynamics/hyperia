@@ -365,13 +365,73 @@ fn refresh_mail_read_status(
     Ok(())
 }
 
+/// Explain why an active `Queued` non-mail operation is waiting, so callers
+/// polling `delivery_status` never see an opaque `"state": "queued"` with no
+/// reason (`bug_1a0d71febea`, `bug_1a0d71fc670`).
+fn queued_hold_reason(
+    op: &Operation,
+    candidate: Option<&crate::bridge::pane_class::DeliveryCandidate>,
+    electron_connected: bool,
+) -> Option<serde_json::Value> {
+    if op.state != State::Queued || op.kind == "mail" {
+        return None;
+    }
+    if !electron_connected {
+        return Some(serde_json::json!({
+            "code": "electron_disconnected",
+            "detail": "Waiting for Electron window bridge connection."
+        }));
+    }
+    let Some(candidate) = candidate else {
+        return Some(serde_json::json!({
+            "code": "pane_closed",
+            "detail": "Target pane is no longer registered."
+        }));
+    };
+    if candidate.focus_protected && candidate.actively_typed {
+        Some(serde_json::json!({
+            "code": "human_focus_and_typing",
+            "detail": "Held because the human is focused on and actively typing in the target pane."
+        }))
+    } else if candidate.focus_protected {
+        Some(serde_json::json!({
+            "code": "human_focus_protected",
+            "detail": "Held because the human's keyboard focus is in the target pane (a Send-now toast is shown when available)."
+        }))
+    } else if candidate.actively_typed {
+        Some(serde_json::json!({
+            "code": "human_actively_typed",
+            "detail": "Held because the human recently typed in the target pane; waiting for typing lockout to expire."
+        }))
+    } else {
+        Some(serde_json::json!({
+            "code": "queued_for_delivery",
+            "detail": "Approved and ready; waiting for the next delivery tick."
+        }))
+    }
+}
+
 pub async fn status(HttpState(state): HttpState<AppState>, headers: HeaderMap, Query(params): Query<HashMap<String, String>>)
     -> Result<OperationResponse, ApiError> {
     let who = messaging::actor(&state.bridge, &headers).await?;
     let id = params.get("id").ok_or_else(|| messaging::error(StatusCode::BAD_REQUEST, "Operation id required."))?;
     // Authorize the operation owner BEFORE consulting message receipts.
     let op = store().await?.get(id, &who.requester).await.map_err(operation_error)?;
+    let hold_reason = if op.state == State::Queued && op.kind != "mail" {
+        let connected = state.bridge.is_connected().await;
+        let candidate = if connected {
+            state.bridge.classification_for(&op.target).await
+        } else {
+            None
+        };
+        queued_hold_reason(&op, candidate.as_ref(), connected)
+    } else {
+        None
+    };
     let mut body = response_body(op);
+    if let Some(reason) = hold_reason {
+        body.0["hold_reason"] = reason;
+    }
     if let Some((_, state, outcome)) = COMPLETIONS.lock().await.iter().find(|(pending, _, _)| pending == id) {
         body.0["completion_pending"] = serde_json::json!({"state": state, "outcome": outcome});
     }
@@ -381,6 +441,25 @@ pub async fn status(HttpState(state): HttpState<AppState>, headers: HeaderMap, Q
             .map_err(messaging::mailbox_error)?;
     }
     Ok((StatusCode::OK, body))
+}
+
+/// Cancel one of the caller's own `AwaitingApproval` or `Queued` operations
+/// (`bug_1a0d71febea`, `bug_1a0d71fc670`).
+pub async fn cancel(HttpState(state): HttpState<AppState>, headers: HeaderMap, Json(req): Json<serde_json::Value>)
+    -> Result<OperationResponse, ApiError> {
+    let _gate = WORKFLOW.lock().await;
+    let who = messaging::actor(&state.bridge, &headers).await?;
+    let id = req["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| messaging::error(StatusCode::BAD_REQUEST, "Operation id required."))?;
+    let op = store().await?.cancel(id, &who.requester).await.map_err(operation_error)?;
+    HELD.lock().await.forget(id);
+    let _ = state.bridge.notify(serde_json::json!({
+        "type": "InputHeldCleared", "opId": op.id, "pane": op.target,
+    })).await;
+    Ok((StatusCode::OK, response_body(op)))
 }
 
 async fn finish(store: &DeliveryStore, op: &Operation, state: State, outcome: serde_json::Value) {
@@ -654,6 +733,26 @@ mod tests {
         let (body, submit) = normalize_agent_enter("echo hi\n".into(), false, false);
         assert_eq!(body, "echo hi\n");
         assert!(!submit);
+    }
+
+    #[test]
+    fn queued_hold_reason_reports_focus_typing_disconnect_and_closed_pane() {
+        use crate::bridge::pane_class::{Classification, FocusFacts, PaneClass, decide};
+        let mut op = Operation {
+            id: "op1".into(), requester: "agent:alice".into(), target: "p1".into(),
+            kind: "shell".into(), payload: serde_json::json!({}), submit: true,
+            idempotency_key: None, expires_ms: 0, created_ms: 0,
+            state: State::Queued, consent_id: None, outcome: None,
+        };
+        let cls = Classification { class: PaneClass::ShellPrompt, summary: "shell prompt".into() };
+        let focused = decide(cls.clone(), FocusFacts { pane_is_keyboard_focus: true, hyperia_foreground: true, actively_typed: false });
+        assert_eq!(queued_hold_reason(&op, Some(&focused), true).unwrap()["code"], "human_focus_protected");
+        let typing = decide(cls.clone(), FocusFacts { pane_is_keyboard_focus: false, hyperia_foreground: true, actively_typed: true });
+        assert_eq!(queued_hold_reason(&op, Some(&typing), true).unwrap()["code"], "human_actively_typed");
+        assert_eq!(queued_hold_reason(&op, None, false).unwrap()["code"], "electron_disconnected");
+        assert_eq!(queued_hold_reason(&op, None, true).unwrap()["code"], "pane_closed");
+        op.state = State::Submitted;
+        assert!(queued_hold_reason(&op, Some(&focused), true).is_none());
     }
 }
 

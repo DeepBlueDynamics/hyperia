@@ -80,6 +80,25 @@ test('submit false preserves exact shell text without Enter', async (t) => {
   t.deepEqual(writes, ['echo hello']);
 });
 
+test('multiline shell submit converts LF/CRLF to CR in order and strips trailing newlines (bug_1a26b245807)', async (t) => {
+  const writes: string[] = [];
+  const cmd = 'docker build .\ndocker run -c "\r\nprint(1)\nprint(2)\n"\n';
+  const result = await submitInput(
+    {text: cmd, submit: true, agent: false},
+    {
+      alive: () => true,
+      protected: () => false,
+      write: (s) => {
+        writes.push(s);
+      },
+      settle: () => Promise.resolve()
+    }
+  );
+  t.is(result.state, 'submitted');
+  t.deepEqual(writes, ['docker build .\rdocker run -c "\rprint(1)\rprint(2)\r"', '\r']);
+  t.false(writes.join('').includes('\n'), 'must never send raw LF (Ctrl+J) to ConPTY/PSReadLine');
+});
+
 test('gone target writes nothing and transport failure is indeterminate', async (t) => {
   const gone = await submitInput(
     {text: 'hello', submit: true, agent: true},

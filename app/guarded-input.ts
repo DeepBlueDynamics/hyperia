@@ -16,6 +16,20 @@ export interface InputOutcome {
   state: 'deferred' | 'submitted' | 'failed' | 'indeterminate';
   detail: string;
 }
+/**
+ * Normalize shell input line endings before writing to a PTY.
+ *
+ * Windows ConPTY / PSReadLine treats raw LF (`\n`, 0x0A) as Ctrl+J
+ * (`InsertLineAbove` / `AddLine`), which inserts each subsequent line ABOVE the
+ * previous one and scrambles multiline commands in reverse order
+ * (`bug_1a26b245807`). Converting interior CRLF/LF to CR (`\r`, 0x0D = Enter)
+ * preserves exact top-to-bottom order on both Windows ConPTY and Unix PTYs.
+ */
+export function normalizeShellInput(text: string, submit: boolean): string {
+  if (!submit) return text;
+  return text.replace(/[\r\n]+$/, '').replace(/\r\n|\n/g, '\r');
+}
+
 export async function submitInput(input: InputAttempt, transport: InputTransport): Promise<InputOutcome> {
   if (!transport.alive()) return {state: 'failed', detail: 'Target pane incarnation is gone.'};
   if (transport.protected()) return {state: 'deferred', detail: 'Human focus or typing protects this pane.'};
@@ -24,7 +38,8 @@ export async function submitInput(input: InputAttempt, transport: InputTransport
     attempted = true;
     // Stamped before the write so typing during settle counts as the human's.
     const writtenAt = Date.now();
-    transport.write(input.agent ? `\x1b[200~${input.text}\x1b[201~` : input.text);
+    const body = input.agent ? `\x1b[200~${input.text}\x1b[201~` : normalizeShellInput(input.text, input.submit);
+    transport.write(body);
     if (input.submit) {
       if (input.agent) await transport.settle();
       if (!transport.alive() || transport.protected()) {

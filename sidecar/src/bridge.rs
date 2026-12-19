@@ -458,6 +458,9 @@ struct BridgeInner {
     /// A pane that re-registers with the same pid gets its screen back instead
     /// of a blank one (an idle pane would otherwise read blank until it prints).
     parked_screens: Mutex<HashMap<String, (u32, ScreenBuffer)>>,
+    /// Panes whose PID just changed on reconnect; stay blank until the new
+    /// incarnation emits bytes instead of falling back to the prior PID's scrollback.
+    replaced_incarnations: Mutex<std::collections::HashSet<String>>,
     /// Lume-backed per-shell log store (BM25 search + pickle-to-disk).
     lume: crate::lume_store::LumeStore,
     /// Cross-pane access consent ledger (pending prompts + active grants).
@@ -510,6 +513,7 @@ impl Bridge {
                 msg_notify: Mutex::new(HashMap::new()),
                 output_subs: Mutex::new(HashMap::new()),
                 parked_screens: Mutex::new(HashMap::new()),
+            replaced_incarnations: Mutex::new(std::collections::HashSet::new()),
                 lume: crate::lume_store::LumeStore::new(),
                 perms,
                 identity,
@@ -1627,17 +1631,35 @@ impl Bridge {
     }
 
     pub async fn get_screen_text_by_uid(&self, uid: &str) -> String {
-        let sessions = self.inner.sessions.lock().await;
-        if let Some(info) = sessions.get(uid) {
+        let (screen_text, rows) = {
+            let sessions = self.inner.sessions.lock().await;
+            let Some(info) = sessions.get(uid) else {
+                return "No screen data".into();
+            };
             let dump = info.screen.screen_dump();
-            dump.lines
+            let text = dump
+                .lines
                 .iter()
                 .map(|l| l.text.as_str())
                 .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            "No screen data".into()
+                .join("\n");
+            (text, info.rows.max(24) as usize)
+        };
+        if !screen_text.trim().is_empty() {
+            return screen_text;
         }
+        // Screen mirror is blank (e.g. sidecar restarted or vt100 reset while
+        // the pane sat idle at a prompt — bug_1a28577a42e). Fall back to the
+        // pane's captured scrollback tail unless a brand-new PID replaced it.
+        if !self.inner.replaced_incarnations.lock().await.contains(uid) {
+            if let Some((lines, _total)) = self.inner.lume.tail_shell(uid, rows).await {
+                let tail = lines.join("\n");
+                if !tail.trim().is_empty() {
+                    return tail;
+                }
+            }
+        }
+        screen_text
     }
 
     /// Send keys to a session and collect PTY output until `quiet_ms` of silence.
@@ -2235,13 +2257,21 @@ impl Bridge {
                     *focused_window_id = Some(window_id);
                 }
                 drop(focused_window_id);
-                let screen = match self.inner.parked_screens.lock().await.remove(&uid) {
+                let (screen, pid_replaced) = match self.inner.parked_screens.lock().await.remove(&uid) {
                     Some((parked_pid, mut screen)) if parked_pid == pid && pid != 0 => {
                         screen.resize(rows, cols);
-                        screen
+                        (screen, false)
                     }
-                    _ => ScreenBuffer::new(rows, cols, 1000),
+                    Some((parked_pid, _)) if parked_pid != pid => {
+                        (ScreenBuffer::new(rows, cols, 1000), true)
+                    }
+                    _ => (ScreenBuffer::new(rows, cols, 1000), false),
                 };
+                if pid_replaced {
+                    self.inner.replaced_incarnations.lock().await.insert(uid.clone());
+                } else {
+                    self.inner.replaced_incarnations.lock().await.remove(&uid);
+                }
                 self.inner.sessions.lock().await.insert(
                     uid,
                     SessionInfo {
@@ -2448,13 +2478,13 @@ impl Bridge {
                         let mut sessions = self.inner.sessions.lock().await;
                         if let Some(info) = sessions.get_mut(uid) {
                             info.screen.process(&bytes);
-                            // Freshness stamp for the pulse idle-gate: any PTY output
-                            // means the view isn't parked. A streaming/thinking agent
-                            // keeps this current; a silent prompt lets it go stale.
                             info.last_output_at = Some(std::time::Instant::now());
                             info.out_meter.record(&bytes);
                         }
                         drop(sessions);
+                        if !bytes.is_empty() {
+                            self.inner.replaced_incarnations.lock().await.remove(uid);
+                        }
                         // Append ANSI-stripped text to the lume per-shell log
                         // (the searchable store of record beyond the screen ring).
                         self.inner.lume.append_shell_bytes(uid, &bytes).await;
@@ -2930,6 +2960,13 @@ mod tests {
             bridge.park_sessions().await;
             bridge.handle_message(&reg(43)).await; // a different process in that pane
             assert!(!bridge.get_screen_text_by_uid("p1").await.contains("PS C:"), "new pid starts blank");
+
+            // Fresh registration with empty vt100 buffer (e.g. after sidecar restart)
+            // falls back to lume scrollback instead of returning blank lines (bug_1a28577a42e).
+            bridge.inner.lume.append_shell_bytes("p2", b"PS D:\\work> \r\n").await;
+            let reg_p2 = serde_json::json!({"type": "SessionRegister", "uid": "p2", "pid": 99, "rows": 5, "cols": 20}).to_string();
+            bridge.handle_message(&reg_p2).await;
+            assert!(bridge.get_screen_text_by_uid("p2").await.contains("PS D:\\work>"), "blank mirror must fall back to lume scrollback");
         });
     }
 

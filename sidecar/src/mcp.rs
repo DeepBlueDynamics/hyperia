@@ -224,6 +224,8 @@ pub struct PaneBindRequest {
 pub struct DeliveryStatusRequest {
     /// Operation ID returned by a send or terminal-run request.
     pub id: String,
+    /// Optional: pass true to cancel your own queued or awaiting-approval operation.
+    pub cancel: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -1106,19 +1108,31 @@ impl HyperiaMcp {
     }
 
     /// Apply Maximus to a tool result string. Returns annotated content.
+    /// Caps extraction strictly below the 30s MCP request deadline (bug_1a036a4fbd9)
+    /// and falls back cleanly to raw text on timeout instead of aborting the call.
     async fn maximus_filter(&self, text: &str, focus: Option<&str>, raw: bool) -> String {
         let focus = focus.unwrap_or("").trim();
         let focus_used = !focus.is_empty();
         if !raw && !focus_used && text.len() < FOCUS_MIN_CHARS {
             return text.to_string();
         }
-        let mr = self.compressor.extract_maximus(text, focus, raw).await;
-        let annotation = ContextCompressor::format_annotation(&mr.meta, focus_used, raw);
-        if annotation.is_empty() {
-            mr.content
-        } else {
-            format!("{}{}", annotation, mr.content)
+        if raw {
+            let mr = self.compressor.extract_maximus(text, focus, true).await;
+            let annotation = ContextCompressor::format_annotation(&mr.meta, focus_used, true);
+            return if annotation.is_empty() {
+                mr.content
+            } else {
+                format!("{}{}", annotation, mr.content)
+            };
         }
+        const MAXIMUS_MCP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(18);
+        maximus_with_deadline(
+            self.compressor.extract_maximus(text, focus, false),
+            MAXIMUS_MCP_DEADLINE,
+            text,
+            focus_used,
+        )
+        .await
     }
 
     // -- Runtime-feedback helpers shared by terminal_run and terminal_keys --
@@ -2235,8 +2249,13 @@ impl HyperiaMcp {
         Ok(CallToolResult::success(vec![Content::text(resp)]))
     }
 
-    #[tool(description = "Read the state and outcome of your own retained delivery operation. Submitted means transport submission, not recipient read acknowledgement. Failed or indeterminate operations are never silently replayed.")]
+    #[tool(description = "Read the state, hold_reason (when queued), and outcome of your own retained delivery operation — or pass cancel=true to cancel a queued/awaiting-approval operation. Submitted means transport submission, not recipient read acknowledgement. Failed or indeterminate operations are never silently replayed.")]
     async fn delivery_status(&self, Parameters(req): Parameters<DeliveryStatusRequest>, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        if req.cancel == Some(true) {
+            let body = serde_json::json!({"id": req.id});
+            let resp = self.post_json_as("/api/delivery/cancel", &body, forwarded_auth(&ctx).as_deref()).await?;
+            return Ok(CallToolResult::success(vec![Content::text(resp)]));
+        }
         let path = format!("/api/delivery/status?id={}", urlencoding::encode(&req.id));
         let resp = self.get_as(&path, forwarded_auth(&ctx).as_deref()).await?;
         Ok(CallToolResult::success(vec![Content::text(resp)]))
@@ -4796,5 +4815,60 @@ mod sticky_param_tests {
         assert!(serde_json::from_value::<StickyNoteRunRequest>(serde_json::json!({"id": "a", "when": "now", "target": "notify", "approved": {"at": 1}})).is_err());
         let schema = serde_json::to_value(schemars::schema_for!(StickyNoteRunRequest)).unwrap().to_string();
         assert!(schema.contains("\"notify\"") && schema.contains("\"interval\""), "enums in schema: {schema}");
+    }
+
+    #[tokio::test]
+    async fn maximus_with_deadline_falls_back_to_raw_on_timeout() {
+        let slow = async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            crate::ghost::compressor::MaximusResult {
+                content: "never".into(),
+                meta: crate::ghost::compressor::MaximusMeta::passthrough(5, "slow"),
+            }
+        };
+        let out = maximus_with_deadline(
+            slow,
+            std::time::Duration::from_millis(20),
+            "PS C:\\> raw screen output",
+            false,
+        )
+        .await;
+        assert!(out.contains("tokenmax:passthrough"), "expected passthrough header: {out}");
+        assert!(out.contains("PS C:\\> raw screen output"), "expected raw fallback body: {out}");
+    }
+}
+
+/// Run a Maximus extraction future with a hard deadline strictly below the MCP
+/// request timeout (`bug_1a036a4fbd9`). On timeout, fall back cleanly to raw text.
+async fn maximus_with_deadline<F>(
+    fut: F,
+    deadline: std::time::Duration,
+    raw_text: &str,
+    focus_used: bool,
+) -> String
+where
+    F: std::future::Future<Output = crate::ghost::compressor::MaximusResult>,
+{
+    match tokio::time::timeout(deadline, fut).await {
+        Ok(mr) => {
+            let annotation = ContextCompressor::format_annotation(&mr.meta, focus_used, false);
+            if annotation.is_empty() {
+                mr.content
+            } else {
+                format!("{}{}", annotation, mr.content)
+            }
+        }
+        Err(_) => {
+            tracing::warn!(
+                "maximus_filter timed out after {}s; falling back to raw output ({} chars)",
+                deadline.as_secs(),
+                raw_text.len()
+            );
+            format!(
+                "[tokenmax:passthrough — extraction timed out after {}s; raw output follows]\n{}",
+                deadline.as_secs(),
+                raw_text
+            )
+        }
     }
 }

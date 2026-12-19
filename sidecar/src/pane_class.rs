@@ -39,6 +39,15 @@ const SHELL_TOKENS: &[&str] = &[
     "bash", "cmd", "dash", "fish", "nu", "powershell", "pwsh", "sh", "zsh",
 ];
 
+/// Interactive remote shell transports that may receive `terminal_run` commands
+/// (subject to the usual drive consent, focus guards, and alt-screen check —
+/// remote `vim`/`htop` still hits `alt_screen == Some(true)` and is blocked).
+const REMOTE_SHELL_TOKENS: &[&str] = &["ssh", "mosh", "slogin"];
+
+/// Runtime executables commonly spawned as an agent's own interpreter or MCP
+/// child process (`claude --resume` → `node`, `codex.cmd` → `node`, etc.).
+const AGENT_CHILD_RUNTIMES: &[&str] = &["node", "bun", "deno", "python", "python3", "uv"];
+
 /// What the process walk and shell integration actually showed.
 /// Callers fill this. This module does not read the terminal screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +100,8 @@ impl ClassEvidence {
 pub enum PaneClass {
     /// Live known shell, integration says idle, no foreign child, no agent.
     ShellPrompt,
+    /// Known shell running an interactive remote shell (`ssh` / `mosh`) not in alt-screen.
+    RemoteShell { transport: String },
     /// Known shell with something else in front, or integration says not idle.
     ShellBusy { foreground: String },
     /// Supported agent transport. `token` is one of [`AGENT_TOKENS`].
@@ -117,7 +128,7 @@ impl Classification {
     }
 
     pub fn terminal_run_allowed(&self) -> bool {
-        matches!(self.class, PaneClass::ShellPrompt)
+        matches!(self.class, PaneClass::ShellPrompt | PaneClass::RemoteShell { .. })
     }
 
     /// Direct pane input is allowed only for a supported agent token.
@@ -378,9 +389,15 @@ fn chain_to(root: u32, leaf: u32, nodes: &[ProcNode]) -> Vec<String> {
 fn walk_foreground(pid: u32, nodes: &[ProcNode]) -> ForegroundWalk {
     let mut children: Vec<u32> = nodes
         .iter()
-        // Windows' console host rides along with console programs; it is
+        // Windows' console/WSL hosts ride along with console programs; they are
         // never the foreground and must not make a tree look ambiguous.
-        .filter(|node| node.parent == Some(pid) && basename_token(&node.name) != "conhost")
+        .filter(|node| {
+            node.parent == Some(pid)
+                && !matches!(
+                    basename_token(&node.name).as_str(),
+                    "conhost" | "openconsole" | "wslhost"
+                )
+        })
         .map(|node| node.pid)
         .collect();
     children.sort_unstable();
@@ -421,6 +438,14 @@ fn is_shell_token(token: &str) -> bool {
     SHELL_TOKENS.iter().any(|shell| *shell == token)
 }
 
+fn is_remote_shell_token(token: &str) -> bool {
+    REMOTE_SHELL_TOKENS.iter().any(|transport| *transport == token)
+}
+
+fn is_agent_child_runtime(token: &str) -> bool {
+    AGENT_CHILD_RUNTIMES.iter().any(|rt| *rt == token)
+}
+
 /// The program that was executed, not an argument it was given.
 /// Process image name wins. Argv0 is used only when that name is empty.
 fn launcher_executable(name: &str, cmdline: &str) -> String {
@@ -449,12 +474,23 @@ fn find_agent(evidence: &ClassEvidence) -> Option<&'static str> {
     if live_is_runtime && matches!(recorded_token, Some("n8" | "nemesis8")) {
         return recorded_token;
     }
+    // Windows npm/CLI shims (`claude.cmd --resume ...`, `codex.cmd`) run under
+    // `node`/`bun`/`python`; while that child is alive, keep the recorded agent
+    // token even if a TUI redraw flickered `shell_state` to idle (bug_1a13c574471).
+    if is_agent_child_runtime(&live)
+        && matches!(
+            recorded_token,
+            Some("claude" | "claude-code" | "codex" | "gemini" | "gemini-cli" | "opencode" | "aider" | "grok")
+        )
+    {
+        return recorded_token;
+    }
     // The process tree itself shows the agent, no shell integration needed
     // (cmd.exe panes, stale records): pwsh -> n8 -> docker attach, or
-    // claude -> bash while it runs a tool. Anything else in front (vim, a long
-    // node command) is a real foreground program, not the agent's input.
+    // claude -> bash / claude -> node while running an MCP/tool helper.
+    // Anything else in front (vim) is a real foreground program, not the agent's input.
     if let Some(token) = chain_agent(evidence) {
-        if live_is_runtime || is_shell_token(&live) {
+        if live_is_runtime || is_shell_token(&live) || is_agent_child_runtime(&live) {
             return Some(token);
         }
     }
@@ -596,6 +632,14 @@ pub fn classify(evidence: &ClassEvidence) -> Classification {
     let known_shell = is_shell_token(&shell);
 
     if let Some(foreground) = foreign_foreground(evidence) {
+        if known_shell && is_remote_shell_token(&foreground) {
+            return Classification {
+                class: PaneClass::RemoteShell {
+                    transport: foreground.clone(),
+                },
+                summary: format!("remote shell: {shell} running interactive {foreground}"),
+            };
+        }
         if known_shell {
             return Classification {
                 class: PaneClass::ShellBusy {
@@ -1206,5 +1250,65 @@ mod tests {
             .expect("cache still populated");
         assert_eq!(ts1, ts2, "second call within TTL must reuse cached snapshot");
         assert!(!observe_process_cached(0).await.alive);
+    }
+
+    #[test]
+    fn claude_resume_with_node_child_or_shim_is_still_claude_agent() {
+        // Case 1: claude -> node (MCP child) in process chain (bug_1a13c574471).
+        let mut chain_case = idle_shell("pwsh");
+        chain_case.shell_has_integration = false;
+        chain_case.foreground_name = "node".into();
+        chain_case.foreground_chain = vec!["claude".into(), "node".into()];
+        assert_eq!(classify(&chain_case).agent_token(), Some("claude"));
+
+        // Case 2: Windows npm shim `claude --resume ...` launches `node.exe`.
+        let mut shim_case = idle_shell("pwsh");
+        shim_case.shell_state = "running".into();
+        shim_case.shell_app_name = "claude".into();
+        shim_case.shell_app_cmdline = "claude --resume 01ef54b5-021c-4d99-ac1d-cac2adfba3ce".into();
+        shim_case.foreground_name = "node".into();
+        assert_eq!(classify(&shim_case).agent_token(), Some("claude"));
+
+        // Safety: plain `node server.js` without claude in chain/integration stays ShellBusy.
+        let mut plain_node = idle_shell("pwsh");
+        plain_node.foreground_name = "node".into();
+        plain_node.foreground_cmdline = "node server.js".into();
+        assert!(classify(&plain_node).agent_token().is_none());
+    }
+
+    #[test]
+    fn openconsole_and_wslhost_do_not_make_agent_tree_ambiguous() {
+        let node = |pid: u32, parent: u32, name: &str| ProcNode {
+            pid,
+            parent: Some(parent),
+            name: name.into(),
+            cmdline: String::new(),
+        };
+        let nodes = vec![
+            node(10, 1, "pwsh.exe"),
+            node(20, 10, "codex.exe"),
+            node(21, 20, "OpenConsole.exe"),
+            node(22, 10, "wslhost.exe"),
+        ];
+        let obs = observe_nodes(10, &nodes);
+        assert!(!obs.ambiguous);
+        assert_eq!(obs.foreground_name, "codex");
+    }
+
+    #[test]
+    fn interactive_ssh_allows_terminal_run_unless_in_alt_screen() {
+        let mut ssh = idle_shell("pwsh");
+        ssh.shell_state = "running".into();
+        ssh.foreground_name = "ssh".into();
+        ssh.foreground_cmdline = "ssh -i ~/.ssh/id_claude pi@halos.local".into();
+        let class = classify(&ssh);
+        assert!(matches!(class.class, PaneClass::RemoteShell { ref transport } if transport == "ssh"));
+        assert!(class.terminal_run_allowed(), "interactive ssh should accept terminal_run");
+        assert!(!class.accepts_direct_input(), "ssh is not an agent transport");
+
+        // Remote full-screen TUI (`vim`/`htop` over ssh) sets alt_screen = Some(true) and stays blocked.
+        ssh.alt_screen = Some(true);
+        let alt = classify(&ssh);
+        assert!(!alt.terminal_run_allowed(), "alt-screen over ssh must stay blocked");
     }
 }
