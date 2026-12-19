@@ -253,6 +253,38 @@ pub fn mail_notice_text(latest: Option<NoticeMail>, unread: usize) -> String {
     format!("[Hyperia mail] From: {who} · {when} · Subject: {subject}{more} — run msg_check to read.")
 }
 
+/// Mailbox-aware wrapper around [`mail_notice_text`] for live pane delivery
+/// (bug-log #12): names the pane mailbox and hints `pane_bind` when no agent
+/// is bound to that pane (e.g. a host Claude token shadowing the pane token).
+pub fn mail_notice_for_pane(
+    latest: Option<NoticeMail>,
+    unread: usize,
+    pane_uid: &str,
+    pane_name: Option<&str>,
+    has_bound_agent: bool,
+) -> String {
+    let base = mail_notice_text(latest, unread);
+    let short = pane_uid.get(..8).unwrap_or(pane_uid);
+    let target = match pane_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) if !short.is_empty() => format!("{n} ({short})"),
+        Some(n) => n.to_string(),
+        None if !short.is_empty() => format!("pane {short}"),
+        None => String::new(),
+    };
+    let with_target = if target.is_empty() {
+        base
+    } else if let Some(rest) = base.strip_prefix("[Hyperia mail]") {
+        format!("[Hyperia mail for {target}]{rest}")
+    } else {
+        base
+    };
+    if !has_bound_agent && !short.is_empty() {
+        format!("{with_target} (If msg_check misses it, your token is unbound — call pane_bind with pane \"{short}\".)")
+    } else {
+        with_target
+    }
+}
+
 impl MsgNotify {
     pub fn new(now: std::time::Instant) -> Self {
         Self {
@@ -1411,8 +1443,13 @@ impl Bridge {
             let mut consumed = unread == 0;
             if unread > 0 {
                 let pid = self.inner.sessions.lock().await.get(&pane).map(|s| s.pid).unwrap_or(0);
+                let pane_name = self.pane_display_name(&pane).await;
+                let has_bound_agent = crate::messaging::context()
+                    .ok()
+                    .and_then(|s| s.bindings.agent_for_pane(&pane))
+                    .is_some();
                 let sender_name = self.mail_sender_name(latest.as_ref()).await;
-                let notice = mail_notice_text(
+                let notice = mail_notice_for_pane(
                     latest.as_ref().map(|m| NoticeMail {
                         from_name: &sender_name,
                         from_pane: &m.from_pane,
@@ -1420,6 +1457,9 @@ impl Bridge {
                         subject: &m.subject,
                     }),
                     unread,
+                    &pane,
+                    pane_name.as_deref(),
+                    has_bound_agent,
                 );
                 let response = self.guarded_input(&pane, serde_json::json!({
                     "type": "GuardedInput", "uid": pane, "pid": pid,
@@ -2969,6 +3009,27 @@ mod tests {
         let long = "s".repeat(200);
         assert!(mail_notice_text(Some(mail("x", "", &long)), 1).contains("…"));
         assert_eq!(mail_notice_text(None, 2), "[Hyperia mail] New message (2 unread). Run msg_check to read.");
+    }
+
+    #[test]
+    fn mail_notice_for_pane_names_mailbox_and_hints_unbound_agents() {
+        let mail = || NoticeMail {
+            from_name: "Clear Bee",
+            from_pane: "11e87950-aaaa-bbbb",
+            ts_ms: 1_787_936_000_123,
+            subject: "Ready",
+        };
+        let bound = mail_notice_for_pane(Some(mail()), 1, "993eb438-1111-2222", Some("Adverse Macaw"), true);
+        assert!(bound.starts_with("[Hyperia mail for Adverse Macaw (993eb438)] From: Clear Bee"), "{bound}");
+        assert!(!bound.contains("pane_bind"), "bound pane should not emit unbound hint: {bound}");
+
+        let unbound = mail_notice_for_pane(Some(mail()), 2, "993eb438-1111-2222", Some("Adverse Macaw"), false);
+        assert!(unbound.starts_with("[Hyperia mail for Adverse Macaw (993eb438)]"), "{unbound}");
+        assert!(unbound.contains("pane_bind with pane \"993eb438\""), "{unbound}");
+
+        let unnamed = mail_notice_for_pane(None, 1, "abcdef12-3333", None, false);
+        assert!(unnamed.starts_with("[Hyperia mail for pane abcdef12]"), "{unnamed}");
+        assert!(unnamed.contains("pane_bind with pane \"abcdef12\""), "{unnamed}");
     }
     #[test]
     fn a_pane_that_re_registers_after_a_reconnect_keeps_its_screen() {

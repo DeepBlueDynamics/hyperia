@@ -4458,16 +4458,118 @@ impl HyperiaMcp {
 // and `get_tool` from `self.tool_router`. Phase 0 hand-writes them verbatim (same
 // behavior) so we can add a `tracing::info!` measuring the tool-surface size in
 // `list_tools`. Behavior is byte-identical to the macro; gating comes in Phase 4.
+struct IdentityStampEntry {
+    signature: String,
+    checked_at: std::time::Instant,
+}
+
+static IDENTITY_STAMPS: OnceLock<Mutex<std::collections::HashMap<u64, IdentityStampEntry>>> =
+    OnceLock::new();
+
+fn auth_cache_key(auth: &str) -> u64 {
+    auth.as_bytes().iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// Format a live identity stamp for the first tool call of an MCP session or
+/// immediately after a pane rename / rebind (bug-log #7, #8).
+pub(crate) fn format_identity_stamp(
+    label: &str,
+    pane: Option<&str>,
+    pane_name: Option<&str>,
+    updated: bool,
+) -> String {
+    let prefix = if updated {
+        "[Hyperia identity] Updated: you are now"
+    } else {
+        "[Hyperia identity] You are"
+    };
+    match pane.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(uid) => {
+            let short = uid.get(..8).unwrap_or(uid);
+            match pane_name.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(name) => format!("{prefix} {label} in pane {name} ({short})."),
+                None => format!("{prefix} {label} in pane {short}."),
+            }
+        }
+        None => format!("{prefix} {label} (no bound pane; call pane_bind with your pane ID to receive pane mail)."),
+    }
+}
+
+impl HyperiaMcp {
+    async fn maybe_identity_stamp(&self, tool_name: &str, auth: Option<&str>) -> Option<String> {
+        let auth = auth.map(str::trim).filter(|s| !s.is_empty())?;
+        if tool_name == "whoami" {
+            return None;
+        }
+        let key = auth_cache_key(auth);
+        let force_refresh = matches!(tool_name, "pane_bind" | "set_label" | "terminal_rename");
+        const STAMP_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        if !force_refresh {
+            let cache = IDENTITY_STAMPS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+            if let Ok(map) = cache.lock() {
+                if let Some(entry) = map.get(&key) {
+                    if entry.checked_at.elapsed() < STAMP_TTL {
+                        return None;
+                    }
+                }
+            }
+        }
+        let raw = self.get_as("/api/identity/whoami", Some(auth)).await.ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let principal = v["principal"].as_str().unwrap_or("");
+        let label = v["label"].as_str().unwrap_or(principal);
+        if label.is_empty() {
+            return None;
+        }
+        let pane = v["pane"].as_str().filter(|s| !s.is_empty());
+        let pane_name = v["pane_name"].as_str().filter(|s| !s.is_empty());
+        let signature = format!(
+            "{principal}|{label}|{}|{}",
+            pane.unwrap_or(""),
+            pane_name.unwrap_or("")
+        );
+        let cache = IDENTITY_STAMPS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let mut map = cache.lock().ok()?;
+        if map.len() > 2048 {
+            map.clear();
+        }
+        let prev = map.insert(
+            key,
+            IdentityStampEntry {
+                signature: signature.clone(),
+                checked_at: std::time::Instant::now(),
+            },
+        );
+        match prev {
+            None => Some(format_identity_stamp(label, pane, pane_name, false)),
+            Some(old) if old.signature != signature => {
+                Some(format_identity_stamp(label, pane, pane_name, true))
+            }
+            Some(_) => None,
+        }
+    }
+}
+
 impl ServerHandler for HyperiaMcp {
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-        // Doors OFF (default) → byte-identical to the pre-doors path.
+        let auth = forwarded_auth(&context);
+        let tool_name = request.name.to_string();
+        // Doors OFF (default) → direct router dispatch + live identity stamp.
         if !mcp_door_config().enabled {
             let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-            return self.tool_router.call(tcc).await;
+            let mut result = self.tool_router.call(tcc).await;
+            if let Ok(ref mut res) = result {
+                if let Some(stamp) = self.maybe_identity_stamp(&tool_name, auth.as_deref()).await {
+                    res.content.push(Content::text(stamp));
+                }
+            }
+            return result;
         }
 
         let name = request.name.to_string();
@@ -4516,7 +4618,12 @@ impl ServerHandler for HyperiaMcp {
         }
 
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let result = self.tool_router.call(tcc).await;
+        let mut result = self.tool_router.call(tcc).await;
+        if let Ok(ref mut res) = result {
+            if let Some(stamp) = self.maybe_identity_stamp(&tool_name, auth.as_deref()).await {
+                res.content.push(Content::text(stamp));
+            }
+        }
         match auto_opened {
             Some(dn) => result.map(|mut r| {
                 r.content.insert(
@@ -4844,6 +4951,37 @@ mod sticky_param_tests {
         .await;
         assert!(out.contains("tokenmax:passthrough"), "expected passthrough header: {out}");
         assert!(out.contains("PS C:\\> raw screen output"), "expected raw fallback body: {out}");
+    }
+
+    #[test]
+    fn format_identity_stamp_covers_bound_unnamed_unbound_and_updated() {
+        let bound = super::format_identity_stamp(
+            "nemesis8/n8-merry-eel",
+            Some("993eb438-1111-2222"),
+            Some("Adverse Macaw"),
+            false,
+        );
+        assert_eq!(
+            bound,
+            "[Hyperia identity] You are nemesis8/n8-merry-eel in pane Adverse Macaw (993eb438)."
+        );
+
+        let updated = super::format_identity_stamp(
+            "nemesis8/n8-merry-eel",
+            Some("993eb438-1111-2222"),
+            Some("Lume Agent"),
+            true,
+        );
+        assert_eq!(
+            updated,
+            "[Hyperia identity] Updated: you are now nemesis8/n8-merry-eel in pane Lume Agent (993eb438)."
+        );
+
+        let unnamed = super::format_identity_stamp("pane-agent", Some("abcdef12-9999"), None, false);
+        assert_eq!(unnamed, "[Hyperia identity] You are pane-agent in pane abcdef12.");
+
+        let unbound = super::format_identity_stamp("nemesis8/n8-merry-eel", None, None, false);
+        assert!(unbound.contains("no bound pane") && unbound.contains("pane_bind"), "{unbound}");
     }
 }
 

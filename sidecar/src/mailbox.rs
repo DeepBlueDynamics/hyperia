@@ -1288,6 +1288,105 @@ pub fn check_inbox_with_ack(
     check_inbox_as(messages_path, reads_path, &Reader::new(caller, caller_pane), limit, ack_ids)
 }
 
+/// Default message count and total text budget returned by `msg_check` so a
+/// fresh MCP child session cannot receive a 128 KB parent backlog in one call
+/// (bug-log #12). Older unread messages stay unacknowledged until fetched.
+pub const DEFAULT_CHECK_LIMIT: usize = 20;
+pub const MAX_CHECK_CHARS: usize = 24 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct CheckPage {
+    pub messages: Vec<MessageEnvelope>,
+    pub total_unread: usize,
+    pub remaining_unread: usize,
+    pub truncated: bool,
+}
+
+/// Bounded variant of [`check_inbox_as`] that enforces both a message-count
+/// limit and a total character budget (`max_chars`, always returning at least 1
+/// message when unread mail exists) and reports how many older unread messages
+/// remain unacknowledged.
+pub fn check_inbox_as_capped(
+    messages_path: &Path,
+    reads_path: &Path,
+    reader: &Reader,
+    limit: usize,
+    max_chars: usize,
+    ack_ids: Option<&[String]>,
+) -> Result<CheckPage, MailboxError> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ack_only_explicit = ack_ids.is_some();
+    if let Some(ids) = ack_ids {
+        if ids.len() > MAX_ACK_IDS {
+            return Err(MailboxError::Validation(format!("ack_ids exceeds {MAX_ACK_IDS} entries")));
+        }
+        let mut unique = HashSet::new();
+        let mut confirmed = Vec::new();
+        for id in ids {
+            let id = id.trim();
+            if id.is_empty() || id.len() > 128 {
+                return Err(MailboxError::Validation("ack_ids contains an invalid message ID".into()));
+            }
+            if unique.insert(id) {
+                confirmed.push(id);
+            }
+        }
+        if !confirmed.is_empty() {
+            let messages = if messages_path.exists() {
+                std::fs::read_to_string(messages_path)?
+            } else {
+                String::new()
+            };
+            let by_id: HashMap<String, serde_json::Value> = messages.lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter_map(|message| message["id"].as_str().map(str::to_owned).map(|id| (id, message)))
+                .collect();
+            for id in &confirmed {
+                let message = by_id.get(*id)
+                    .ok_or_else(|| MailboxError::NotFound(format!("message '{id}' not found")))?;
+                if recipient_via(message, reader).is_none() {
+                    return Err(MailboxError::Forbidden(format!("caller is not the recipient of message '{id}'")));
+                }
+            }
+            for id in confirmed {
+                acknowledge_message_locked(reads_path, messages_path, id, reader)?;
+            }
+        }
+    }
+
+    let all_unread = inbox_locked(messages_path, reads_path, reader, true, 2000)?;
+    let total_unread = all_unread.len();
+    let max_count = limit.clamp(1, 2000);
+    let mut selected = Vec::new();
+    let mut used_chars = 0usize;
+    for msg in all_unread {
+        if selected.len() >= max_count {
+            break;
+        }
+        let cost = msg.subject.chars().count() + msg.body.chars().count() + 128;
+        if !selected.is_empty() && used_chars + cost > max_chars {
+            break;
+        }
+        used_chars += cost;
+        selected.push(msg);
+    }
+
+    if !ack_only_explicit {
+        for msg in &mut selected {
+            let _ = acknowledge_message_locked(reads_path, messages_path, &msg.id, reader)?;
+            msg.read = true;
+        }
+    }
+
+    let remaining_unread = total_unread.saturating_sub(selected.len());
+    Ok(CheckPage {
+        messages: selected,
+        total_unread,
+        remaining_unread,
+        truncated: remaining_unread > 0,
+    })
+}
+
 /// `check_inbox_with_ack` for a reader that may also inherit its parent's mail.
 pub fn check_inbox_as(
     messages_path: &Path,
@@ -2077,5 +2176,55 @@ mod tests {
         .unwrap();
         assert_eq!(again, 0);
         assert_eq!(inbox(&msgs, &reads, &agent, Some("pane-new-2"), true, 20).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn check_inbox_as_capped_enforces_count_and_char_budget_without_losing_unread() {
+        let (msgs, reads, _) = temp_test_paths("capped_check");
+        let agent = Principal::Agent("nemesis8/n8-capped".into());
+        let reader = Reader::new(&agent, None);
+
+        // Send 4 messages with ~600-char bodies so a 1_500-char budget fits 2 per page.
+        let body = "x".repeat(600);
+        for i in 0..4 {
+            send_message(&msgs, SendParams {
+                from: &Principal::Agent("sender".into()),
+                to: &agent,
+                subject: &format!("msg-{i}"),
+                body: &body,
+                to_pane_hint: None,
+                from_pane_hint: None,
+                to_label: None,
+                from_label: None,
+                idempotency_key: None,
+            }).unwrap();
+        }
+
+        // First page hits the char budget (2 * ~733 <= 1500 < 3 * ~733), leaving 2 unread.
+        let p1 = check_inbox_as_capped(&msgs, &reads, &reader, 20, 1_500, None).unwrap();
+        assert_eq!(p1.total_unread, 4);
+        assert_eq!(p1.messages.len(), 2);
+        assert_eq!(p1.remaining_unread, 2);
+        assert!(p1.truncated);
+
+        // Second page enforces count limit = 1 and leaves 1 unread.
+        let p2 = check_inbox_as_capped(&msgs, &reads, &reader, 1, 24_000, None).unwrap();
+        assert_eq!(p2.total_unread, 2);
+        assert_eq!(p2.messages.len(), 1);
+        assert_eq!(p2.remaining_unread, 1);
+        assert!(p2.truncated);
+
+        // Oversized single message still makes forward progress (never returns 0 when unread > 0).
+        let p3 = check_inbox_as_capped(&msgs, &reads, &reader, 20, 10, None).unwrap();
+        assert_eq!(p3.total_unread, 1);
+        assert_eq!(p3.messages.len(), 1);
+        assert_eq!(p3.remaining_unread, 0);
+        assert!(!p3.truncated);
+
+        // Everything acknowledged now.
+        let p4 = check_inbox_as_capped(&msgs, &reads, &reader, 20, 24_000, None).unwrap();
+        assert_eq!(p4.total_unread, 0);
+        assert!(p4.messages.is_empty());
+        assert!(!p4.truncated);
     }
 }

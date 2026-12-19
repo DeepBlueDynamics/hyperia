@@ -285,6 +285,22 @@ pub async fn prepare(bridge: &Bridge, headers: &HeaderMap, req: SendRequest) -> 
     })
 }
 
+/// Check whether a target pane can actually read pane-addressed mail: true when
+/// the pane is running a recognized agent (`accepts_direct_input`) OR has a
+/// verified bound agent in `BindingStore`. Returns `(deliverable, class_summary)`.
+pub async fn pane_mail_deliverability(bridge: &Bridge, pane: &str) -> (bool, String) {
+    let bound = context()
+        .ok()
+        .and_then(|store| store.bindings.agent_for_pane(pane));
+    let candidate = bridge.classification_for(pane).await;
+    match (candidate, bound) {
+        (Some(c), Some(agent)) => (true, format!("bound agent:{agent} ({})", c.classification.summary)),
+        (Some(c), None) => (c.classification.accepts_direct_input(), c.classification.summary),
+        (None, Some(agent)) => (true, format!("bound agent:{agent}")),
+        (None, None) => (false, "pane not active".into()),
+    }
+}
+
 /// Called only after the shared operation executor verifies message authorization.
 pub async fn store_approved(bridge: &Bridge, msg: &PreparedMessage) -> Result<String, ApiError> {
     let store = context()?;
@@ -378,12 +394,41 @@ pub async fn check(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let who = actor(&state.bridge, &headers).await?;
     let store = context()?;
-    let results = mailbox::check_inbox_as(&store.messages, &store.reads, &who.reader(),
-        req.limit.unwrap_or(100).clamp(1, 2000), req.ack_ids.as_deref()).map_err(mailbox_error)?;
+    let page = mailbox::check_inbox_as_capped(
+        &store.messages,
+        &store.reads,
+        &who.reader(),
+        req.limit.unwrap_or(mailbox::DEFAULT_CHECK_LIMIT).clamp(1, 200),
+        mailbox::MAX_CHECK_CHARS,
+        req.ack_ids.as_deref(),
+    )
+    .map_err(mailbox_error)?;
     if let Some(pane) = who.pane.as_deref() {
         state.bridge.clear_msg_notify_delivered(pane).await;
     }
-    Ok(Json(serde_json::json!({"ok": true, "me": who.label, "principal": who.principal.to_key(), "pane": who.pane, "parent_mailbox": who.parent.as_ref().map(Principal::to_key), "binding_required": matches!(who.principal, Principal::Agent(_)) && who.pane.is_none(), "binding_hint": if matches!(who.principal, Principal::Agent(_)) && who.pane.is_none() { Some("Call pane_bind with your current pane ID; provide its credential or approve the association. Pane-addressed mail requires this verified binding.") } else { None }, "count": results.len(), "results": results})))
+    let mut out = serde_json::json!({
+        "ok": true,
+        "me": who.label,
+        "principal": who.principal.to_key(),
+        "pane": who.pane,
+        "parent_mailbox": who.parent.as_ref().map(Principal::to_key),
+        "binding_required": matches!(who.principal, Principal::Agent(_)) && who.pane.is_none(),
+        "binding_hint": if matches!(who.principal, Principal::Agent(_)) && who.pane.is_none() { Some("Call pane_bind with your current pane ID; provide its credential or approve the association. Pane-addressed mail requires this verified binding.") } else { None },
+        "count": page.messages.len(),
+        "total_unread": page.total_unread,
+        "remaining_unread": page.remaining_unread,
+        "truncated": page.truncated,
+        "results": page.messages
+    });
+    if page.truncated {
+        out["truncation_hint"] = serde_json::json!(format!(
+            "Showing newest {} of {} unread messages (capped to protect context). {} older unread message(s) remain unacknowledged — call msg_check again or msg_inbox to browse.",
+            page.messages.len(),
+            page.total_unread,
+            page.remaining_unread
+        ));
+    }
+    Ok(Json(out))
 }
 
 pub async fn approve_binding(bridge: &Bridge, req: &crate::perms::PermRequest) -> Result<(), ApiError> {

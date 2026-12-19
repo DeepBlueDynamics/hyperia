@@ -211,7 +211,23 @@ pub async fn send_mail(HttpState(state): HttpState<AppState>, headers: HeaderMap
     let op = retain(&state.bridge, &msg.sender, &target, "mail", payload, false,
         msg.idempotency_key.clone(), approved, &action, &format!("Deliver stored mail to {}.", msg.recipient_label),
         details).await?;
-    Ok(response(op))
+    let (status, Json(mut body)) = response(op);
+    if matches!(msg.recipient, crate::msgbus::mailbox::Principal::Pane(_)) {
+        if let Some(ref target_pane) = msg.target_pane {
+            let (deliverable, summary) = messaging::pane_mail_deliverability(&state.bridge, target_pane).await;
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("deliverable".into(), serde_json::json!(deliverable));
+                obj.insert("recipient_class".into(), serde_json::json!(summary));
+                if !deliverable {
+                    obj.insert(
+                        "warning".into(),
+                        serde_json::json!("Target pane is not running an agent and has no bound agent; mail was stored but no agent is present to read it."),
+                    );
+                }
+            }
+        }
+    }
+    Ok((status, Json(body)))
 }
 
 pub async fn pane_send(HttpState(state): HttpState<AppState>, headers: HeaderMap, Json(req): Json<InputRequest>)

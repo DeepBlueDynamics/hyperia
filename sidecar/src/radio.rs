@@ -293,6 +293,29 @@ pub fn consume(sign: &str) -> Option<(String, String, String)> {
     consume_checked(sign, None).ok()
 }
 
+/// Read-only check matching `consume_checked` without mutating or rotating signs.
+pub fn peek_checked(sign: &str, expected_pane_id: Option<&str>) -> Result<String, ConsumeError> {
+    let want = normalize(sign);
+    if want.split(' ').count() != 2 {
+        return Err(ConsumeError::NotFound);
+    }
+    let expected = expected_pane_id.map(str::trim).filter(|s| !s.is_empty());
+    with(|s| {
+        let uid = s
+            .signs
+            .iter()
+            .find(|(_, v)| normalize(v) == want)
+            .map(|(u, _)| u.clone())
+            .ok_or(ConsumeError::NotFound)?;
+        if let Some(exp) = expected {
+            if uid != exp {
+                return Err(ConsumeError::PaneMismatch { expected: exp.to_string(), actual: uid });
+            }
+        }
+        Ok(uid)
+    })
+}
+
 /// Atomically verify optional `expected_pane_id`, then consume and rotate the heard sign.
 /// On mismatch, returns `Err(ConsumeError::PaneMismatch)` without consuming or rotating.
 pub fn consume_checked(sign: &str, expected_pane_id: Option<&str>) -> Result<(String, String, String), ConsumeError> {
@@ -382,6 +405,27 @@ pub struct DeliverReq {
 pub async fn deliver(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<DeliverReq>) -> Response {
     if !is_radio_agent(&state, &headers).await {
         return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "only the radio agent can deliver by call sign"}))).into_response();
+    }
+    // Refuse radio mail to a non-agent shell/SSH pane BEFORE consuming or
+    // rotating its call sign so hertz can fall back instead of dropping mail
+    // into a shell where nothing can read it (bug-log #17).
+    if let Ok(candidate_pane) = peek_checked(&req.callsign, req.expected_pane_id.as_deref()) {
+        let (deliverable, summary) = crate::messaging::pane_mail_deliverability(&state.bridge, &candidate_pane).await;
+        if !deliverable {
+            let pane_name = state.bridge.pane_display_name(&candidate_pane).await.unwrap_or_else(|| candidate_pane.clone());
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "code": "non_agent_pane",
+                    "error": format!("Pane '{pane_name}' ({}) is not running an agent ({summary}) and has no bound agent; radio mail refused so it is not lost.", &candidate_pane[..candidate_pane.len().min(8)]),
+                    "pane": candidate_pane,
+                    "pane_name": pane_name,
+                    "recipient_class": summary,
+                })),
+            )
+                .into_response();
+        }
     }
     let (pane, sign, next_sign) = match consume_checked(&req.callsign, req.expected_pane_id.as_deref()) {
         Ok(hit) => hit,
@@ -548,5 +592,24 @@ mod tests {
         // Staying eligible keeps that sign: no churn between refreshes.
         apply_refresh(&mut s, &ids(&["pane-a"]), &ids(&["pane-a"]), now + Duration::from_secs(3));
         assert_eq!(s.signs.get("pane-a").map(String::as_str), Some(sign.as_str()));
+    }
+
+    #[test]
+    fn peek_checked_reads_without_consuming_or_rotating() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with(|s| {
+            s.signs.clear();
+            s.signs.insert("pane-shell".into(), "Charlie Foxtrot".into());
+        });
+        assert_eq!(peek_checked("Charlie Foxtrot", None), Ok("pane-shell".into()));
+        assert_eq!(peek_checked("charlie foxtrot", Some("pane-shell")), Ok("pane-shell".into()));
+        assert_eq!(
+            peek_checked("Charlie Foxtrot", Some("pane-other")),
+            Err(ConsumeError::PaneMismatch { expected: "pane-other".into(), actual: "pane-shell".into() })
+        );
+        assert_eq!(peek_checked("Unknown Sign", None), Err(ConsumeError::NotFound));
+        assert_eq!(peek_checked("SingleWord", None), Err(ConsumeError::NotFound));
+        // Sign must remain unconsumed and unrotated.
+        assert_eq!(with(|s| s.signs.get("pane-shell").cloned()), Some("Charlie Foxtrot".into()));
     }
 }
