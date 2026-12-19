@@ -5236,6 +5236,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/radio/setup", axum::routing::get(radio::get_setup))
         .route("/api/radio/setup/token", axum::routing::post(radio::post_setup_token))
         .route("/api/radio/setup/config", axum::routing::post(radio::post_setup_config))
+        .route("/api/deck/health", axum::routing::get(deck_health::get_health))
         // The handler caps at 32MB; without this axum's 2MB default refused first.
         .route(
             "/api/audio/play",
