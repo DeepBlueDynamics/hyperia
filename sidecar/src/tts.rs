@@ -80,57 +80,84 @@ mod kokoro {
         g2p: [Arc<misaki_rs::G2P>; 2],
     }
 
-    /// Decode verified reference maps; no Python or bundled lexicon data.
-    fn g2p_from_lexicons(language: misaki_rs::Language, gold: &str, silver: &str) -> Result<misaki_rs::G2P> {
-        let mut g2p = misaki_rs::G2P::new(language);
-        g2p.lexicon.golds = serde_json::from_str(gold).context("decode reference gold lexicon")?;
-        g2p.lexicon.silvers = serde_json::from_str(silver).context("decode reference silver lexicon")?;
-        anyhow::ensure!(!g2p.lexicon.golds.is_empty() && !g2p.lexicon.silvers.is_empty(),
-            "reference lexicons must not be empty");
-        Ok(g2p)
-    }
+    /// Hyperia first-party phonetic overrides (missing tab/pane generator words,
+    /// Hyperia ecosystem names, and common shell/dev/cloud terminology).
+    pub(super) const HYPERIA_LEXICON_JSON: &str =
+        include_str!("../resources/tts/hyperia_lexicon.json");
 
-    /// Pins and digests from resources/tts/PROVENANCE.md (Misaki 0.9.4).
-    pub(super) const LEXICONS: [(&str, usize, &str); 4] = [
-        ("us_gold.json", 3000469, "dc414872a49a28ae6c141463d502fd945f3b2fde040484fdc47d00cc4612686f"),
-        ("us_silver.json", 3099517, "de8f67be911bb6c659187b4a65fd966b6a30e56350e0f790d763210b053ac475"),
-        ("gb_gold.json", 2838552, "29e62f4b60261c88f7f3c2c7811ca3825978948090b72d2b27d565b729282f71"),
-        ("gb_silver.json", 3663898, "48131e2d92ccc41655f4543e87e0f938e71463eb5a54be7f0693bb712ebb6bce"),
-    ];
-    pub(super) const LEXICON_BASE: &str =
-        "https://huggingface.co/datasets/hexgrad/misaki/resolve/b65a6b4398e053983b9c360f0682b720e362859d";
-
-    pub(super) fn verify_lexicon(bytes: &[u8], asset: &(&str, usize, &str)) -> Result<()> {
-        use sha2::{Digest, Sha256};
-        let digest = format!("{:x}", Sha256::digest(bytes));
-        anyhow::ensure!(digest == asset.2, "{} sha256 mismatch: expected {}, got {}",
-            asset.0, asset.2, digest);
-        anyhow::ensure!(bytes.len() == asset.1, "{} byte size mismatch", asset.0);
-        Ok(())
-    }
-
-    fn load_g2p(dir: &Path) -> Result<[Arc<misaki_rs::G2P>; 2]> {
-        let mut maps = Vec::new();
-        for asset in &LEXICONS {
-            let bytes = std::fs::read(dir.join(asset.0))
-                .with_context(|| format!("read {}", asset.0))?;
-            verify_lexicon(&bytes, asset)?;
-            maps.push(String::from_utf8(bytes).context("lexicon is not UTF-8")?);
+    /// Merge a JSON map (`word -> Kokoro VOCAB_V10 phonemes`) into `g2p.lexicon.golds`.
+    /// Keys starting with `_` (e.g. `_comment`) are skipped. When `strict` is true,
+    /// any invalid Kokoro phone fails immediately; when false (user override file),
+    /// invalid entries are warned and skipped so a typo never breaks TTS.
+    pub(super) fn apply_custom_lexicon(
+        g2p: &mut misaki_rs::G2P,
+        json: &str,
+        strict: bool,
+    ) -> Result<usize> {
+        let entries: std::collections::HashMap<String, String> =
+            serde_json::from_str(json).context("decode custom TTS lexicon JSON")?;
+        let mut applied = 0usize;
+        for (word, phones) in entries {
+            if word.starts_with('_') || word.trim().is_empty() {
+                continue;
+            }
+            if let Err(err) = checked_token_ids(&phones) {
+                if strict {
+                    return Err(err).with_context(|| format!("invalid phones for {word:?}"));
+                }
+                tracing::warn!(target: "tts", "skipping invalid custom lexicon entry {word:?}: {err}");
+                continue;
+            }
+            g2p.lexicon.golds.insert(word, misaki_rs::lexicon::PhonemeEntry::Simple(phones));
+            applied += 1;
         }
-        Ok([
-            Arc::new(g2p_from_lexicons(misaki_rs::Language::EnglishUS, &maps[0], &maps[1])?),
-            Arc::new(g2p_from_lexicons(misaki_rs::Language::EnglishGB, &maps[2], &maps[3])?),
-        ])
+        Ok(applied)
+    }
+
+    /// Build the runtime US + GB G2P engines from misaki-rs 0.12's embedded
+    /// Misaki 0.9.4 lexicons, overlaid with Hyperia's first-party lexicon and
+    /// an optional user override file (`~/.hyperia/kokoro/custom_lexicon.json`).
+    pub(super) fn build_product_g2p(custom_path: Option<&Path>) -> Result<[Arc<misaki_rs::G2P>; 2]> {
+        let mut us = misaki_rs::G2P::new(misaki_rs::Language::EnglishUS);
+        let mut gb = misaki_rs::G2P::new(misaki_rs::Language::EnglishGB);
+        apply_custom_lexicon(&mut us, HYPERIA_LEXICON_JSON, true)?;
+        apply_custom_lexicon(&mut gb, HYPERIA_LEXICON_JSON, true)?;
+        if let Some(path) = custom_path {
+            match std::fs::read_to_string(path) {
+                Ok(user_json) => {
+                    match apply_custom_lexicon(&mut us, &user_json, false) {
+                        Ok(n) => {
+                            let _ = apply_custom_lexicon(&mut gb, &user_json, false);
+                            tracing::info!(target: "tts", "loaded {n} custom TTS lexicon entries from {}", path.display());
+                        }
+                        Err(e) => {
+                            tracing::warn!(target: "tts", "ignoring malformed custom TTS lexicon {}: {e}", path.display());
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(target: "tts", "could not read custom TTS lexicon {}: {e}", path.display());
+                }
+            }
+        }
+        Ok([Arc::new(us), Arc::new(gb)])
     }
 
     #[cfg(test)]
     pub(super) fn phonemize(text: &str, british: bool) -> Result<String> {
+        static MAPS: std::sync::LazyLock<[Arc<misaki_rs::G2P>; 2]> =
+            std::sync::LazyLock::new(|| [
+                Arc::new(misaki_rs::G2P::new(misaki_rs::Language::EnglishUS)),
+                Arc::new(misaki_rs::G2P::new(misaki_rs::Language::EnglishGB)),
+            ]);
+        phonemize_with(text, &MAPS[usize::from(british)])
+    }
+
+    #[cfg(test)]
+    pub(super) fn phonemize_product(text: &str, british: bool) -> Result<String> {
         static MAPS: std::sync::LazyLock<Result<[Arc<misaki_rs::G2P>; 2]>> =
-            std::sync::LazyLock::new(|| {
-                let dir = std::env::var_os("HYPERIA_MISAKI_DIR")
-                    .context("set HYPERIA_MISAKI_DIR to the pinned local lexicons; tests never download")?;
-                load_g2p(Path::new(&dir))
-            });
+            std::sync::LazyLock::new(|| build_product_g2p(None));
         let maps = MAPS.as_ref().map_err(|e| anyhow!("{e:#}"))?;
         phonemize_with(text, &maps[usize::from(british)])
     }
@@ -184,7 +211,7 @@ mod kokoro {
         expanded.push_str(&text[last..]);
         let mut out = String::new();
         let chars: Vec<char> = expanded.chars().collect();
-        for c in chars {
+        for (idx, &c) in chars.iter().enumerate() {
             match c {
                 '/' | '\\' | '_' | '−' => out.push(' '),
                 '’' | '‘' => out.push('\''),
@@ -192,6 +219,12 @@ mod kokoro {
                 '%' => out.push_str(" percent "),
                 '&' => out.push_str(" and "),
                 '@' => out.push_str(" at "),
+                // Separate filename/dotfile dots (`.hyperia`, `tts.rs`, `last.wav`)
+                // so misaki-rs 0.12 does not glue `word.ext` into one OOV token,
+                // while keeping sentence-final periods and ellipses intact.
+                '.' if chars.get(idx + 1).is_some_and(|n| n.is_ascii_alphanumeric()) => {
+                    out.push_str(" . ");
+                }
                 _ => out.push(c),
             }
         }
@@ -224,8 +257,6 @@ mod kokoro {
         let (normalized, _) = g2p.preprocess_links(&normalized);
         let (_, mut tokens) = g2p.g2p(&normalized)
             .map_err(|e| anyhow!("English G2P failed: {e}"))?;
-        let spans = g2p.tokenize_with_offsets(&normalized);
-        anyhow::ensure!(spans.len() == tokens.len(), "G2P token alignment changed");
 
         // Restore noun/verb distinctions where the command grammar is explicit.
         // Apply to tagged lexicon entries, not to a list of benchmark sentences.
@@ -309,16 +340,14 @@ mod kokoro {
         }
         let mut phones = String::new();
         for (i, token) in tokens.iter().enumerate() {
-            let end = spans[i].1.end;
-            let next = spans.get(i + 1).map_or(normalized.len(), |(_, span)| span.start);
             // A dot immediately followed by a name is a filename/dotfile
             // separator in the reference. Sentence-final periods stay attached.
-            let filename_dot = token.text == "." && end == next
+            let filename_dot = token.text == "." && token.whitespace.is_empty()
                 && tokens.get(i + 1).is_some_and(|next_token|
                     next_token.text.chars().next().is_some_and(char::is_alphanumeric));
             if filename_dot { phones.push(' '); }
             phones.push_str(token.phonemes.as_deref().unwrap_or(""));
-            if filename_dot || normalized[end..next].chars().any(char::is_whitespace) {
+            if filename_dot || token.whitespace.chars().any(char::is_whitespace) {
                 phones.push(' ');
             }
         }
@@ -487,7 +516,7 @@ mod kokoro {
 
     impl KokoroEngine {
         /// Load local assets. Asset acquisition and playback belong to the caller.
-        pub async fn from_paths(model_path: PathBuf, voices_path: PathBuf, lexicon_dir: PathBuf) -> Result<Self> {
+        pub async fn from_paths(model_path: PathBuf, voices_path: PathBuf, custom_lexicon: Option<PathBuf>) -> Result<Self> {
             tokio::task::spawn_blocking(move || {
                 let bytes = std::fs::read(voices_path).context("read Kokoro voices")?;
                 let (voices, consumed): (VoicePacks, usize) =
@@ -495,7 +524,7 @@ mod kokoro {
                         .context("decode Kokoro voice pack")?;
                 anyhow::ensure!(consumed == bytes.len(), "trailing data in Kokoro voice pack");
                 let model = ort::session::Session::builder()?.commit_from_file(model_path)?;
-                Ok(Self { model: Mutex::new(model), voices, g2p: load_g2p(&lexicon_dir)? })
+                Ok(Self { model: Mutex::new(model), voices, g2p: build_product_g2p(custom_lexicon.as_deref())? })
             }).await.context("model loader task failed")?
         }
 
@@ -779,39 +808,12 @@ async fn engine() -> Result<Arc<KokoroEngine>> {
         .get_or_try_init(|| async {
             let (onnx, voices) = ensure_model().await?;
             tracing::info!(target: "tts", "loading Kokoro model {}", onnx.display());
-            let lexicons = onnx.parent().context("model directory missing")?.join("misaki");
-            ensure_lexicons(&lexicons).await?;
-            let tts = KokoroEngine::from_paths(onnx, voices, lexicons).await?;
+            let custom_lexicon = onnx.parent().map(|d| d.join("custom_lexicon.json"));
+            let tts = KokoroEngine::from_paths(onnx, voices, custom_lexicon).await?;
             Ok::<_, anyhow::Error>(Arc::new(tts))
         })
         .await?;
     Ok(arc.clone())
-}
-
-/// Download only absent lexicons; corrupt cached or fetched bytes are hard errors.
-async fn ensure_lexicons(dir: &Path) -> Result<()> {
-    tokio::fs::create_dir_all(dir).await.context("create Misaki cache")?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120)).build()?;
-    for asset in &kokoro::LEXICONS {
-        let path = dir.join(asset.0);
-        match tokio::fs::read(&path).await {
-            Ok(bytes) => { kokoro::verify_lexicon(&bytes, asset)?; }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let url = format!("{}/{}", kokoro::LEXICON_BASE, asset.0);
-                let bytes = client.get(&url).send().await
-                    .with_context(|| format!("download {}", asset.0))?
-                    .error_for_status()?.bytes().await?;
-                kokoro::verify_lexicon(&bytes, asset)?;
-                // Verification precedes persistence; the final path is never partial.
-                let temp = dir.join(format!("{}.{}.part", asset.0, std::process::id()));
-                tokio::fs::write(&temp, &bytes).await?;
-                tokio::fs::rename(&temp, &path).await?;
-            }
-            Err(e) => return Err(e).with_context(|| format!("read {}", asset.0)),
-        }
-    }
-    Ok(())
 }
 
 /// Ensure the ONNX model + voice pack exist under `~/.hyperia/kokoro/`,
@@ -1153,16 +1155,48 @@ mod tests {
     }
 
     #[test]
-    fn tts_lexicon_corruption_is_a_hard_error() {
-        use sha2::{Digest, Sha256};
-        let good = b"verified bytes";
-        let digest = format!("{:x}", Sha256::digest(good));
-        let asset = ("fixture.json", good.len(), digest.as_str());
-        verify_lexicon(good, &asset).unwrap();
-        let mut corrupt = good.to_vec();
-        corrupt[0] ^= 1;
-        assert!(verify_lexicon(&corrupt, &asset).unwrap_err().to_string().contains("sha256 mismatch"));
-        assert!(verify_lexicon(&good[..good.len()-1], &asset).is_err());
+    fn tts_hyperia_lexicon_valid_and_covers_tab_pane_and_dev_words() {
+        let mut us = misaki_rs::G2P::new(misaki_rs::Language::EnglishUS);
+        let count = apply_custom_lexicon(&mut us, HYPERIA_LEXICON_JSON, true).unwrap();
+        assert!(count >= 150, "expected curated Hyperia lexicon entries, got {count}");
+
+        // Every previously missing tab/pane generator word must resolve cleanly
+        // (no ❓, no fallback letter-spelling).
+        for word in [
+            "antlion", "blonde", "broccoli", "canidae", "catshark", "codename",
+            "felidae", "flyingfish", "galliform", "gamefowl", "guineafowl",
+            "hoverfly", "inc", "jellybean", "junglefowl", "landfowl", "leopon",
+            "ltd", "polka-dot", "purring", "reduced", "scurrying", "selected",
+            "specified", "taskforce", "tiglon", "tyrannosaurus", "vicuna",
+            "wilful", "xenacious", "xerinae", "xerothermic", "ytterbic",
+        ] {
+            let phones = phonemize_product(word, false).unwrap();
+            assert!(!phones.contains('❓'), "{word}: {phones}");
+            assert!(checked_token_ids(&phones).is_ok(), "{word}: {phones}");
+        }
+
+        // Core Hyperia & terminal/cloud terms pronounce as words instead of spelling.
+        assert_eq!(phonemize_product("Hyperia", false).unwrap(), "hIpˈɪɹiə");
+        assert_eq!(phonemize_product("Lume", false).unwrap(), "lˈum");
+        assert_eq!(phonemize_product("pwsh", false).unwrap(), "pˈWəɹʃˌɛl");
+        assert_eq!(phonemize_product("kubectl", false).unwrap(), "kjˈub kəntɹˈOl");
+        assert_eq!(phonemize_product("JSON", false).unwrap(), "ʤˈAsən");
+        assert_eq!(phonemize_product("YAML", false).unwrap(), "jˈæməl");
+    }
+
+    #[test]
+    fn tts_custom_lexicon_override_merges_over_embedded_words() {
+        let mut us = misaki_rs::G2P::new(misaki_rs::Language::EnglishUS);
+        let override_json = r#"{
+            "_comment": "user test overrides",
+            "hyperia": "hIpˈɪɹiə",
+            "hello": "həlˈO",
+            "badphone": "ɝ"
+        }"#;
+        // Non-strict mode skips invalid user phones (`ɝ`) without failing.
+        let loaded = apply_custom_lexicon(&mut us, override_json, false).unwrap();
+        assert_eq!(loaded, 2);
+        assert!(apply_custom_lexicon(&mut us, override_json, true).is_err());
     }
 
     #[test]
@@ -1322,8 +1356,8 @@ mod tests {
         let rows: serde_json::Value = serde_json::from_slice(&std::fs::read(sentences_path)?)?;
         std::fs::create_dir_all(&output)?;
         let legacy = if old { Some(kokoro_tts::KokoroTts::new(&model_path, &voices_path).await?) } else { None };
-        let lexicons = PathBuf::from(std::env::var("HYPERIA_MISAKI_DIR")?);
-        let engine = KokoroEngine::from_paths(model_path.clone(), voices_path, lexicons).await?;
+        let custom = std::env::var_os("HYPERIA_CUSTOM_LEXICON").map(PathBuf::from);
+        let engine = KokoroEngine::from_paths(model_path.clone(), voices_path, custom).await?;
         let pack = engine.voices.get("af_heart").context("missing af_heart")?;
         for row in rows.as_array().context("sentence array required")? {
             let id = row["id"].as_str().context("sentence id required")?;
