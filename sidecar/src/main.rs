@@ -5554,7 +5554,7 @@ mod identity_agent_tests {
     #[tokio::test]
     async fn owner_reregistration_upgrades_to_single_session() {
         let (state, dir) = state(vec![identity::AgentRecord {
-            token: "hyp_agent_test_owner".into(), name: "owner".into(), created_ms: 1, single_session: false,
+            token: "hyp_agent_test_owner".into(), name: "owner".into(), created_ms: 1, single_session: false, scope: identity::TokenScope::Full,
         }]);
         let mut headers = HeaderMap::new();
         headers.insert(axum::http::header::AUTHORIZATION, "Bearer hyp_agent_test_owner".parse().unwrap());
@@ -5599,7 +5599,7 @@ mod browser_open_tests {
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let token = format!("hyp_agent_test_{name}");
         let agents = vec![identity::AgentRecord {
-            token: token.clone(), name: name.into(), created_ms: 1, single_session: false,
+            token: token.clone(), name: name.into(), created_ms: 1, single_session: false, scope: identity::TokenScope::Full,
         }];
         let bridge = Bridge::with_stores(identity::IdentityStore::for_tests(dir.join("sessions.json"), agents),
             perms::PermStore::for_tests());

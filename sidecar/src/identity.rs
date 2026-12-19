@@ -93,7 +93,6 @@ impl CallerIdentity {
         matches!(self, CallerIdentity::System)
     }
     pub fn kind(&self) -> &'static str {
-    pub fn kind(&self) -> &'static str {
         match self {
             CallerIdentity::Anonymous => "anonymous",
             CallerIdentity::System => "system",
@@ -451,7 +450,6 @@ impl IdentityStore {
     }
 
     pub async fn resolve_child(&self, token: &str) -> Option<CallerIdentity> {
-    pub async fn resolve_child(&self, token: &str) -> Option<CallerIdentity> {
         let agents = self.agents.lock().await;
         let child = self.sessions.by_token(token)?;
         if child.parent_is_pane { return None; }
@@ -502,6 +500,8 @@ mod tests {
         assert_eq!(pane.principal_key(), "pane:abcdefgh-1");
         assert_ne!(pane.principal_key(), pane.label());
         assert_eq!(CallerIdentity::Agent { name: "codex".into(), token: String::new(), label: None, scope: TokenScope::Full }.principal_key(), "agent:codex");
+        assert_eq!(CallerIdentity::System.principal_key(), "system");
+        let only_codex = vec!["codex".into()];
         assert_eq!(cutover_requester("codex", &only_codex), RequesterCutover::Key("agent:codex".into()));
         assert_eq!(cutover_requester("agent:codex", &only_codex), RequesterCutover::Key("agent:codex".into()));
         let literal = vec!["agent:codex".into()];
@@ -522,8 +522,9 @@ mod tests {
     #[tokio::test]
     async fn existing_identity_requires_its_credential() {
         let store = IdentityStore {
-        let store = IdentityStore {
             agents: Mutex::new(vec![AgentRecord { token: "test-secret".into(), name: "owner".into(), created_ms: 1, single_session: false, scope: TokenScope::Full }]),
+            system_token: Some("test-system".into()),
+            memory_only: true,
             sessions: crate::mcp_sessions::SessionStore::open(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-fixtures/identity-unused.json")),
         };
         assert!(store.register("owner", false).await.is_err());

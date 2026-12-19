@@ -4632,6 +4632,13 @@ impl ServerHandler for HyperiaMcp {
             }
             return result;
         }
+
+        let name = request.name.to_string();
+
+        // Meta-tools live outside the router — intercept them here. open/close
+        // mutate door state, so they fire a tools/list_changed (Phase 5).
+        match name.as_str() {
+            "open_tools" => {
                 let text = self.mcp_open_tools(request.arguments.as_ref());
                 let _ = context.peer.notify_tool_list_changed().await;
                 return Ok(CallToolResult::success(vec![Content::text(text)]));

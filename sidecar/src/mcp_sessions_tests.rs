@@ -15,11 +15,11 @@ impl Fixture {
     fn bridge(&self) -> Bridge {
         Bridge::with_stores(IdentityStore::for_tests(self.dir.join("sessions.json"),
             vec![
-                AgentRecord { name: "parent".into(), token: "hyp_agent_test_parent".into(), created_ms: 1, single_session: false },
-                AgentRecord { name: "other".into(), token: "hyp_agent_test_other".into(), created_ms: 1, single_session: false },
-                AgentRecord { name: "solo".into(), token: "hyp_agent_test_solo".into(), created_ms: 1, single_session: true },
+                AgentRecord { name: "parent".into(), token: "hyp_agent_test_parent".into(), created_ms: 1, single_session: false, scope: crate::identity::TokenScope::Full },
+                AgentRecord { name: "other".into(), token: "hyp_agent_test_other".into(), created_ms: 1, single_session: false, scope: crate::identity::TokenScope::Full },
+                AgentRecord { name: "solo".into(), token: "hyp_agent_test_solo".into(), created_ms: 1, single_session: true, scope: crate::identity::TokenScope::Full },
                 // Single-session by the interim nemesis8/ name rule, flag unset.
-                AgentRecord { name: "nemesis8/n8-test-urchin".into(), token: "hyp_agent_test_n8".into(), created_ms: 1, single_session: false },
+                AgentRecord { name: "nemesis8/n8-test-urchin".into(), token: "hyp_agent_test_n8".into(), created_ms: 1, single_session: false, scope: crate::identity::TokenScope::Full },
             ]), PermStore::for_tests())
     }
     fn mail(&self) -> crate::messaging::MailContext {
