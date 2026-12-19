@@ -113,15 +113,9 @@ pub struct GhostConfig {
     /// env so the provider, the loop, and the compressor all agree.
     pub doors: crate::doors::DoorConfig,
     /// Hard context-window budget in tokens (`config.agent.context_tokens`,
-    /// 0 = off). When >0 the compressor trims verbatim recent history so
-    /// system + tools + history fits (e.g. 8000 for a small local model).
+    /// 0 = off). When >0 the agent loop trims older messages deterministically
+    /// so system + tools + history fits (e.g. 8000 for a small local model).
     pub context_tokens: usize,
-    /// Maximus model configuration (optional, overrides environment/defaults)
-    pub maximus_model: Option<String>,
-    /// Maximus Ollama URL configuration (optional, overrides environment/defaults)
-    pub maximus_url: Option<String>,
-    /// Whether Maximus is explicitly disabled
-    pub maximus_disabled: bool,
 }
 
 /// Chat request from the browser.

@@ -42,10 +42,6 @@ pub fn model_defaults_json() -> serde_json::Value {
     })
 }
 
-/// Default model for the Maximus compressor/extractor (auxiliary local jobs).
-/// Overridden by config.maximus_model / MAXIMUS_MODEL env.
-pub const COMPRESSOR_DEFAULT_MODEL: &str = "gemma2:2b";
-
 // ---------------------------------------------------------------------------
 // Curation / allowlists
 // ---------------------------------------------------------------------------

@@ -134,7 +134,6 @@ pub const DOORS: &[Door] = &[
             "shell_confirm",
             "auto_describe",
             "session_report",
-            "maximus_explain",
             "terminal_ui_key",
         ],
         mcp_tools: &[

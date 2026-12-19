@@ -144,14 +144,13 @@ pub fn write_json_file_atomic(
 //
 // Tokens gate pane/agent control, so they must be unguessable. The OS CSPRNG
 // (`getrandom`) is the reliable, cryptographically-strong base — always
-// available. On top of that we XOR-mix best-effort true-random entropy from the
-// sdrrand relay (https://sdrrand.nuts.services). XOR-mixing two independent
-// sources can only strengthen the result: if either source is unpredictable the
-// token is unpredictable, so a drained/unreachable relay never weakens us.
+// available. Optionally, if the user explicitly configures an sdrrand relay
+// (`HYPERIA_SDRRAND_URL` or `config.sdrrand.url`), we XOR-mix true-random
+// entropy from it. Off by default so token minting never stalls on a dead host.
 // ---------------------------------------------------------------------------
 
 /// Generate a hex-encoded random token of `n_bytes` of entropy (2*n_bytes
-/// chars). CSPRNG base + best-effort sdrrand mix.
+/// chars). CSPRNG base + optional configured sdrrand mix.
 pub async fn random_token(n_bytes: usize) -> String {
     let mut buf = vec![0u8; n_bytes];
     if getrandom::getrandom(&mut buf).is_err() {
@@ -173,13 +172,11 @@ pub async fn random_token(n_bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Resolve the sdrrand relay base URL. Precedence:
-///   1. `HYPERIA_SDRRAND_URL` env var (quick override)
-///   2. `config.sdrrand.url` in the shared Hyperia config (point at a local box
-///      running your own radio, e.g. "http://192.168.1.50:8088")
-///   3. the public relay default
-/// Set it to "off" / "none" / "disabled" to skip the relay and use the OS
-/// CSPRNG alone.
+/// Resolve the optional sdrrand relay base URL. Precedence:
+///   1. `HYPERIA_SDRRAND_URL` env var
+///   2. `config.sdrrand.url` in the shared Hyperia config (e.g. a local box
+///      running your own radio, like "http://192.168.1.50:8088")
+///   3. "off" (default: OS CSPRNG alone — never stalls on a remote relay)
 fn sdrrand_base_url() -> String {
     if let Ok(u) = std::env::var("HYPERIA_SDRRAND_URL") {
         let u = u.trim();
@@ -193,7 +190,7 @@ fn sdrrand_base_url() -> String {
             return u.trim_end_matches('/').to_string();
         }
     }
-    "https://sdrrand.nuts.services".to_string()
+    "off".to_string()
 }
 
 /// Read a string value from the shared Hyperia config by dot-path keys.

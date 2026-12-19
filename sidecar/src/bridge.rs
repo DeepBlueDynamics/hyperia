@@ -171,6 +171,69 @@ fn name_matches(name: &str, target: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenView {
+    /// Bottom `min(rows, cols)` lines — avoids dumping 120+ lines from tall narrow panes.
+    Square,
+    /// Full visible terminal viewport height.
+    Full,
+}
+
+impl ScreenView {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("full") => Self::Full,
+            _ => Self::Square,
+        }
+    }
+}
+
+/// Deterministically slice a visible terminal screen from the bottom up:
+/// trims trailing blank cursor-padding rows first so tall vertical panes return
+/// the bottom `min(rows, cols)` lines (or explicit `lines` tail) of actual output.
+pub fn slice_screen_lines(
+    screen: &str,
+    rows: u16,
+    cols: u16,
+    view: ScreenView,
+    lines: Option<usize>,
+) -> String {
+    let mut content: Vec<&str> = screen.lines().collect();
+    while content.last().is_some_and(|l| l.trim().is_empty()) {
+        content.pop();
+    }
+    if content.is_empty() {
+        return String::new();
+    }
+    let total = content.len();
+    if let Some(n) = lines {
+        let target = n.clamp(1, 2000);
+        if total > target {
+            let slice = &content[total - target..];
+            return format!(
+                "[Screen: showing bottom {target} of {total} lines ({cols}x{rows}). Pass view=\"full\" or scrollback=true for more.]\n{}",
+                slice.join("\n")
+            );
+        }
+        return content.join("\n");
+    }
+    match view {
+        ScreenView::Full => content.join("\n"),
+        ScreenView::Square => {
+            let target = (rows.min(cols).max(1)) as usize;
+            if total > target {
+                let slice = &content[total - target..];
+                format!(
+                    "[Screen: bottom {target} of {total} lines (square view for {cols}x{rows} pane). Pass view=\"full\", lines=N, or scrollback=true for more.]\n{}",
+                    slice.join("\n")
+                )
+            } else {
+                content.join("\n")
+            }
+        }
+    }
+}
+
 // Bridge: shared state between WebSocket handler, chat.rs, and mcp.rs
 // ---------------------------------------------------------------------------
 
@@ -1671,7 +1734,16 @@ impl Bridge {
     }
 
     pub async fn get_screen_text_by_uid(&self, uid: &str) -> String {
-        let (screen_text, rows) = {
+        self.get_screen_view_by_uid(uid, ScreenView::Full, None).await
+    }
+
+    pub async fn get_screen_view_by_uid(
+        &self,
+        uid: &str,
+        view: ScreenView,
+        lines: Option<usize>,
+    ) -> String {
+        let (screen_text, rows, cols) = {
             let sessions = self.inner.sessions.lock().await;
             let Some(info) = sessions.get(uid) else {
                 return "No screen data".into();
@@ -1683,23 +1755,29 @@ impl Bridge {
                 .map(|l| l.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            (text, info.rows.max(24) as usize)
+            (text, info.rows.max(1), info.cols.max(1))
         };
-        if !screen_text.trim().is_empty() {
-            return screen_text;
-        }
-        // Screen mirror is blank (e.g. sidecar restarted or vt100 reset while
-        // the pane sat idle at a prompt — bug_1a28577a42e). Fall back to the
-        // pane's captured scrollback tail unless a brand-new PID replaced it.
-        if !self.inner.replaced_incarnations.lock().await.contains(uid) {
-            if let Some((lines, _total)) = self.inner.lume.tail_shell(uid, rows).await {
-                let tail = lines.join("\n");
+        let resolved = if !screen_text.trim().is_empty() {
+            screen_text
+        } else if !self.inner.replaced_incarnations.lock().await.contains(uid) {
+            // Screen mirror is blank (e.g. sidecar restarted or vt100 reset while
+            // the pane sat idle at a prompt — bug_1a28577a42e). Fall back to the
+            // pane's captured scrollback tail unless a brand-new PID replaced it.
+            let tail_rows = rows.max(24) as usize;
+            if let Some((tail_lines, _total)) = self.inner.lume.tail_shell(uid, tail_rows).await {
+                let tail = tail_lines.join("\n");
                 if !tail.trim().is_empty() {
-                    return tail;
+                    tail
+                } else {
+                    screen_text
                 }
+            } else {
+                screen_text
             }
-        }
-        screen_text
+        } else {
+            screen_text
+        };
+        slice_screen_lines(&resolved, rows, cols, view, lines)
     }
 
     /// Send keys to a session and collect PTY output until `quiet_ms` of silence.
@@ -3252,5 +3330,40 @@ mod tests {
         assert!(!n.can_fire(secs(31), 5));
         assert!(n.arm(secs(40)));
         assert!(n.can_fire(secs(40), 5));
+    }
+
+    #[test]
+    fn slice_screen_lines_defaults_to_square_from_bottom_and_supports_full_and_lines() {
+        let mut raw_lines: Vec<String> = (1..=100).map(|i| format!("line-{i:03}")).collect();
+        // Trailing blank cursor-padding rows below the prompt must not steal lines.
+        raw_lines.extend(["", "   ", ""].into_iter().map(String::from));
+        let screen = raw_lines.join("\n");
+
+        // Tall narrow vertical pane (40 cols x 120 rows): square takes bottom 40 lines.
+        let sq = slice_screen_lines(&screen, 120, 40, ScreenView::Square, None);
+        assert!(sq.starts_with("[Screen: bottom 40 of 100 lines (square view for 40x120 pane)."));
+        assert!(sq.contains("line-061"));
+        assert!(sq.contains("line-100"));
+        assert!(!sq.contains("line-060"));
+
+        // Wide pane (154 cols x 68 rows): min(68, 154)=68; 40 lines fits without cropping.
+        let short = (1..=40).map(|i| format!("row-{i}")).collect::<Vec<_>>().join("\n");
+        let wide = slice_screen_lines(&short, 68, 154, ScreenView::Square, None);
+        assert!(!wide.starts_with("[Screen:"));
+        assert!(wide.starts_with("row-1\n"));
+        assert!(wide.ends_with("row-40"));
+
+        // Explicit full view returns all non-empty-trimmed lines without cropping.
+        let full = slice_screen_lines(&screen, 120, 40, ScreenView::Full, None);
+        assert!(!full.starts_with("[Screen:"));
+        assert!(full.starts_with("line-001\n"));
+        assert!(full.ends_with("line-100"));
+
+        // Explicit lines=15 returns just the bottom 15 lines.
+        let tail = slice_screen_lines(&screen, 120, 40, ScreenView::Square, Some(15));
+        assert!(tail.starts_with("[Screen: showing bottom 15 of 100 lines (40x120)."));
+        assert!(tail.contains("line-086"));
+        assert!(tail.contains("line-100"));
+        assert!(!tail.contains("line-085"));
     }
 }

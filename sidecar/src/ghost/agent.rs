@@ -89,15 +89,6 @@ Rules:
 
 ## Configuration
 When the user asks about settings, configuration, missing services, or onboarding, call doctor first to get a readiness report. Then use show_button / show_input / show_picker to walk the user through what's missing. Use settings_set to apply choices to the shared Hyperia config.
-If the nuts_token is missing or unauthenticated, explain that the token is required to authenticate ferricula memory services, call open_web_pane(url=\"https://auth.nuts.services\") to open the login page in a web pane, and use show_input(id=\"nuts_token\", prompt=\"Paste your nuts.services token\", kind=\"password\") and settings_set(\"config.nuts.token\", value) to save it.
-
-## Bringing up services with docker_run
-The docker_run tool is your one terminal exception — it exists so you can start local services like Ferricula or Maximus when doctor reports them missing or unreachable. Shivvr lives inside ferricula and doesn't get its own container. Rules:
-- ALWAYS tell the user what you're about to run BEFORE calling docker_run. Show them the docker command in plain text in your reply (\"I'll run: docker compose -f hyperia/docker-compose.yml up -d ferricula\"). Then optionally use show_button(\"confirm_docker\", \"Go ahead\") to confirm before firing.
-- Only call docker_run for service bring-up, status checks, or log inspection. Don't use it as a general terminal.
-- Common patterns: `docker ps` to see what's running, `docker logs <name> --tail 50` to debug a service, `docker run -d --name X -p HOST:CONTAINER image` to start one detached.
-- After bringing up a service, re-run doctor to confirm it's reachable.
-- If docker_run returns success=false or a non-zero exit_code, read the stderr field and explain the failure to the user — don't just retry.
 
 ## Changing the model
 When the user says \"change my model\", \"switch to OpenAI\", \"use Claude\", or anything similar, follow this exact flow:
@@ -508,16 +499,6 @@ async fn run_loop(
         }
     }
 
-    // Check once whether Maximus context compression is available for this run.
-    // Disabled silently if Ollama is not running — no impact on the agent loop.
-    let compressor = crate::ghost::compressor::ContextCompressor::from_env()
-        .with_ferricula(ferricula.clone());
-    compressor.load_patterns_from_ferricula().await;
-    let compress = compressor.is_available().await;
-    if compress {
-        tracing::info!("maximus: context compression active ({})", compressor.get_model());
-    }
-
     let mut turns = 0;
     let mut total_input_tokens: u64 = 0;
     let mut total_output_tokens: u64 = 0;
@@ -651,11 +632,7 @@ After cleanup, reply to the human and end the turn."
         // compressor is down, still hard-trim mechanically (never send full history
         // into a bounded window).
         let overhead_chars = effective_system.len() + tool_schema_bytes;
-        let send_messages = if compress {
-            compressor
-                .compress_messages_budgeted(&messages, prompt_budget, overhead_chars)
-                .await
-        } else if prompt_budget > 0 {
+        let send_messages = if prompt_budget > 0 {
             crate::ghost::compressor::hard_trim_to_budget(&messages, prompt_budget, overhead_chars)
         } else {
             messages.clone()
@@ -781,7 +758,7 @@ After cleanup, reply to the human and end the turn."
                 "provider": provider.provider_name(),
                 "model": provider.model_name(),
                 "sent_messages": send_messages.len(),
-                "compressed": compress,
+                "compressed": false,
                 "effective_ctx": effective_ctx,
                 "prompt_budget": prompt_budget,
                 "out_reserve": out_reserve,

@@ -39,7 +39,6 @@ pub struct ToolRegistry {
     client: reqwest::Client,
     http_port: u16,
     ferricula: Option<Arc<FerriculaBackend>>,
-    compressor: crate::ghost::compressor::ContextCompressor,
     /// Map from show_* tool widget id → oneshot sender. When the renderer
     /// POSTs to /api/ghost/ui-response, the matching sender fires and the
     /// tool dispatch's await returns.
@@ -77,7 +76,6 @@ impl ToolRegistry {
             client,
             http_port,
             ferricula: None,
-            compressor: crate::ghost::compressor::ContextCompressor::from_env(),
             pending_ui: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             widget_store: Arc::new(WidgetStore::new()),
         }
@@ -117,8 +115,7 @@ impl ToolRegistry {
     }
 
     pub fn with_ferricula(mut self, fc: Arc<FerriculaBackend>) -> Self {
-        self.ferricula = Some(fc.clone());
-        self.compressor = self.compressor.with_ferricula(fc);
+        self.ferricula = Some(fc);
         self
     }
 
@@ -162,7 +159,6 @@ impl ToolRegistry {
         defs.push(model_catalog_def());
         defs.push(docker_run_def());
         defs.push(help_def());
-        defs.push(maximus_explain_def());
         defs.push(tool_mount_def());
         let dynamic = self.dynamic.lock().unwrap();
         for dt in dynamic.iter() {
@@ -241,33 +237,14 @@ impl ToolRegistry {
             "model_catalog" => return model_catalog(input),
             "docker_run" => return docker_run(input).await,
             "help" => return help_text(),
-            "maximus_explain" => return self.compressor.explain_last().await,
             _ => {}
         }
 
-        let result = if self.is_builtin(name) {
+        if self.is_builtin(name) {
             self.execute_builtin(name, input).await
         } else {
             self.execute_dynamic(name, input).await
-        };
-
-        let focus = input["focus"].as_str().unwrap_or("").trim().to_string();
-        let raw = input["raw"].as_bool().unwrap_or(false);
-        let focus_used = !focus.is_empty();
-
-        if raw || focus_used {
-            let mr = self.compressor.extract_maximus(&result, &focus, raw).await;
-            let annotation = crate::ghost::compressor::ContextCompressor::format_annotation(
-                &mr.meta, focus_used, raw,
-            );
-            return if annotation.is_empty() {
-                mr.content
-            } else {
-                format!("{}{}", annotation, mr.content)
-            };
         }
-
-        result
     }
 
     async fn handle_memory_recall(&self, input: &serde_json::Value) -> String {
@@ -836,12 +813,23 @@ impl ToolRegistry {
             }
             "terminal_status" => self.client.get(format!("{}/api/status", base)).send().await,
             "terminal_screen" => {
-                match self
-                    .client
-                    .get(build_target_url("/api/screen"))
-                    .send()
-                    .await
-                {
+                let mut url = build_target_url("/api/screen");
+                let mut push_q = |k: &str, v: &str| {
+                    url.push(if url.contains('?') { '&' } else { '?' });
+                    url.push_str(k);
+                    url.push('=');
+                    url.push_str(v);
+                };
+                if let Some(view) = input["view"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    push_q("view", view);
+                }
+                if let Some(lines) = input["lines"].as_u64() {
+                    push_q("lines", &lines.to_string());
+                }
+                if input["scrollback"].as_bool().unwrap_or(false) {
+                    push_q("scrollback", "true");
+                }
+                match self.client.get(url).send().await {
                     Ok(resp) => {
                         let text = resp.text().await.unwrap_or_default();
                         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -1920,21 +1908,6 @@ fn tool_mount_def() -> ToolDef {
     }
 }
 
-fn maximus_explain_def() -> ToolDef {
-    ToolDef {
-        name: "maximus_explain".into(),
-        description: "Show what Maximus (tokenmax) did on the last tool extraction — content type \
-            detected, strategy used, compression ratio, iteration count, and source \
-            (Ollama / learned pattern / passthrough). Call this if a result looks wrong, \
-            seems over-compressed, or you want to understand what was filtered out."
-            .into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {}
-        }),
-    }
-}
-
 fn builtin_tool_defs() -> Vec<ToolDef> {
     let defs: Vec<serde_json::Value> = serde_json::from_value(serde_json::json!([
         {
@@ -2257,12 +2230,13 @@ fn builtin_tool_defs() -> Vec<ToolDef> {
         },
         {
             "name": "terminal_screen",
-            "description": "Read the current screen content of a pane as text. Pass focus= to receive only the relevant part (e.g. \"last error\", \"current directory\", \"running process name\") — Maximus filters the output so you only see what you asked for.",
+            "description": "Read a terminal pane's visible screen deterministically. Defaults to view=\"square\" (bottom min(rows, cols) lines — avoids dumping huge tall panes), or pass view=\"full\", lines=N, or scrollback=true (off by default).",
             "input_schema": {
                 "type": "object",
                 "properties": {
-                    "focus": { "type": "string", "description": "What you're looking for on the screen (e.g. 'error messages', 'port number', 'git branch'). Maximus extracts just that — saves tokens." },
-                    "raw": { "type": "boolean", "description": "Pass true to bypass Maximus and receive the full unfiltered output." },
+                    "view": { "type": "string", "description": "\"square\" (default) or \"full\" visible viewport height." },
+                    "lines": { "type": "integer", "description": "Explicit number of bottom lines (visible screen, or up to 2000 with scrollback=true)." },
+                    "scrollback": { "type": "boolean", "description": "Default false. Set true to include scrollback history." },
                     "window": { "type": "integer" },
                     "tab": { "type": "string" },
                     "pane": { "type": "string" }
@@ -2271,14 +2245,12 @@ fn builtin_tool_defs() -> Vec<ToolDef> {
         },
         {
             "name": "file_read",
-            "description": "Read a file from disk. Pass focus= to extract only the relevant section (e.g. \"the database config block\", \"function named foo\") — Maximus filters so you only see what you asked for.",
+            "description": "Read a file from disk.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "File path to read" },
-                    "max_lines": { "type": "integer", "description": "Max lines (default 200)" },
-                    "focus": { "type": "string", "description": "What you're looking for in the file (e.g. 'database URL', 'function named foo', 'port config'). Maximus extracts just that — saves tokens." },
-                    "raw": { "type": "boolean", "description": "Pass true to bypass Maximus and receive the full unfiltered output." }
+                    "max_lines": { "type": "integer", "description": "Max lines (default 200)" }
                 },
                 "required": ["path"]
             }
@@ -2394,13 +2366,10 @@ fn builtin_tool_defs() -> Vec<ToolDef> {
         },
         {
             "name": "tab_snapshot",
-            "description": "Get the full screen content of every pane across all windows and tabs in one shot. Use this to see everything at once instead of calling terminal_screen per pane. Pass focus= to extract only what you care about across all panes (e.g. \"any running servers\", \"errors or failures\") — Maximus filters the dump so you only see what you asked for.",
+            "description": "Get the visible screen content of every pane across all windows and tabs in one shot.",
             "input_schema": {
                 "type": "object",
-                "properties": {
-                    "focus": { "type": "string", "description": "What you're looking for across all panes (e.g. 'running servers', 'error messages', 'active processes'). Maximus extracts just that from the full dump — saves tokens." },
-                    "raw": { "type": "boolean", "description": "Pass true to bypass Maximus and receive the full unfiltered output." }
-                }
+                "properties": {}
             }
         },
         {
@@ -2408,10 +2377,7 @@ fn builtin_tool_defs() -> Vec<ToolDef> {
             "description": "Check the state of all panes (idle, running, dialog). Returns window/tab/pane for each.",
             "input_schema": {
                 "type": "object",
-                "properties": {
-                    "focus": { "type": "string", "description": "What you're looking for (e.g. 'panes that are still running', 'which tab has a dialog'). Maximus extracts just that — saves tokens." },
-                    "raw": { "type": "boolean", "description": "Pass true to bypass Maximus and receive the full unfiltered output." }
-                }
+                "properties": {}
             }
         },
         {
@@ -2584,11 +2550,9 @@ fn doctor_def() -> ToolDef {
     ToolDef {
         name: "doctor".into(),
         description: "Run a readiness probe across Hyperia's prerequisites and return a \
-            structured JSON report. Checks: nuts.services token configured + best-effort auth \
-            verification; nemesis8 binary on disk; shivvr embedding service reachability; \
-            ferricula memory reachability + memory count; ollama running + installed models; \
-            host platform + arch. Call this at the start of a configuration conversation to \
-            decide what to ask the user next."
+            structured JSON report. Checks: nemesis8 binary on disk; ferricula memory \
+            reachability + memory count; ollama running + installed models; host platform + arch. \
+            Call this at the start of a configuration conversation to decide what to ask the user next."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
@@ -2600,19 +2564,13 @@ fn doctor_def() -> ToolDef {
 /// Probe Hyperia's prerequisites and return a JSON report. Each sub-probe
 /// has its own tight timeout; the function returns when the slowest probe
 /// finishes (or its timeout fires).
-///
-/// Shivvr is intentionally NOT a separate probe — it's configured inside
-/// ferricula now, so the ferricula probe is the single source of truth for
-/// the embedding pipeline.
 pub async fn run_doctor() -> serde_json::Value {
-    let (nuts, nemesis, ferricula, ollama) = tokio::join!(
-        probe_nuts_token(),
+    let (nemesis, ferricula, ollama) = tokio::join!(
         probe_nemesis(),
         probe_ferricula(),
         probe_ollama(),
     );
     serde_json::json!({
-        "nuts_token": nuts,
         "nemesis": nemesis,
         "ferricula": ferricula,
         "ollama": ollama,
@@ -2623,55 +2581,10 @@ pub async fn run_doctor() -> serde_json::Value {
     })
 }
 
-fn hyperia_config_path() -> std::path::PathBuf {
-    crate::util::shared_config_path()
-        .unwrap_or_else(|| std::path::PathBuf::from(".").join("hyperia.json"))
-}
-
 fn read_hyperia_config() -> Option<serde_json::Value> {
     let path = crate::util::shared_config_path()?;
     let data = std::fs::read_to_string(&path).ok()?;
     serde_json::from_str(&data).ok()
-}
-
-async fn probe_nuts_token() -> serde_json::Value {
-    let cfg = read_hyperia_config();
-    let token = cfg
-        .as_ref()
-        .and_then(|c| c["config"]["nuts"]["token"].as_str())
-        .map(|s| s.to_string());
-    let configured = token.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
-    if !configured {
-        return serde_json::json!({ "configured": false, "authenticated": false });
-    }
-    // Best-effort auth check. Endpoint may not exist yet; treat any network
-    // failure as "unknown" rather than "unauthenticated".
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
-        .build()
-        .unwrap_or_default();
-    let token_str = token.unwrap_or_default();
-    let resp = client
-        .get("https://api.nuts.services/auth/verify")
-        .bearer_auth(&token_str)
-        .send()
-        .await;
-    match resp {
-        Ok(r) if r.status().is_success() => {
-            let body: serde_json::Value = r.json().await.unwrap_or(serde_json::Value::Null);
-            serde_json::json!({
-                "configured": true,
-                "authenticated": true,
-                "email": body["email"].as_str(),
-            })
-        }
-        Ok(_) => serde_json::json!({ "configured": true, "authenticated": false }),
-        Err(_) => serde_json::json!({
-            "configured": true,
-            "authenticated": null,
-            "note": "auth endpoint unreachable — token may still be valid"
-        }),
-    }
 }
 
 async fn probe_nemesis() -> serde_json::Value {
@@ -2774,7 +2687,7 @@ fn docker_run_def() -> ToolDef {
         name: "docker_run".into(),
         description: "Run a `docker` subcommand on the user's machine. This is the ONE exception \
             to the rule that the settings agent doesn't operate the terminal — it exists so the \
-            agent can bring up local services (Shivvr, Ferricula, Maximus) and inspect their state. \
+            agent can bring up local services (Ferricula, Ollama) and inspect their state. \
             \n\nAllowed subcommands: run, start, stop, restart, rm, kill, ps, logs, inspect, version, \
             info, stats, pull, tag, images, volume, network, compose. Notably forbidden: `exec` \
             (would let arbitrary commands run inside a container), `cp` (host filesystem write), and \
@@ -2847,7 +2760,7 @@ async fn docker_run(input: &serde_json::Value) -> String {
         .stderr(std::process::Stdio::piped())
         .spawn();
 
-    let mut child = match cmd {
+    let child = match cmd {
         Ok(c) => c,
         Err(e) => {
             return error_json(&format!(
@@ -2917,12 +2830,12 @@ const MODEL_CATALOG: &[ModelEntry] = &[
     ModelEntry { id: "gpt-4o-mini",             name: "GPT-4o mini",            provider: "openai",    context: 128_000, tier: "fast",     note: "Cheap and quick" },
     ModelEntry { id: "o4-mini",                 name: "o4-mini",                provider: "openai",    context: 200_000, tier: "reasoning", note: "Fast reasoning model" },
     // Local Ollama
-    ModelEntry { id: "ollama:gemma4:e2b",       name: "Gemma 4 e2b",            provider: "ollama",    context: 8_192,   tier: "tiny",     note: "Maximus's compression model — small + fast" },
+    ModelEntry { id: "ollama:gemma4:e2b",       name: "Gemma 4 e2b",            provider: "ollama",    context: 8_192,   tier: "tiny",     note: "Small, fast local Ollama model" },
     ModelEntry { id: "ollama:gemma4:12b",      name: "Gemma 4 12B",            provider: "ollama",    context: 8_192,   tier: "local",    note: "Ollama gemma4 local model" },
     ModelEntry { id: "ollama:gemma2:9b",        name: "Gemma 2 9B",             provider: "ollama",    context: 8_192,   tier: "local",    note: "Default local Ollama model for Hyperia shell" },
     ModelEntry { id: "ollama:llama3.2",         name: "Llama 3.2",              provider: "ollama",    context: 128_000, tier: "local",    note: "General-purpose local model" },
     ModelEntry { id: "ollama:qwen2.5",          name: "Qwen 2.5",               provider: "ollama",    context: 128_000, tier: "local",    note: "Strong tool calling for a local model" },
-    ModelEntry { id: "ollama:gemma2:2b",        name: "Gemma 2 2B",             provider: "ollama",    context: 8_192,   tier: "tiny",     note: "Maximus's compression model — small + fast" },
+    ModelEntry { id: "ollama:gemma2:2b",        name: "Gemma 2 2B",             provider: "ollama",    context: 8_192,   tier: "tiny",     note: "Small, fast local Ollama model" },
     ModelEntry { id: "ollama:mistral",          name: "Mistral 7B",             provider: "ollama",    context: 32_768,  tier: "local",    note: "Solid baseline local model" },
 ];
 

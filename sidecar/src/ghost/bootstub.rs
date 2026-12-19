@@ -58,9 +58,6 @@ pub fn handle(message: &str) -> BootReply {
     if let Some(reply) = try_set_provider_token(message) {
         return reply;
     }
-    if let Some(reply) = try_toggle_maximus(message) {
-        return reply;
-    }
     if let Some(reply) = try_set_token(message) {
         return reply;
     }
@@ -165,62 +162,6 @@ pub fn try_set_token(raw: &str) -> Option<BootReply> {
         }
     }
     None
-}
-
-/// Intercepts command to enable/disable Maximus context compressor.
-pub fn try_toggle_maximus(raw: &str) -> Option<BootReply> {
-    let m = raw.trim().to_lowercase();
-    if m == "maximus on" || m == "enable maximus" || m == "maximus enable" {
-        return Some(write_maximus_disabled(false));
-    }
-    if m == "maximus off" || m == "disable maximus" || m == "maximus disable" {
-        return Some(write_maximus_disabled(true));
-    }
-    None
-}
-
-fn write_maximus_disabled(disabled: bool) -> BootReply {
-    let path = match config_path() {
-        Some(p) => p,
-        None => {
-            return BootReply {
-                text: "couldn't find your home directory — set $HOME or $USERPROFILE and try again.".into(),
-                system: vec![],
-                config_changed: false,
-            };
-        }
-    };
-
-    let mut json: serde_json::Value = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({ "config": {} }));
-
-    // Ensure structure exists.
-    if !json["config"].is_object() {
-        json["config"] = serde_json::json!({});
-    }
-    if !json["config"]["maximus"].is_object() {
-        json["config"]["maximus"] = serde_json::json!({});
-    }
-
-    json["config"]["maximus"]["disabled"] = serde_json::json!(disabled);
-
-    match crate::util::write_json_file_atomic(&path, &json) {
-        Ok(_) => {
-            let status_text = if disabled { "DISABLED" } else { "ENABLED" };
-            BootReply {
-                text: format!("Maximus context compressor has been {}.", status_text),
-                system: vec![],
-                config_changed: true,
-            }
-        }
-        Err(e) => BootReply {
-            text: format!("failed to write config file: {}", e),
-            system: vec![],
-            config_changed: false,
-        },
-    }
 }
 
 fn write_token(provider: &str, token: &str) -> BootReply {
@@ -359,21 +300,6 @@ fn is_ollama_running() -> bool {
 }
 
 fn is_ollama_disabled() -> bool {
-    if cfg!(test) {
-        return false;
-    }
-    if std::env::var("MAXIMUS_DISABLED").map(|s| s.trim().to_lowercase() == "true" || s.trim() == "1").unwrap_or(false) {
-        return true;
-    }
-    if let Some(path) = config_path() {
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                if json["config"]["maximus"]["disabled"].as_bool().unwrap_or(false) {
-                    return true;
-                }
-            }
-        }
-    }
     false
 }
 

@@ -7,7 +7,7 @@ use rmcp::{
     tool, tool_router,
 };
 
-use crate::ghost::compressor::{ContextCompressor, FOCUS_MIN_CHARS};
+
 
 use crate::doors::{self, DoorState, Surface};
 use std::sync::{Mutex, OnceLock};
@@ -368,10 +368,12 @@ pub struct ScreenRequest {
     pub tab: Option<String>,
     /// Which pane in the tab — its name (e.g. "Brilliant Peacock") or paneId (full UUID or 4+ char prefix) from terminal_status. Panes are addressed by name or id only. Omit for the first pane.
     pub pane: Option<String>,
-    /// What you're looking for on the screen — Maximus extracts just that. Example: "last error", "current directory", "running process name".
-    pub focus: Option<String>,
-    /// Pass true to bypass Maximus and receive the full unfiltered output.
-    pub raw: Option<bool>,
+    /// Viewport sizing mode: "square" (default: bottom min(rows, cols) lines — ideal for tall vertical panes) or "full" (entire visible viewport height). Ignored when scrollback=true or lines is set.
+    pub view: Option<String>,
+    /// Explicit number of lines from the bottom to return (e.g. lines=20 for just the bottom 20 visible lines, or up to 2000 when scrollback=true).
+    pub lines: Option<usize>,
+    /// Opt-in scrollback history (default false — returns visible viewport only). Set true to read lines that scrolled off screen (default 100, max 2000 via lines).
+    pub scrollback: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -943,10 +945,10 @@ pub struct ApplyEditsRequest {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct TabSnapshotRequest {
-    /// What you're looking for across all panes — Maximus extracts just that. Example: "error messages", "current git status".
-    pub focus: Option<String>,
-    /// Pass true to bypass Maximus and receive the full unfiltered snapshot.
-    pub raw: Option<bool>,
+    /// Viewport sizing mode per pane: "square" (default: bottom min(rows, cols) lines) or "full" (entire visible viewport height).
+    pub view: Option<String>,
+    /// Optional explicit bottom line cap per pane (e.g. lines=25).
+    pub lines: Option<usize>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -1082,7 +1084,6 @@ pub struct HyperiaMcp {
     tool_router: ToolRouter<Self>,
     client: reqwest::Client,
     base_url: String,
-    compressor: ContextCompressor,
 }
 
 #[tool_router]
@@ -1109,37 +1110,10 @@ impl HyperiaMcp {
                 .build()
                 .unwrap_or_default(),
             base_url,
-            compressor: ContextCompressor::from_env(),
         }
     }
 
-    /// Apply Maximus to a tool result string. Returns annotated content.
-    /// Caps extraction strictly below the 30s MCP request deadline (bug_1a036a4fbd9)
-    /// and falls back cleanly to raw text on timeout instead of aborting the call.
-    async fn maximus_filter(&self, text: &str, focus: Option<&str>, raw: bool) -> String {
-        let focus = focus.unwrap_or("").trim();
-        let focus_used = !focus.is_empty();
-        if !raw && !focus_used && text.len() < FOCUS_MIN_CHARS {
-            return text.to_string();
-        }
-        if raw {
-            let mr = self.compressor.extract_maximus(text, focus, true).await;
-            let annotation = ContextCompressor::format_annotation(&mr.meta, focus_used, true);
-            return if annotation.is_empty() {
-                mr.content
-            } else {
-                format!("{}{}", annotation, mr.content)
-            };
-        }
-        const MAXIMUS_MCP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(18);
-        maximus_with_deadline(
-            self.compressor.extract_maximus(text, focus, false),
-            MAXIMUS_MCP_DEADLINE,
-            text,
-            focus_used,
-        )
-        .await
-    }
+
 
     // -- Runtime-feedback helpers shared by terminal_run and terminal_keys --
     //
@@ -1337,17 +1311,32 @@ impl HyperiaMcp {
         Ok(CallToolResult::success(vec![Content::text(resp)]))
     }
 
-    #[tool(description = "Read the current screen content of a terminal pane. Address panes with window/tab/pane. Panes are addressed by name or paneId (from terminal_status). Pass focus= to receive only the relevant part — Maximus filters the output. Pass raw=true to bypass Maximus.")]
+    #[tool(description = "Read a terminal pane's visible screen deterministically (no LLM compression). Address with window/tab/pane (pane name or paneId from terminal_status). Defaults to view=\"square\" (bottom min(rows, cols) lines — avoids dumping huge vertical panes), or pass view=\"full\" for full viewport height, lines=N for just the bottom N lines, or scrollback=true (off by default) to read scrolled-off history (default 100, max 2000 via lines).")]
     async fn terminal_screen(
         &self,
         Parameters(req): Parameters<ScreenRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let text = self.get(&self.pane_path("/api/screen", req.window, req.tab.as_deref(), req.pane.as_deref())).await?;
-        let out = self.maximus_filter(&text, req.focus.as_deref(), req.raw.unwrap_or(false)).await;
-        Ok(CallToolResult::success(vec![Content::text(out)]))
+        let mut path = self.pane_path("/api/screen", req.window, req.tab.as_deref(), req.pane.as_deref());
+        let mut push_param = |k: &str, v: &str| {
+            path.push(if path.contains('?') { '&' } else { '?' });
+            path.push_str(k);
+            path.push('=');
+            path.push_str(v);
+        };
+        if let Some(ref view) = req.view {
+            push_param("view", view.trim());
+        }
+        if let Some(n) = req.lines {
+            push_param("lines", &n.to_string());
+        }
+        if req.scrollback.unwrap_or(false) {
+            push_param("scrollback", "true");
+        }
+        let text = self.get(&path).await?;
+        Ok(CallToolResult::success(vec![Content::text(text)]))
     }
 
-    #[tool(description = "Read the last N lines of a pane's SCROLLBACK history — output that has scrolled off the visible screen (e.g. a 300-line build failure that terminal_screen can't show). Returns contiguous lines, newest last, ANSI-stripped, with a header if truncated. lines defaults to 100 (max 2000). Address with window/tab/pane like terminal_screen. To FIND a specific string across all history instead of reading a tail, use shell_log_search.")]
+    #[tool(description = "Alias for terminal_screen(scrollback=true): read the last N lines of a pane's SCROLLBACK history — output that scrolled off the visible screen. Returns contiguous lines, newest last, ANSI-stripped, with a header if truncated. lines defaults to 100 (max 2000). To search across all history instead of reading a tail, use shell_log_search.")]
     async fn terminal_scrollback(
         &self,
         Parameters(req): Parameters<ScrollbackRequest>,
@@ -2821,10 +2810,9 @@ impl HyperiaMcp {
     }
 
     #[tool(description = "Run a readiness probe across Hyperia's prerequisites and return a \
-        structured JSON report. Checks: nuts.services token (configured + best-effort auth); \
-        nemesis8 binary on disk; ferricula memory reachability + memory count; ollama running \
-        + installed models; host platform + arch. Shivvr lives inside ferricula now, not as a \
-        separate probe. Use this at session start to decide what to configure next.")]
+        structured JSON report. Checks: nemesis8 binary on disk; ferricula memory reachability + \
+        memory count; ollama running + installed models; host platform + arch. Use this at session \
+        start to decide what to configure next.")]
     async fn doctor(&self) -> Result<CallToolResult, ErrorData> {
         let report = crate::ghost::registry::run_doctor().await;
         Ok(CallToolResult::success(vec![Content::text(
@@ -2992,7 +2980,7 @@ impl HyperiaMcp {
         Ok(CallToolResult::success(vec![Content::text(resp)]))
     }
 
-    #[tool(description = "Read all pane screens across all windows and tabs. Returns labeled output grouped by window and tab. Great for getting a holistic view of everything. Pass focus= to extract only the relevant part — Maximus filters so you only see what you asked for. Pass raw=true to bypass Maximus.")]
+    #[tool(description = "Read all pane screens across all windows and tabs deterministically. Returns labeled output grouped by window and tab. Defaults to view=\"square\" (bottom min(rows, cols) lines per pane), or pass view=\"full\" or lines=N.")]
     async fn tab_snapshot(
         &self,
         Parameters(req): Parameters<TabSnapshotRequest>,
@@ -3018,7 +3006,17 @@ impl HyperiaMcp {
                                 let pane_key = if label.is_empty() { pane_id } else { label };
                                 let cols = pane["cols"].as_u64().unwrap_or(0);
                                 let rows = pane["rows"].as_u64().unwrap_or(0);
-                                let screen = self.get(&self.pane_path("/api/screen", Some(win_id as u32), Some(tab_name), Some(pane_key))).await
+                                let mut screen_path = self.pane_path("/api/screen", Some(win_id as u32), Some(tab_name), Some(pane_key));
+                                if let Some(ref view) = req.view {
+                                    screen_path.push(if screen_path.contains('?') { '&' } else { '?' });
+                                    screen_path.push_str("view=");
+                                    screen_path.push_str(view.trim());
+                                }
+                                if let Some(n) = req.lines {
+                                    screen_path.push(if screen_path.contains('?') { '&' } else { '?' });
+                                    screen_path.push_str(&format!("lines={n}"));
+                                }
+                                let screen = self.get(&screen_path).await
                                     .unwrap_or_else(|_| "(error reading screen)".into());
 
                                 let header = if label.is_empty() {
@@ -3034,8 +3032,7 @@ impl HyperiaMcp {
                 }
             }
         }
-        let out = self.maximus_filter(&output, req.focus.as_deref(), req.raw.unwrap_or(false)).await;
-        Ok(CallToolResult::success(vec![Content::text(out)]))
+        Ok(CallToolResult::success(vec![Content::text(output)]))
     }
 
     #[tool(description = "Analyze all panes' screens and return their state: idle (at prompt), dialog (waiting for selection), running (command in progress), or empty.")]
@@ -4994,24 +4991,21 @@ mod sticky_param_tests {
         assert!(schema.contains("\"notify\"") && schema.contains("\"interval\""), "enums in schema: {schema}");
     }
 
-    #[tokio::test]
-    async fn maximus_with_deadline_falls_back_to_raw_on_timeout() {
-        let slow = async {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            crate::ghost::compressor::MaximusResult {
-                content: "never".into(),
-                meta: crate::ghost::compressor::MaximusMeta::passthrough(5, "slow"),
-            }
-        };
-        let out = maximus_with_deadline(
-            slow,
-            std::time::Duration::from_millis(20),
-            "PS C:\\> raw screen output",
-            false,
-        )
-        .await;
-        assert!(out.contains("tokenmax:passthrough"), "expected passthrough header: {out}");
-        assert!(out.contains("PS C:\\> raw screen output"), "expected raw fallback body: {out}");
+    #[test]
+    fn screen_request_supports_view_lines_scrollback_and_ignores_legacy_raw() {
+        let req: ScreenRequest = serde_json::from_value(serde_json::json!({
+            "pane": "3356b515",
+            "view": "full",
+            "lines": 25,
+            "scrollback": true,
+            "raw": true,
+            "focus": "ignored"
+        }))
+        .expect("ScreenRequest parses cleanly even with legacy raw/focus fields");
+        assert_eq!(req.pane.as_deref(), Some("3356b515"));
+        assert_eq!(req.view.as_deref(), Some("full"));
+        assert_eq!(req.lines, Some(25));
+        assert_eq!(req.scrollback, Some(true));
     }
 
     #[test]
@@ -5081,37 +5075,4 @@ mod sticky_param_tests {
     }
 }
 
-/// Run a Maximus extraction future with a hard deadline strictly below the MCP
-/// request timeout (`bug_1a036a4fbd9`). On timeout, fall back cleanly to raw text.
-async fn maximus_with_deadline<F>(
-    fut: F,
-    deadline: std::time::Duration,
-    raw_text: &str,
-    focus_used: bool,
-) -> String
-where
-    F: std::future::Future<Output = crate::ghost::compressor::MaximusResult>,
-{
-    match tokio::time::timeout(deadline, fut).await {
-        Ok(mr) => {
-            let annotation = ContextCompressor::format_annotation(&mr.meta, focus_used, false);
-            if annotation.is_empty() {
-                mr.content
-            } else {
-                format!("{}{}", annotation, mr.content)
-            }
-        }
-        Err(_) => {
-            tracing::warn!(
-                "maximus_filter timed out after {}s; falling back to raw output ({} chars)",
-                deadline.as_secs(),
-                raw_text.len()
-            );
-            format!(
-                "[tokenmax:passthrough — extraction timed out after {}s; raw output follows]\n{}",
-                deadline.as_secs(),
-                raw_text
-            )
-        }
-    }
-}
+

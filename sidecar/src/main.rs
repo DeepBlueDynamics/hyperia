@@ -724,7 +724,20 @@ async fn get_status(State(state): State<AppState>) -> Json<serde_json::Value> {
 // Recency is still observable: terminal_status exposes per-pane
 // userActiveSecsAgo so callers that care can read it and decide.
 
-async fn get_screen(State(state): State<AppState>, Query(addr): Query<PaneAddress>) -> (StatusCode, String) {
+#[derive(serde::Deserialize)]
+struct ScreenQuery {
+    window: Option<u32>,
+    tab: Option<String>,
+    pane: Option<String>,
+    /// "square" (default: bottom min(rows, cols) lines), "full" (entire viewport), or "scrollback".
+    view: Option<String>,
+    /// Explicit number of lines from the bottom (visible viewport, or up to 2000 when scrollback=true).
+    lines: Option<usize>,
+    /// Opt-in scrollback history (default false — visible viewport only).
+    scrollback: Option<bool>,
+}
+
+async fn get_screen(State(state): State<AppState>, Query(addr): Query<ScreenQuery>) -> (StatusCode, String) {
     let Some(uid) = state
         .bridge
         .resolve_pane_uid(addr.window, addr.tab.as_deref(), addr.pane.as_deref())
@@ -749,7 +762,29 @@ If the pane label is empty, use paneId.",
         ));
     };
     // No human-activity gate: reading the screen never stomps on input.
-    let screen = state.bridge.get_screen_text_by_uid(&uid).await;
+    let use_scrollback = addr.scrollback.unwrap_or(false)
+        || addr.view.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("scrollback"));
+    let screen = if use_scrollback {
+        let n = addr.lines.unwrap_or(100).clamp(1, 2000);
+        match state.bridge.lume().tail_shell(&uid, n).await {
+            Some((lines, total)) => {
+                let mut out = String::new();
+                if total > lines.len() {
+                    out.push_str(&format!(
+                        "[Scrollback: showing last {} of {} lines. Use lines=2000 for more.]\n",
+                        lines.len(),
+                        total
+                    ));
+                }
+                out.push_str(&lines.join("\n"));
+                out
+            }
+            None => "[Scrollback: no history captured for this pane yet.]".into(),
+        }
+    } else {
+        let view = bridge::ScreenView::parse(addr.view.as_deref());
+        state.bridge.get_screen_view_by_uid(&uid, view, addr.lines).await
+    };
     if let Some((tab, pane, win)) = state.bridge.pane_address_for_log(&uid).await {
         tracing::info!(
             "screen win={} tab={:?} pane={} bytes={}",
@@ -5343,7 +5378,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/dashboard/comms", axum::routing::get(dashboard_comms::get_dashboard_comms))
         .route("/api/radio/log", axum::routing::get(radio_log::get_log))
         .route("/api/radio/audio/{id}", axum::routing::get(radio_log::get_audio))
-        .route("/api/maximus/toggle", axum::routing::post(dashboard::post_maximus_toggle))
         .route("/api/telemetry/snapshot", axum::routing::get(dashboard::get_telemetry_snapshot))
         .route("/api/telemetry/toggle", axum::routing::post(dashboard::post_telemetry_toggle))
         .route("/api/telemetry/reset", axum::routing::post(dashboard::post_telemetry_reset))

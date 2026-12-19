@@ -20,7 +20,7 @@ const WebPaneDialog = () => {
   useEffect(() => {
     _show = (cb: Callback) => {
       callbackRef.current = cb;
-      setValue('https://shivvr.nuts.services');
+      setValue('https://deepbluedynamics.com/hyperia');
       setOpen(true);
     };
     return () => {

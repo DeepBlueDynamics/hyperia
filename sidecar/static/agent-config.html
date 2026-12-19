@@ -18,10 +18,6 @@
     width:100%; box-sizing:border-box; background:#17171c; color:#e8e8ea;
     border:1px solid #2c2c34; border-radius:8px; padding:8px 10px; font-size:12.5px; margin-top:6px;
   }
-  /* Standard dropdown chevron — the native arrow renders wonky against the
-     custom dark background, so draw our own. */
-  /* While the dropdown list is showing, square the select's bottom corners so
-     the box visually connects with the (unstylable, square) native list. */
   select.open {
     border-bottom-left-radius:0; border-bottom-right-radius:0;
   }
@@ -35,11 +31,22 @@
   .note { color:#9a9aa2; font-size:11px; margin-top:6px; }
   .row { margin-top:10px; }
   button { background:#2456c4; color:#fff; border:0; border-radius:8px; padding:9px 20px; font-size:13px; cursor:pointer; margin-top:20px; }
+  button.sm { padding:6px 12px; font-size:12px; margin-top:0; }
   button.ghostbtn { background:transparent; border:1px solid #2c2c34; color:#9a9aa2; margin-left:8px; }
+  button.dangerbtn { background:transparent; border:1px solid #5c2828; color:#f85149; margin-left:8px; }
   .svc { border:1px solid #2c2c34; border-radius:8px; padding:10px 12px; margin-top:8px; display:flex; align-items:center; gap:10px; }
   .svc b { font-size:12.5px; }
   .svc .tag { margin-left:auto; font-size:10px; color:#9a9aa2; border:1px solid #2c2c34; border-radius:4px; padding:2px 6px; white-space:nowrap; }
-  #status { margin-left:10px; font-size:12px; color:#3fb950; }
+  .card { border:1px solid #2c2c34; border-radius:8px; padding:12px; margin-top:8px; background:#141419; display:flex; flex-direction:column; gap:10px; }
+  .pills { display:flex; gap:6px; flex-wrap:wrap; }
+  .pill { font-size:10.5px; border:1px solid #2c2c34; border-radius:5px; padding:2px 7px; color:#9a9aa2; background:#17171c; }
+  .pill.ok { color:#3fb950; border-color:#264d2f; }
+  .pill.warn { color:#e8c268; border-color:#6b521a; }
+  .codebox { background:#101014; border:1px solid #2c2c34; border-radius:6px; padding:8px 10px; font:11.5px/1.45 ui-monospace, monospace; white-space:pre-wrap; word-break:break-all; user-select:text; color:#d0d7de; }
+  .hz-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  #status, #hzMsg { font-size:12px; color:#3fb950; }
+  #status { margin-left:10px; }
+  #hzMsg.err { color:#f85149; }
   .spin {
     display:inline-block; width:12px; height:12px; margin-left:8px; vertical-align:-1px;
     border:2px solid #2c2c34; border-top-color:#6ea8fe; border-radius:50%;
@@ -56,10 +63,10 @@
       Back
     </span>
   </div>
-  <h1>👻 Hyperia Agent</h1>
-  <div class="sub">This page configures the <b>model powering Hyperia's built-in agent</b> — the intelligence behind its chat, tools, and automation. <b>Note:</b> the Hyperia agent bills against the provider API keys you add here, per token. External agents — Claude Code, Nemesis8, and friends — run on their own subscriptions and logins; the two are entirely separate. Local models run on your hardware for free. Everything here keeps a hand-editable copy at <a href="#" onclick="openConfigSticky(); return false" title="open the config file in a code sticky (syntax-highlighted, editable)"><code>config.agent</code></a>.</div>
+  <h1>👻 Hyperia Configuration</h1>
+  <div class="sub">Configure the <b>model powering Hyperia's built-in Ghost assistant</b>, local services, and <b>Hertz radio pairing</b>. External agents (Claude Code, Nemesis8, Codex) use their own subscriptions; local Ollama models run free on your hardware. Everything persists to <a href="#" onclick="openConfigSticky(); return false" title="open the config file in a code sticky (syntax-highlighted, editable)"><code>hyperia.json</code></a>.</div>
 
-  <h2>Provider</h2>
+  <h2>Hyperia Provider</h2>
   <div class="providers" id="providers"></div>
   <div class="warn" id="burnWarn" style="display:none">⚠ This provider bills per token against the API key you paste below. The agent runs tools in loops — it <i>will</i> burn tokens.</div>
 
@@ -77,36 +84,78 @@
       <input type="password" id="apiKey" placeholder="paste your API key (stored locally)" style="border:none;background:transparent;margin-top:0;flex:1;min-width:0">
       <button id="keyRemove" title="remove the stored key for this provider" style="display:none;margin:0;background:#12121c;color:#f85149;border:1px solid #2c2c34;border-radius:4px;padding:2px 8px;font-family:inherit;font-size:10px;cursor:pointer;flex:0 0 auto;white-space:nowrap;align-self:center">remove</button>
     </div>
-    <div class="note">Stored in the Hyperia config file for now — <b>plaintext until the OS-keystore work (#130) lands</b>. Paste to replace; leave blank to keep the saved key.</div>
+    <div class="note">Stored in the Hyperia config file for now — <b>plaintext until OS-keystore support lands</b>. Paste to replace; leave blank to keep the saved key.</div>
   </div>
 
-  <h2>Token Maximus</h2>
-  <div class="note" style="margin-bottom:8px">
-    Token Maximus <b>downsizes what your agent has to read</b>: a small <b>local</b> model compresses
-    older conversation history and extracts just the relevant part of big tool outputs (terminal
-    screens, files) <i>before</i> they reach the agent above — fewer tokens, lower cost, faster turns.
-    When <b>disabled it does not run at all</b>: full, untouched tokens go straight to your agent.
-    Runs free on your hardware (Ollama); your primary agent choice above is unaffected.
+  <div style="margin-top:4px">
+    <button class="ghostbtn" style="margin-left:0" onclick="goBack()">← Back</button>
+    <button id="save">Save</button>
+    <button class="ghostbtn" onclick="openConfigSticky()" title="open the raw config file in a syntax-highlighted code sticky">Edit config</button>
+    <span id="status"></span>
   </div>
-  <label style="display:flex;align-items:center;gap:8px;margin:6px 0 8px;cursor:pointer">
-    <input type="checkbox" id="mxEnabled" checked> <span>enabled</span>
-  </label>
-  <select id="mxModel"></select>
-  <div class="note">Pick the local model that does the downsizing.</div>
+
+  <h2>Hertz / Radio (Raspberry Pi Setup)</h2>
+  <div class="card" id="hertzCard">
+    <div class="note" style="margin-top:0">Pair a remote <b>Hertz</b> radio node on a Raspberry Pi with a dedicated <b>radio-scoped token</b> (can access callsigns, radio delivery, TTS, and mail — blocked from running shell commands or reading terminal screens).</div>
+    <div class="pills" id="hzPills"><span class="pill">loading radio setup…</span></div>
+
+    <div class="hz-row">
+      <div style="flex:1;min-width:220px">
+        <div class="note" style="margin-top:0">Hertz URL on Pi (optional — for outbound radio triggers)</div>
+        <input type="text" id="hzUrl" placeholder="http://192.168.1.50:8770">
+      </div>
+      <div style="width:170px">
+        <div class="note" style="margin-top:0">Sidecar listen bind</div>
+        <select id="hzBind">
+          <option value="127.0.0.1">127.0.0.1 (local / SSH tunnel)</option>
+          <option value="0.0.0.0">0.0.0.0 (LAN — token required)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="hz-row">
+      <div style="flex:1;min-width:220px">
+        <div class="note" style="margin-top:0">Pi Hertz token <span id="hzTokSet" style="color:#3fb950"></span></div>
+        <input type="password" id="hzTok" placeholder="paste Pi Hertz bearer token (leave blank to keep)">
+      </div>
+      <div style="display:flex;gap:6px;align-self:flex-end">
+        <button class="sm" id="hzSaveBtn">Save Radio Config</button>
+        <button class="sm ghostbtn" style="margin-left:0" id="hzClearTokBtn">Clear token</button>
+      </div>
+    </div>
+
+    <div class="hz-row" style="border-top:1px solid #2c2c34;padding-top:10px">
+      <div style="flex:1;min-width:190px">
+        <div class="note" style="margin-top:0">Host LAN IP / hostname for Pi snippet (optional)</div>
+        <input type="text" id="hzHostHint" placeholder="auto-detect LAN IP">
+      </div>
+      <div style="display:flex;gap:6px;align-self:flex-end">
+        <button class="sm" id="hzMintBtn">Mint Radio Token</button>
+        <button class="sm dangerbtn" style="margin-left:0" id="hzRotateBtn">Rotate</button>
+      </div>
+    </div>
+
+    <div id="hzSnippetBox" style="display:none;flex-direction:column;gap:8px">
+      <div class="hz-row" style="justify-content:space-between">
+        <span class="note" style="margin:0">Paste into <code>.env</code> on the Raspberry Pi:</span>
+        <button class="sm ghostbtn" style="margin-left:0" id="hzCopyEnvBtn">Copy .env</button>
+      </div>
+      <div class="codebox" id="hzEnv"></div>
+      <div class="hz-row" style="justify-content:space-between">
+        <span class="note" style="margin:0">Optional SSH reverse tunnel (if keeping Hyperia on <code>127.0.0.1</code>):</span>
+        <button class="sm ghostbtn" style="margin-left:0" id="hzCopySshBtn">Copy SSH cmd</button>
+      </div>
+      <div class="codebox" id="hzSsh"></div>
+    </div>
+
+    <div id="hzMsg"></div>
+  </div>
 
   <h2>Services</h2>
   <div id="services"></div>
-
-  <button class="ghostbtn" onclick="goBack()">← Back</button>
-  <button id="save">Save</button>
-  <button class="ghostbtn" onclick="openConfigSticky()" title="open the raw config file in a syntax-highlighted code sticky">Edit config</button>
-  <span id="status"></span>
 </div>
 
 <script>
-// "Back" — inside a Hyperia web pane the hash sentinel tells the renderer to
-// swap this pane back into the new-pane picker; in a plain browser tab it's
-// just history.back().
 function goBack() {
   if (history.length > 1) { history.back(); return; }
   location.hash = 'hyperia-back';
@@ -119,7 +168,6 @@ const PROVIDERS = [
   {id:'gemini',    label:'Gemini',    cat:'gemini',  key:true},
   {id:'ollama',    label:'Ollama (local)', cat:'ollama', key:false}
 ];
-// Best-in-class cheapest agentic runner per provider (user-changeable).
 const CHEAP_PICK = {claude:/haiku/i, codex:/mini/i, gemini:/flash/i, grok:/build/i, ollama:/e4b|ornith/i};
 let cfg = {provider:'', model:'', keys:{}};
 let catalog = null;
@@ -151,7 +199,6 @@ function renderProviders() {
       d.title = DOT_TIP[keyStatus[p.id]] || '';
       d.appendChild(s);
     } else if (!p.key && localStatus[p.id] !== undefined) {
-      // Local providers (Ollama): live endpoint reachability.
       const s = document.createElement('span');
       s.textContent = ' ●';
       s.style.color = localStatus[p.id] ? '#3fb950' : '#f85149';
@@ -165,7 +212,6 @@ function renderProviders() {
   $('burnWarn').style.display = p && p.key ? '' : 'none';
   $('keyBlock').style.display = p && p.key ? '' : 'none';
   renderKeyState();
-  // Ollama daemon port lives under the model select (not in Services).
   const opr = $('ollamaPortRow');
   if (opr) {
     opr.style.display = sel === 'ollama' ? 'flex' : 'none';
@@ -195,7 +241,6 @@ function renderModels() {
     o.value = mm.id; o.textContent = mm.label || mm.id;
     m.appendChild(o);
   }
-  // Default: saved model → cheapest agentic pick → catalog default → first.
   const ids = models.map(x => x.id);
   const cheap = ids.find(id => (CHEAP_PICK[p.cat] || /$^/).test(id));
   m.value = ids.includes(cfg.model) ? cfg.model : (cheap || prov.default || ids[0] || '');
@@ -204,14 +249,120 @@ function renderModels() {
     : (cheap && m.value === cheap ? 'Defaulted to the cheapest capable runner — change freely.' : '');
 }
 
-// ── Services: expandable rows, ports, install lines, nuts login, 5s poll ──
+// ── Hertz / Radio (Pi Setup) ───────────────────────────────────────────────
+let hzLast = null;
+function hzMsg(text, isErr) {
+  const el = $('hzMsg');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = isErr ? 'err' : '';
+}
+function hzRenderPills(d) {
+  const host = $('hzPills');
+  if (!host || !d) return;
+  const pills = [];
+  pills.push(`<span class="pill ${d.has_token ? 'ok' : ''}">Radio token: ${d.has_token ? ('set (' + (d.token_scope || 'radio') + ')') : 'not minted'}</span>`);
+  pills.push(`<span class="pill ${d.needs_restart ? 'warn' : 'ok'}">Active bind: ${d.bind_active || '127.0.0.1'}:${d.port || 9800}</span>`);
+  if (d.needs_restart) {
+    pills.push(`<span class="pill warn">Restart required for ${d.bind_configured}</span>`);
+  }
+  if (d.lan_ip) {
+    pills.push(`<span class="pill">LAN IP: ${d.lan_ip}</span>`);
+  }
+  host.innerHTML = pills.join('');
+}
+async function loadHertzSetup() {
+  try {
+    const r = await fetch('/api/radio/setup');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    hzLast = d;
+    hzRenderPills(d);
+    $('hzUrl').value = d.hertz_url || '';
+    $('hzTok').value = '';
+    $('hzTokSet').textContent = d.has_hertz_token ? '[configured]' : '';
+    $('hzBind').value = d.bind_configured || d.bind_active || '127.0.0.1';
+    if (d.needs_restart) hzMsg('Configured bind differs from active bind — restart Hyperia to apply.', false);
+  } catch (e) {
+    $('hzPills').innerHTML = '<span class="pill warn">radio setup endpoint unavailable (rebuild sidecar)</span>';
+    hzMsg('Could not load /api/radio/setup: ' + e.message, true);
+  }
+}
+$('hzSaveBtn').onclick = async () => {
+  hzMsg('Saving…', false);
+  try {
+    const payload = { hertz_url: $('hzUrl').value, bind: $('hzBind').value };
+    const tok = $('hzTok').value.trim();
+    if (tok) payload.hertz_token = tok;
+    const r = await fetch('/api/radio/setup/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    $('hzTok').value = '';
+    $('hzTokSet').textContent = d.has_hertz_token ? '[configured]' : '';
+    if (hzLast) {
+      hzLast.bind_configured = d.bind_configured;
+      hzLast.needs_restart = d.needs_restart;
+      hzLast.has_hertz_token = d.has_hertz_token;
+      hzRenderPills(hzLast);
+    }
+    hzMsg(d.needs_restart ? ('Saved! Restart Hyperia to listen on ' + d.bind_configured + '.') : 'Saved radio config to hyperia.json.', false);
+  } catch (e) {
+    hzMsg('Save failed: ' + e.message, true);
+  }
+};
+$('hzClearTokBtn').onclick = async () => {
+  hzMsg('Clearing Pi Hertz token…', false);
+  try {
+    const r = await fetch('/api/radio/setup/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clear_hertz_token: true }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    $('hzTok').value = '';
+    $('hzTokSet').textContent = '';
+    hzMsg('Cleared config.radio.hertz_token.', false);
+  } catch (e) {
+    hzMsg('Clear failed: ' + e.message, true);
+  }
+};
+async function hzMint(rotate) {
+  if (rotate && !confirm('Rotate the hertz-radio token? Any Pi using the old token will stop authenticating until updated.')) return;
+  hzMsg(rotate ? 'Rotating radio-scoped token…' : 'Minting radio-scoped token…', false);
+  try {
+    const hostHint = ($('hzHostHint').value || '').trim();
+    const r = await fetch('/api/radio/setup/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rotate: !!rotate, host_hint: hostHint || null }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    $('hzEnv').textContent = d.env_snippet || '';
+    $('hzSsh').textContent = d.ssh_tunnel_cmd || '';
+    $('hzSnippetBox').style.display = 'flex';
+    if (hzLast) { hzLast.has_token = true; hzLast.token_scope = d.scope; hzRenderPills(hzLast); }
+    hzMsg((rotate ? 'Rotated' : 'Ready') + ' (' + d.scope + ' scope). Copy .env to the Raspberry Pi.', false);
+  } catch (e) {
+    hzMsg('Token provisioning failed: ' + e.message, true);
+  }
+}
+$('hzMintBtn').onclick = () => hzMint(false);
+$('hzRotateBtn').onclick = () => hzMint(true);
+$('hzCopyEnvBtn').onclick = () => navigator.clipboard.writeText($('hzEnv').textContent || '').then(() => hzMsg('Copied .env snippet.', false));
+$('hzCopySshBtn').onclick = () => navigator.clipboard.writeText($('hzSsh').textContent || '').then(() => hzMsg('Copied SSH tunnel command.', false));
+
+// ── Services: local services only (no dead nuts.services installers) ────────
 const IS_WIN = /Windows/i.test(navigator.userAgent);
 const SVC_DEFS = [
-  {id:'nuts', label:'nuts.services', login:true},
   {id:'nemesis8', label:'Nemesis8', desc:'agent runner + MCP', port:9801, install:'nemesis8'},
-  {id:'shivvr', label:'Shivvr', desc:'embeddings', port:8085, install:'shivvr'},
-  {id:'grub', label:'Grub crawler', desc:'', port:6792, install:'grub'},
-  {id:'transcription', label:'Transcription', desc:'', port:8765, install:'transcription'},
+  {id:'ollama', label:'Ollama', desc:'local models', port:11434, install:'ollama'},
+  {id:'transcription', label:'Transcription', desc:'local Whisper service', port:8765, install:null},
 ];
 const installLine = (name) => {
   if (name === 'ollama') return IS_WIN ? 'winget install Ollama.Ollama' : 'curl -fsSL https://ollama.com/install.sh | sh';
@@ -220,9 +371,7 @@ const installLine = (name) => {
       ? 'irm https://deepbluedynamics.com/nemesis8/install.ps1 | iex'
       : 'curl -fsSL https://deepbluedynamics.com/nemesis8/install.sh | sh';
   }
-  return IS_WIN
-    ? `irm https://${name}.nuts.services/install.ps1 | iex`
-    : `curl -fsSL https://${name}.nuts.services/install.sh | sh`;
+  return '';
 };
 let svcOpen = {};
 let svcState = {};
@@ -234,7 +383,6 @@ function svcPort(d) {
 
 function renderServices() {
   const host = $('services');
-  // Don't clobber an in-progress edit (port/email focused) on the 5s poll.
   if (document.activeElement && host.contains(document.activeElement)) return;
   host.innerHTML = '';
   for (const d of SVC_DEFS) {
@@ -244,19 +392,15 @@ function renderServices() {
     row.style.flexWrap = 'wrap';
     const open = !!svcOpen[d.id];
     let statusHtml = '';
-    if (!d.login) {
-      if (st.running) {
-        const bad = /unhealthy/i.test(st.status||'');
-        const bits = d.id==='nemesis8'
-          ? [st.binary?'binary ✓':'', (st.containers||[]).length?((st.containers||[]).length+' container'+((st.containers||[]).length>1?'s':'')):'', st.mcp?'mcp ✓':''].filter(Boolean).join(' · ')
-          : (st.container||'running') + (bad?' (unhealthy)':'');
-        statusHtml = `<span class="tag" style="color:${bad?'#e8c268':'#3fb950'}">● ${bits}</span>`;
-      } else {
-        statusHtml = `<span class="tag">not detected</span><span class="tag" style="color:#6ea8fe;cursor:pointer" data-add="${d.id}">+ add</span>`;
-      }
+    if (st.running) {
+      const bad = /unhealthy/i.test(st.status||'');
+      const bits = d.id==='nemesis8'
+        ? [st.binary?'binary ✓':'', (st.containers||[]).length?((st.containers||[]).length+' container'+((st.containers||[]).length>1?'s':'')):'', st.mcp?'mcp ✓':''].filter(Boolean).join(' · ')
+        : (st.container||'running') + (bad?' (unhealthy)':'');
+      statusHtml = `<span class="tag" style="color:${bad?'#e8c268':'#3fb950'}">● ${bits}</span>`;
+    } else {
+      statusHtml = `<span class="tag">not detected</span><span class="tag" style="color:#6ea8fe;cursor:pointer" data-add="${d.id}">+ configure</span>`;
     }
-    // The WHOLE header line toggles (data-tog on each piece), not just the
-    // chevron — buttons/links inside the status area stop propagation.
     row.innerHTML =
       `<span data-tog="${d.id}" style="cursor:pointer;color:#9a9aa2;width:12px">${open?'▾':'▸'}</span>` +
       `<span data-tog="${d.id}" style="cursor:pointer;display:flex;gap:6px;align-items:baseline;flex:1"><b>${d.label}</b>${d.desc?' <span style="color:#9a9aa2;font-size:11px">'+d.desc+'</span>':''}</span>` +
@@ -264,22 +408,18 @@ function renderServices() {
     if (open) {
       const panel = document.createElement('div');
       panel.style.cssText = 'flex-basis:100%;margin-top:8px;padding-top:8px;border-top:1px solid #2c2c34;display:flex;flex-direction:column;gap:8px;font-size:11.5px';
-      if (d.login) {
-        panel.innerHTML =
-          `<div style="display:flex;gap:8px"><input type="text" id="nutsEmail" placeholder="you@example.com" style="margin-top:0;flex:1">` +
-          `<button style="margin-top:0;padding:7px 16px" data-nutslogin="1">Login</button></div>` +
-          `<div class="note">WIP — allows use of nuts.services serverless services. Coming soon.</div>`;
-      } else {
-        panel.innerHTML =
-          `<div style="display:flex;gap:8px;align-items:center">Port <input type="text" data-port="${d.id}" value="${svcPort(d)}" style="margin-top:0;width:90px">` +
-          `<button style="margin-top:0;padding:6px 12px" data-saveport="${d.id}">Save</button>` +
-          `<button class="ghostbtn" style="margin-top:0;padding:6px 12px" data-refresh="1">Refresh</button></div>` +
+      const cmd = d.install ? installLine(d.install) : '';
+      panel.innerHTML =
+        `<div style="display:flex;gap:8px;align-items:center">Port <input type="text" data-port="${d.id}" value="${svcPort(d)}" style="margin-top:0;width:90px">` +
+        `<button class="sm" data-saveport="${d.id}">Save</button>` +
+        `<button class="sm ghostbtn" style="margin-left:0" data-refresh="1">Refresh</button></div>` +
+        (cmd ? (
           `<div class="note">Install on this machine:</div>` +
           `<div style="display:flex;align-items:center;gap:6px;background:#17171c;border:1px solid #2c2c34;border-radius:8px;padding:6px 10px">` +
-          `<span style="flex:1;font-family:ui-monospace,monospace;overflow-x:auto;white-space:nowrap;user-select:text">${installLine(d.install)}</span>` +
-          `<svg data-copy="${installLine(d.install).replace(/"/g, '&quot;')}" style="cursor:pointer;flex-shrink:0" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#9a9aa2" stroke-width="2" stroke-linecap="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>` +
-          `</div>`;
-      }
+          `<span style="flex:1;font-family:ui-monospace,monospace;overflow-x:auto;white-space:nowrap;user-select:text">${cmd}</span>` +
+          `<svg data-copy="${cmd.replace(/"/g, '&quot;')}" style="cursor:pointer;flex-shrink:0" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#9a9aa2" stroke-width="2" stroke-linecap="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>` +
+          `</div>`
+        ) : `<div class="note">Configure host/port for a self-hosted local service.</div>`);
       row.appendChild(panel);
     }
     host.appendChild(row);
@@ -298,46 +438,33 @@ function renderServices() {
     await fetch('/api/agent/config', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({services: {[id]: {port}}})});
     el.textContent = 'saved ✓'; setTimeout(() => { el.textContent = 'Save'; }, 1200);
   });
-  host.querySelectorAll('[data-nutslogin]').forEach(el => el.onclick = () => {
-    const email = ($('nutsEmail')||{}).value || '';
-    // hide=google,github — the auth page hides (not disables) social logins for
-    // embedded-origin flows. Routed to the SYSTEM browser by the pane manager.
-    window.open(`https://auth.nuts.services/login?email=${encodeURIComponent(email)}&hide=google,github`);
-  });
 }
 
 async function loadServices() {
   try {
     const s = await (await fetch('/api/agent/services')).json();
     svcState = s.services || {};
-    // Provider status light: the ollama daemon.
     localStatus.ollama = !!(svcState.ollama || {}).running;
     renderProviders();
     renderServices();
-  } catch { /* keep last state */ }
+  } catch {}
 }
-// Live detection while the page is open — services the user just started show
-// up within ~5s.
 setInterval(loadServices, 5000);
 
 async function load() {
   loadServices();
   loadKeycheck();
+  loadHertzSetup();
   try { cfg = await (await fetch('/api/agent/config')).json(); } catch {}
   sel = cfg.provider || 'anthropic';
-  // Providers render instantly; the model list streams in behind a spinner
-  // (first catalog fetch can take a few seconds).
   renderProviders(); renderModels();
   $('modelSpin').style.display = '';
   try { catalog = await (await fetch('/api/agent/models')).json(); }
   catch { catalog = false; }
   $('modelSpin').style.display = 'none';
   renderModels();
-  renderMaximus();
 }
 
-// Stored-key state: "[set]" tag on the heading + a remove button INSIDE the
-// entry box (left). Removing sends the "-" clear sentinel for this provider.
 function renderKeyState() {
   const has = !!(cfg && cfg.keys && cfg.keys[sel]);
   const tag = $('keySet'), btn = $('keyRemove'), inp = $('apiKey');
@@ -355,49 +482,14 @@ $('keyRemove').onclick = async () => {
   loadKeycheck();
 };
 
-// Open the raw config file in a CODE-mode sticky (syntax-highlighted,
-// editable, bound to the file) so the user can hand-edit config.agent.
 async function openConfigSticky() {
-  // Dedicated endpoint — the page's fetch is anonymous, so the general
-  // /api/notes create is identity-gated and silently refused. This one can
-  // only ever open THE config file.
   await fetch('/api/agent/config/edit', {method:'POST'});
-}
-
-// ── Token Maximus: local downsizer model + enable toggle ──────────────────
-function renderMaximus() {
-  const mx = (cfg && cfg.maximus) || {};
-  $('mxEnabled').checked = !mx.disabled;
-  const sel2 = $('mxModel');
-  sel2.innerHTML = '';
-  const opts = [];
-  // Ollama tags only — the compressor speaks the Ollama API.
-  const ol = catalog && catalog.providers && catalog.providers.ollama;
-  if (ol) for (const m of (ol.models || [])) opts.push({v: m.id, label: 'ollama · ' + m.id});
-  // Always offer the known-small defaults even if the catalog is down.
-  for (const d of ['gemma2:2b', 'qwen2.5:7b']) {
-    if (!opts.some(o => o.v === d)) opts.push({v: d, label: 'ollama · ' + d});
-  }
-  for (const o of opts) {
-    const el = document.createElement('option');
-    el.value = o.v; el.textContent = o.label;
-    sel2.appendChild(el);
-  }
-  if (mx.model && !opts.some(o => o.v === mx.model)) {
-    const el = document.createElement('option');
-    el.value = mx.model; el.textContent = mx.model + ' (saved)';
-    sel2.appendChild(el);
-  }
-  if (mx.model) sel2.value = mx.model;
 }
 
 $('save').onclick = async () => {
   const p = PROVIDERS.find(x => x.id === sel);
   const body = {provider: sel, model: $('model').value, keys: {}};
   if (p && p.key && $('apiKey').value) body.keys[sel] = $('apiKey').value;
-  // Token Maximus settings ride the same save.
-  body.maximus = {disabled: !$('mxEnabled').checked, model: $('mxModel').value || ''};
-  // Ollama port (shown under the model when ollama is selected).
   if (sel === 'ollama') {
     const port = parseInt($('olPort').value, 10);
     if (port > 0) body.services = {ollama: {port}};
@@ -409,8 +501,6 @@ $('save').onclick = async () => {
 };
 load();
 
-// Square the select's bottom corners while its native dropdown list is open
-// (the list itself is unstylable and square — this unifies the two shapes).
 for (const s of document.querySelectorAll('select')) {
   const close = () => s.classList.remove('open');
   s.addEventListener('mousedown', () => s.classList.add('open'));

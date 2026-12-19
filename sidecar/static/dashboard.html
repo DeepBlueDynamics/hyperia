@@ -568,20 +568,7 @@ function renderServices(sys){
   const tr = sys.transcription||{};
   si(tr.configured?(tr.reachable?"up":"down"):"na","Whisper",
      tr.configured?((tr.reachable?"up":"down")+" · "+(tr.target||"")):"not configured");
-  const mx = sys.maximus||{};
-  items.push(`<button class="si mx${mx.enabled?"":" off"}" id="mx-toggle" onclick="toggleMaximus()"
-    title="${mx.enabled?"active · "+esc(mx.model||"?"):"disabled"} — click to turn ${mx.enabled?"off":"on"}">
-    <i class="led ${mx.enabled?"up":"na"}"></i>Maximus <b>${mx.enabled?"ON":"OFF"}</b></button>`);
   $("svcbar").innerHTML = items.join("");
-}
-
-async function toggleMaximus(){
-  const b=$("mx-toggle"); if(b) b.classList.add("busy");
-  try{
-    const r=await fetch("/api/maximus/toggle",{method:"POST"});
-    if(!r.ok) throw new Error();
-    await refresh();
-  }catch(_e){ if(b){ b.classList.remove("busy"); b.title="toggle needs sidecar 0.17.18+ — install the new build"; } }
 }
 
 function slice(){ const cut = Date.now() - rangeSecs*1000; return hist.filter(h=>h.t>=cut); }
@@ -3249,13 +3236,12 @@ function pvRenderFiles(){
 
 function pvRenderPods(){
   const sys = (PV.win && PV.win.system) || {}, pr = sys.providers || {};
-  const tr = sys.transcription || {}, mx = sys.maximus || {};
+  const tr = sys.transcription || {};
   const pods = [
     ["ollama", (pr.ollama || {}).reachable ? "up" : "dn"],
     ["ferricula", (sys.ferricula || {}).reachable ? "up" : "dn"],
     ["kokoro", (sys.kokoro || {}).model_present ? "up" : "na"],
     ["whisper", tr.configured ? (tr.reachable ? "up" : "dn") : "na"],
-    ["maximus", mx.enabled ? "up" : "na"],
     ["anthropic", (pr.anthropic || {}).has_token ? "up" : "na"],
     ["openai", (pr.openai || {}).has_token ? "up" : "na"],
     ["gemini", (pr.gemini || {}).has_token ? "up" : "na"],

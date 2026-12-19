@@ -89,7 +89,6 @@ impl DashboardState {
             "agent": {
                 "provider": "none",
                 "model": "none",
-                "maximus_disabled": false,
             },
             "providers": {
                 "anthropic": { "has_token": false },
@@ -252,30 +251,7 @@ pub async fn get_dashboard_version() -> (StatusCode, String) {
     (StatusCode::OK, format!("{{\"v\":\"{v}\"}}"))
 }
 
-/// POST /api/maximus/toggle — flip config.maximus.disabled in the shared config
-/// and persist. Backs the header-bar Maximus toggle on the dashboard.
-pub async fn post_maximus_toggle() -> (StatusCode, String) {
-    let path = match crate::util::shared_config_path() {
-        Some(p) => p,
-        None => return (StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"no config path"}"#.into()),
-    };
-    let mut cfg: serde_json::Value = match std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-    {
-        Some(v) => v,
-        None => return (StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"config unreadable"}"#.into()),
-    };
-    let was_disabled = cfg["config"]["maximus"]["disabled"].as_bool().unwrap_or(false);
-    if !cfg["config"]["maximus"].is_object() {
-        cfg["config"]["maximus"] = serde_json::json!({});
-    }
-    cfg["config"]["maximus"]["disabled"] = serde_json::json!(!was_disabled);
-    if let Err(e) = crate::util::write_json_file_atomic(&path, &cfg) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, format!(r#"{{"error":"write config: {e}"}}"#));
-    }
-    (StatusCode::OK, format!(r#"{{"ok":true,"enabled":{}}}"#, was_disabled))
-}
+
 
 /// GET /api/telemetry/snapshot?level=window|pane&uid=optional
 pub async fn get_telemetry_snapshot(
@@ -398,11 +374,6 @@ async fn get_status_data(client: &reqwest::Client) -> serde_json::Value {
     let has_frontier = has_anthropic || has_openai || has_gemini;
 
     // Ollama probe
-    let ollama_disabled = std::env::var("MAXIMUS_DISABLED")
-        .map(|s| s.trim().to_lowercase() == "true" || s.trim() == "1")
-        .unwrap_or(false)
-        || raw_cfg["config"]["maximus"]["disabled"].as_bool().unwrap_or(false);
-
     let mut ollama_endpoint = raw_cfg["config"]["providers"]["ollama"]["endpoint"]
         .as_str()
         .unwrap_or("http://localhost:11434")
@@ -414,16 +385,12 @@ async fn get_status_data(client: &reqwest::Client) -> serde_json::Value {
         }
     }
 
-    let ollama_reachable = if ollama_disabled {
-        false
-    } else {
-        client
-            .get(format!("{}/api/version", ollama_endpoint))
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false)
-    };
+    let ollama_reachable = client
+        .get(format!("{}/api/version", ollama_endpoint))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
 
     let mut ollama_models = Vec::new();
     if ollama_reachable {
@@ -521,10 +488,6 @@ async fn get_status_data(client: &reqwest::Client) -> serde_json::Value {
     let kokoro_present = kokoro_dir.is_dir()
         && std::fs::read_dir(&kokoro_dir).map(|mut d| d.next().is_some()).unwrap_or(false);
     let last_spoke = LAST_TTS_MS.load(std::sync::atomic::Ordering::Relaxed);
-    let maximus_model = raw_cfg["config"]["maximus"]["model"]
-        .as_str()
-        .unwrap_or(crate::models::COMPRESSOR_DEFAULT_MODEL)
-        .to_string();
 
     serde_json::json!({
         "level": level,
@@ -536,14 +499,9 @@ async fn get_status_data(client: &reqwest::Client) -> serde_json::Value {
             "model_present": kokoro_present,
             "last_spoke_ms": if last_spoke > 0 { serde_json::json!(last_spoke) } else { serde_json::Value::Null },
         },
-        "maximus": {
-            "enabled": !ollama_disabled,
-            "model": maximus_model,
-        },
         "agent": {
             "provider": active_provider,
             "model": active_model,
-            "maximus_disabled": ollama_disabled,
         },
         "providers": {
             "anthropic": { "has_token": has_anthropic },
@@ -1127,10 +1085,6 @@ fn dashboard_html(initial_widgets_json: &str) -> String {
         <div style="font-size:12px; color:var(--text-secondary)">Active model:</div>
         <div class="model-badge" id="agent-model">...</div>
       </div>
-      <div style="margin-top:12px; font-size:12px; display:flex; justify-content:space-between">
-        <span style="color:var(--text-secondary)">Maximus Compressor:</span>
-        <span id="maximus-status" style="font-weight:600">...</span>
-      </div>
     </div>
 
     <!-- Card 2: Core Services checklist -->
@@ -1320,17 +1274,7 @@ function updateSystemUI() {
   const modelText = system.agent ? `${system.agent.provider} / ${system.agent.model}` : 'None';
   document.getElementById('agent-model').textContent = modelText;
 
-  // 3. Maximus Compressor
-  const maxEl = document.getElementById('maximus-status');
-  if (system.agent && system.agent.maximus_disabled) {
-    maxEl.textContent = 'DISABLED';
-    maxEl.style.color = 'var(--clr-warning)';
-  } else {
-    maxEl.textContent = 'ACTIVE';
-    maxEl.style.color = 'var(--clr-success)';
-  }
-
-  // 4. Ollama Service
+  // 3. Ollama Service
   const lampOllama = document.getElementById('lamp-ollama');
   const metaOllama = document.getElementById('meta-ollama');
   const modelsOllama = document.getElementById('models-ollama');

@@ -58,14 +58,7 @@ pub fn load_config() -> Option<GhostConfig> {
     let content = std::fs::read_to_string(&cfg_path).ok()?;
     let json: serde_json::Value = serde_json::from_str(&content).ok()?;
     let cfg = &json["config"];
-    // Agent fallback must not discard independent compressor settings.
-    let fallback = || {
-        let mut config = default_local_ollama();
-        config.maximus_model = cfg["maximus"]["model"].as_str().map(str::to_owned);
-        config.maximus_url = cfg["maximus"]["url"].as_str().map(str::to_owned);
-        config.maximus_disabled = cfg["maximus"]["disabled"].as_bool().unwrap_or(false);
-        config
-    };
+    let fallback = || default_local_ollama();
 
     // -- Resolve agent.provider + agent.model with legacy migration ----
 
@@ -170,10 +163,6 @@ pub fn load_config() -> Option<GhostConfig> {
         model = default_model(&provider).to_string();
     }
 
-    let maximus_model = cfg["maximus"]["model"].as_str().map(|s| s.to_string());
-    let maximus_url = cfg["maximus"]["url"].as_str().map(|s| s.to_string());
-    let maximus_disabled = cfg["maximus"]["disabled"].as_bool().unwrap_or(false);
-
     // MCP-tool-doors: mode + context budget. `auto` (default) turns doors on
     // for every provider (small/local get the tight cap; cloud gets a larger
     // one). Env HYPERIA_TOOL_DOORS overrides. See doors::resolve_door_config.
@@ -189,9 +178,6 @@ pub fn load_config() -> Option<GhostConfig> {
         max_turns: 25,
         doors,
         context_tokens,
-        maximus_model,
-        maximus_url,
-        maximus_disabled,
     })
 }
 
@@ -214,9 +200,6 @@ fn default_local_ollama() -> GhostConfig {
         max_turns: 25,
         doors,
         context_tokens: 0,
-        maximus_model: None,
-        maximus_url: None,
-        maximus_disabled: false,
     }
 }
 

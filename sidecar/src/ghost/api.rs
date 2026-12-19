@@ -58,8 +58,6 @@ pub async fn ghost_chat(
         intercept_reply = Some(reply);
     } else if let Some(reply) = super::bootstub::try_set_provider_token(&req.message) {
         intercept_reply = Some(reply);
-    } else if let Some(reply) = super::bootstub::try_toggle_maximus(&req.message) {
-        intercept_reply = Some(reply);
     }
 
     if let Some(reply) = intercept_reply {
@@ -388,12 +386,6 @@ pub async fn ghost_capabilities(State(state): State<GhostState>) -> Json<serde_j
     };
 
     // Ollama probe — try /api/version, then /api/tags to list installed models.
-    let ollama_disabled = std::env::var("MAXIMUS_DISABLED")
-        .map(|s| s.trim().to_lowercase() == "true" || s.trim() == "1")
-        .unwrap_or(false)
-        || raw_cfg["config"]["maximus"]["disabled"].as_bool().unwrap_or(false)
-        || cfg.as_ref().map(|c| c.maximus_disabled).unwrap_or(false);
-
     let mut ollama_endpoint = providers["ollama"]["endpoint"]
         .as_str()
         .unwrap_or("http://localhost:11434")
@@ -404,16 +396,12 @@ pub async fn ghost_capabilities(State(state): State<GhostState>) -> Json<serde_j
             ollama_endpoint = "http://host.docker.internal:11434".to_string();
         }
     }
-    let ollama_reachable = if ollama_disabled {
-        false
-    } else {
-        client
-            .get(format!("{}/api/version", ollama_endpoint))
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false)
-    };
+    let ollama_reachable = client
+        .get(format!("{}/api/version", ollama_endpoint))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
     let mut ollama_models: Vec<String> = Vec::new();
     if ollama_reachable {
         if let Ok(resp) = client.get(format!("{}/api/tags", ollama_endpoint)).send().await {
@@ -495,7 +483,7 @@ pub async fn ghost_capabilities(State(state): State<GhostState>) -> Json<serde_j
                 "reachable": ollama_reachable,
                 "endpoint": ollama_endpoint,
                 "models":   ollama_models,
-                "disabled": ollama_disabled,
+                "disabled": false,
             }
         },
         "ferricula": {
@@ -793,12 +781,6 @@ pub async fn get_agent_config() -> Json<serde_json::Value> {
         // Absolute path of the hand-editable config file — the page links it
         // to a code-mode sticky for direct editing.
         "config_path": config_raw_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
-        // Token Maximus (local-model compressor/extractor) settings.
-        "maximus": {
-            "model": json["config"]["maximus"]["model"].as_str().unwrap_or(""),
-            "url": json["config"]["maximus"]["url"].as_str().unwrap_or(""),
-            "disabled": json["config"]["maximus"]["disabled"].as_bool().unwrap_or(false),
-        }
     }))
 }
 
@@ -851,22 +833,6 @@ pub async fn post_agent_config(
         }
         for (name, val) in svcs {
             json["config"]["agent"]["services"][name] = val.clone();
-        }
-    }
-    // Token Maximus (the local-model compressor/extractor): model, url,
-    // disabled. Written under config.maximus.* — the compressor's getters
-    // already prefer this over env/defaults.
-    if let Some(mx) = body["maximus"].as_object() {
-        if !json["config"]["maximus"].is_object() {
-            json["config"]["maximus"] = serde_json::json!({});
-        }
-        for key in ["model", "url"] {
-            if let Some(v) = mx.get(key).and_then(|v| v.as_str()) {
-                json["config"]["maximus"][key] = serde_json::json!(v);
-            }
-        }
-        if let Some(d) = mx.get("disabled").and_then(|v| v.as_bool()) {
-            json["config"]["maximus"]["disabled"] = serde_json::json!(d);
         }
     }
     match crate::util::write_json_file_atomic(&path, &json) {
