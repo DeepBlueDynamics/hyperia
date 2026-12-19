@@ -24,9 +24,10 @@ impl AnyProvider {
     pub fn from_config(config: &GhostConfig) -> Self {
         match config.provider.as_str() {
             "anthropic" => AnyProvider::Anthropic(AnthropicProvider::new(config)),
-            "ollama" => AnyProvider::Ollama(OllamaProvider::new(config)),
-            "openai" => AnyProvider::OpenAI(OpenAIProvider::new(config)),
-            "gemini" => AnyProvider::Unsupported("gemini".into()),
+            // OpenAI, xAI Grok, Google Gemini (OpenAI-compat endpoint), and Ollama
+            // (/v1/chat/completions with native streaming tools + reasoning) all
+            // share the battle-tested OpenAI streaming provider.
+            "openai" | "gemini" | "grok" | "ollama" => AnyProvider::OpenAI(OpenAIProvider::new(config)),
             other => AnyProvider::Unsupported(other.to_string()),
         }
     }
@@ -1204,22 +1205,38 @@ pub struct OpenAIProvider {
 
 impl OpenAIProvider {
     pub fn new(config: &GhostConfig) -> Self {
-        let model = if config.model.is_empty() {
-            crate::models::default_model("openai").to_string()
-        } else {
-            config.model.clone()
-        };
-        let endpoint = if config.endpoint.is_empty() {
-            "https://api.openai.com".to_string()
-        } else {
-            config.endpoint.trim_end_matches('/').to_string()
-        };
-        let send_zero_temp = config.doors.enabled && !endpoint.contains("api.openai.com");
         let provider_label = if config.provider.is_empty() {
             "openai".to_string()
         } else {
             config.provider.clone()
         };
+        let raw_model = if config.model.is_empty() {
+            crate::models::default_model(&provider_label).to_string()
+        } else {
+            config.model.clone()
+        };
+        let model = if provider_label == "ollama" {
+            raw_model.strip_prefix("ollama:").unwrap_or(&raw_model).to_string()
+        } else {
+            raw_model
+        };
+        let mut endpoint = if config.endpoint.is_empty() {
+            match provider_label.as_str() {
+                "grok" => "https://api.x.ai".to_string(),
+                "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
+                "ollama" => "http://localhost:11434".to_string(),
+                _ => "https://api.openai.com".to_string(),
+            }
+        } else {
+            config.endpoint.trim_end_matches('/').to_string()
+        };
+        if provider_label == "gemini" && endpoint == "https://generativelanguage.googleapis.com" {
+            endpoint = "https://generativelanguage.googleapis.com/v1beta/openai".to_string();
+        }
+        let is_cloud = endpoint.contains("api.openai.com")
+            || endpoint.contains("api.x.ai")
+            || endpoint.contains("generativelanguage.googleapis.com");
+        let send_zero_temp = config.doors.enabled && !is_cloud;
         Self {
             // No request-level timeout on the client: a local model server can
             // take minutes to answer the first call after idle (model warm-up).
@@ -1298,15 +1315,21 @@ impl OpenAIProvider {
             }
         }
 
-        let resp = self
+        let chat_url = if self.endpoint.ends_with("/chat/completions") {
+            self.endpoint.clone()
+        } else if self.endpoint.ends_with("/v1") || self.endpoint.ends_with("/openai") {
+            format!("{}/chat/completions", self.endpoint)
+        } else {
+            format!("{}/v1/chat/completions", self.endpoint)
+        };
+        let mut req = self
             .client
-            .post(format!("{}/v1/chat/completions", self.endpoint))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .body(body.to_string())
-            .send()
-            .await?;
-
+            .post(chat_url)
+            .header("Content-Type", "application/json");
+        if !self.api_key.is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", self.api_key));
+        }
+        let resp = req.body(body.to_string()).send().await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let raw = resp.text().await.unwrap_or_default();
@@ -1354,12 +1377,11 @@ impl OpenAIProvider {
                     }
                 };
 
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
 
                 while let Some(pos) = buffer.find("\n\n") {
                     let block = buffer[..pos].to_string();
                     buffer = buffer[pos + 2..].to_string();
-
                     for line in block.lines() {
                         let line_trimmed = line.trim();
                         if line_trimmed.is_empty() {

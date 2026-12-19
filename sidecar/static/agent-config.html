@@ -72,6 +72,7 @@
 
   <h2>Model <span id="modelSpin" class="spin" style="display:none"></span></h2>
   <select id="model"></select>
+  <input type="text" id="customModel" placeholder="or enter any model ID directly (overrides dropdown above)…" style="margin-top:6px">
   <div class="note" id="modelNote"></div>
   <div id="ollamaPortRow" style="display:none;align-items:center;gap:8px;margin-top:6px">
     Port <input type="text" id="olPort" style="margin-top:0;width:90px">
@@ -168,7 +169,7 @@ const PROVIDERS = [
   {id:'gemini',    label:'Gemini',    cat:'gemini',  key:true},
   {id:'ollama',    label:'Ollama (local)', cat:'ollama', key:false}
 ];
-const CHEAP_PICK = {claude:/haiku/i, codex:/mini/i, gemini:/flash/i, grok:/build/i, ollama:/e4b|ornith/i};
+const CHEAP_PICK = {claude:/haiku/i, codex:/mini|luna|terra/i, gemini:/flash|hydrogen/i, grok:/grok-4\.3|fast|mini/i, ollama:/qwen3:8b|qwen3:4b|gemma4:e4b/i};
 let cfg = {provider:'', model:'', keys:{}};
 let catalog = null;
 let sel = '';
@@ -243,10 +244,20 @@ function renderModels() {
   }
   const ids = models.map(x => x.id);
   const cheap = ids.find(id => (CHEAP_PICK[p.cat] || /$^/).test(id));
-  m.value = ids.includes(cfg.model) ? cfg.model : (cheap || prov.default || ids[0] || '');
+  const sameProv = cfg && cfg.provider === sel && cfg.model;
+  if (sameProv && ids.includes(cfg.model)) {
+    m.value = cfg.model;
+    $('customModel').value = '';
+  } else if (sameProv) {
+    m.value = cheap || prov.default || ids[0] || '';
+    $('customModel').value = cfg.model;
+  } else {
+    m.value = cheap || prov.default || ids[0] || '';
+    $('customModel').value = '';
+  }
   $('modelNote').textContent = p.id === 'ollama'
-    ? 'Curated: small, fast, tool-capable local models (E4B-class + Ornith). Extend via config.agent.ollama_allow.'
-    : (cheap && m.value === cheap ? 'Defaulted to the cheapest capable runner — change freely.' : '');
+    ? 'Installed local Ollama models appear first, followed by recommended small tool-capable models (Qwen3, Gemma 4, Ministral, Llama 3.1). You can also type any tag below.'
+    : 'All models available to your API key are merged in — pick one or type any cloud model ID directly below.';
 }
 
 // ── Hertz / Radio (Pi Setup) ───────────────────────────────────────────────
@@ -486,9 +497,12 @@ async function openConfigSticky() {
   await fetch('/api/agent/config/edit', {method:'POST'});
 }
 
+$('model').addEventListener('change', () => { $('customModel').value = ''; });
+
 $('save').onclick = async () => {
   const p = PROVIDERS.find(x => x.id === sel);
-  const body = {provider: sel, model: $('model').value, keys: {}};
+  const chosenModel = $('customModel').value.trim() || $('model').value;
+  const body = {provider: sel, model: chosenModel, keys: {}};
   if (p && p.key && $('apiKey').value) body.keys[sel] = $('apiKey').value;
   if (sel === 'ollama') {
     const port = parseInt($('olPort').value, 10);

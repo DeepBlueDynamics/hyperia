@@ -21,12 +21,17 @@ fn default_endpoint(provider: &str) -> String {
     match provider {
         "anthropic" => "https://api.anthropic.com".to_string(),
         "openai" => "https://api.openai.com".to_string(),
-        "gemini" => "https://generativelanguage.googleapis.com".to_string(),
+        "grok" => "https://api.x.ai".to_string(),
+        "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
         "ollama" => {
+            let port = api::read_shared_config()["config"]["agent"]["services"]["ollama"]["port"]
+                .as_u64()
+                .map(|p| p as u16)
+                .unwrap_or(11434);
             if std::path::Path::new("/.dockerenv").exists() {
-                "http://host.docker.internal:11434".to_string()
+                format!("http://host.docker.internal:{}", port)
             } else {
-                "http://localhost:11434".to_string()
+                format!("http://localhost:{}", port)
             }
         }
         _ => "".to_string(),
@@ -186,15 +191,15 @@ pub fn load_config() -> Option<GhostConfig> {
 fn default_model(provider: &str) -> &'static str {
     crate::models::default_model(provider)
 }
-
 fn default_local_ollama() -> GhostConfig {
     let endpoint = default_endpoint("ollama");
+    let model = default_model("ollama");
     // Local Ollama is always a small/local model → auto-doors on with the tight
     // cap (env still overrides). Keep this consistent with load_config's path.
-    let doors = crate::doors::resolve_door_config("auto", "ollama", "gemma2:9b", &endpoint);
+    let doors = crate::doors::resolve_door_config("auto", "ollama", model, &endpoint);
     GhostConfig {
         provider: "ollama".into(),
-        model: "gemma2:9b".into(),
+        model: model.into(),
         api_key: String::new(),
         endpoint,
         max_turns: 25,

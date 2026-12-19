@@ -26,8 +26,9 @@ pub fn default_model(provider: &str) -> &'static str {
         "anthropic" => "claude-haiku-4-5",
         "openai" => "gpt-5-mini",
         "gemini" => "gemini-3-flash-preview",
-        "ollama" => "gemma2:9b",
-        _ => "gemma2:9b",
+        "grok" => "grok-4.3",
+        "ollama" => "qwen3:8b",
+        _ => "qwen3:8b",
     }
 }
 
@@ -38,6 +39,7 @@ pub fn model_defaults_json() -> serde_json::Value {
         "anthropic": default_model("anthropic"),
         "openai":    default_model("openai"),
         "gemini":    default_model("gemini"),
+        "grok":      default_model("grok"),
         "ollama":    default_model("ollama"),
     })
 }
@@ -46,24 +48,27 @@ pub fn model_defaults_json() -> serde_json::Value {
 // Curation / allowlists
 // ---------------------------------------------------------------------------
 
-/// Curated Ollama allowlist — the fast local Gemma 4 tags (e4b/12b) plus the
-/// strong cloud tags, and `ornith:latest` for testing. E2B-class excluded
-/// (poorly quantized). Hand-extend via config.agent.ollama_allow.
+/// Recommended small local tool-calling Ollama models (plus Ollama cloud tags).
+/// Any locally installed Ollama model from `/api/tags` is ALSO surfaced live in
+/// `/api/agent/models`; hand-extend further via `config.agent.ollama_allow`.
 pub const OLLAMA_CURATED: &[&str] = &[
+    // Best overall small local tool calling (native Ollama tools + strict JSON)
+    "qwen3:4b",
+    "qwen3:8b",
+    "qwen3:14b",
+    // High-precision literal MCP/tool adherence
     "gemma4:e4b",
     "gemma4:12b",
+    // Ultra-low-latency edge / restraint
+    "ministral-3:3b",
+    // Reliable workhorse fallback
+    "llama3.1:8b",
+    // Ollama cloud tags
     "gemma4:cloud",
     "gemma4:31b-cloud",
-    // GLM 5.x — 5.3-flash released 2026-08-27 (open weights + Ollama cloud tag).
-    "glm-5.3-flash",
     "glm-5.3-flash:cloud",
     "glm-5.2:cloud",
-    "ornith:latest",
 ];
-
-// ---------------------------------------------------------------------------
-// Capability / behavior switches
-// ---------------------------------------------------------------------------
 
 /// Models served ONLY by OpenAI's /v1/responses endpoint (they 404 on
 /// /v1/chat/completions): the codex, -pro, and deep-research variants. Base

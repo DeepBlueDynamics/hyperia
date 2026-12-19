@@ -1001,48 +1001,228 @@ pub async fn get_agent_models() -> Json<serde_json::Value> {
     // locally installed Ollama cloud tags are probed fresh on every call and
     // injected after the cache lookup, on both the cache-hit and fresh paths.
     async fn inject_live(mut val: serde_json::Value) -> serde_json::Value {
-        // Ollama cloud tags: ANY installed model with a cloud tag (…:cloud or
-        // …-cloud, e.g. nemotron-3-super:cloud, deepseek-v4-pro:cloud) joins
-        // the curated list automatically. Probed fresh per request, so a new `ollama pull x:cloud` shows up in
-        // the picker immediately, never stale behind the 1h catalog cache.
+        let cfgj = read_shared_config();
+        let key_for = |p: &str| -> String {
+            let k = cfgj["config"]["agent"]["keys"][p].as_str().unwrap_or("").trim().to_string();
+            if !k.is_empty() { return k; }
+            let k = cfgj["config"]["providers"][p]["token"].as_str().unwrap_or("").trim().to_string();
+            if !k.is_empty() { return k; }
+            let envs: &[&str] = match p {
+                "anthropic" => &["ANTHROPIC_API_KEY"],
+                "openai" => &["OPENAI_API_KEY"],
+                "gemini" => &["GEMINI_API_KEY"],
+                "grok" => &["XAI_API_KEY", "GROK_API_KEY"],
+                _ => &[],
+            };
+            envs.iter().find_map(|e| std::env::var(e).ok()).map(|s| s.trim().to_string()).unwrap_or_default()
+        };
+
+        let client = reqwest::Client::new();
         let ollama_ep = super::default_endpoint("ollama");
-        let tags = async {
-            let resp = reqwest::Client::new()
-                .get(format!("{}/api/tags", ollama_ep))
-                .timeout(std::time::Duration::from_secs(2))
-                .send()
-                .await
-                .ok()?;
-            resp.json::<serde_json::Value>().await.ok()
-        }
-        .await;
-        if let Some(tags) = tags {
-            let installed_cloud: Vec<String> = tags["models"]
+
+        // Probe local Ollama /api/tags AND live cloud /v1/models in parallel
+        // (short timeouts so unreachable endpoints never slow down /agent/config).
+        let f_ollama = {
+            let client = client.clone();
+            async move {
+                let resp = client
+                    .get(format!("{}/api/tags", ollama_ep))
+                    .timeout(std::time::Duration::from_secs(2))
+                    .send()
+                    .await
+                    .ok()?;
+                let tags = resp.json::<serde_json::Value>().await.ok()?;
+                let list: Vec<String> = tags["models"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|m| m["name"].as_str().map(String::from))
+                    .collect();
+                Some(list)
+            }
+        };
+
+        let f_anthropic = {
+            let client = client.clone();
+            let key = key_for("anthropic");
+            async move {
+                if key.is_empty() { return None; }
+                let resp = client
+                    .get("https://api.anthropic.com/v1/models?limit=100")
+                    .header("x-api-key", &key)
+                    .header("anthropic-version", "2023-06-01")
+                    .timeout(std::time::Duration::from_secs(3))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() { return None; }
+                let j = resp.json::<serde_json::Value>().await.ok()?;
+                let list: Vec<(String, String)> = j["data"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|m| {
+                        let id = m["id"].as_str()?.to_string();
+                        let label = m["display_name"].as_str().unwrap_or(&id).to_string();
+                        Some((id, label))
+                    })
+                    .collect();
+                Some(list)
+            }
+        };
+
+        let f_openai = {
+            let client = client.clone();
+            let key = key_for("openai");
+            async move {
+                if key.is_empty() { return None; }
+                let resp = client
+                    .get("https://api.openai.com/v1/models")
+                    .bearer_auth(&key)
+                    .timeout(std::time::Duration::from_secs(3))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() { return None; }
+                let j = resp.json::<serde_json::Value>().await.ok()?;
+                let mut list: Vec<(String, String)> = j["data"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|m| m["id"].as_str())
+                    .filter(|id| {
+                        let l = id.to_ascii_lowercase();
+                        !l.contains("embedding")
+                            && !l.contains("whisper")
+                            && !l.contains("tts")
+                            && !l.contains("dall-e")
+                            && !l.contains("moderation")
+                            && !l.contains("babbage")
+                            && !l.contains("davinci")
+                    })
+                    .map(|id| (id.to_string(), id.to_string()))
+                    .collect();
+                list.sort_by(|a, b| a.0.cmp(&b.0));
+                Some(list)
+            }
+        };
+
+        let f_grok = {
+            let client = client.clone();
+            let key = key_for("grok");
+            async move {
+                if key.is_empty() { return None; }
+                let resp = client
+                    .get("https://api.x.ai/v1/models")
+                    .bearer_auth(&key)
+                    .timeout(std::time::Duration::from_secs(3))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() { return None; }
+                let j = resp.json::<serde_json::Value>().await.ok()?;
+                let mut list: Vec<(String, String)> = j["data"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|m| m["id"].as_str())
+                    .filter(|id| !id.to_ascii_lowercase().contains("imagine"))
+                    .map(|id| (id.to_string(), id.to_string()))
+                    .collect();
+                list.sort_by(|a, b| a.0.cmp(&b.0));
+                Some(list)
+            }
+        };
+
+        let f_gemini = {
+            let client = client.clone();
+            let key = key_for("gemini");
+            async move {
+                if key.is_empty() { return None; }
+                let resp = client
+                    .get(format!("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key={}", key))
+                    .timeout(std::time::Duration::from_secs(3))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() { return None; }
+                let j = resp.json::<serde_json::Value>().await.ok()?;
+                let list: Vec<(String, String)> = j["models"]
+                    .as_array()?
+                    .iter()
+                    .filter(|m| {
+                        m["supportedGenerationMethods"]
+                            .as_array()
+                            .map(|arr| arr.iter().any(|x| x.as_str() == Some("generateContent")))
+                            .unwrap_or(true)
+                    })
+                    .filter_map(|m| {
+                        let raw = m["name"].as_str()?;
+                        let id = raw.strip_prefix("models/").unwrap_or(raw).to_string();
+                        if id.to_ascii_lowercase().contains("embedding") {
+                            return None;
+                        }
+                        let label = m["displayName"].as_str().unwrap_or(&id).to_string();
+                        Some((id, label))
+                    })
+                    .collect();
+                Some(list)
+            }
+        };
+
+        let (ollama_tags, anthropic_live, openai_live, grok_live, gemini_live) =
+            tokio::join!(f_ollama, f_anthropic, f_openai, f_grok, f_gemini);
+
+        // Ollama: put ALL locally installed tags first, followed by curated recommendations.
+        if let Some(installed) = ollama_tags {
+            let curated = val["providers"]["ollama"]["models"]
                 .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| m["name"].as_str())
-                        .filter(|n| n.ends_with(":cloud") || n.contains("-cloud"))
-                        .map(String::from)
-                        .collect()
-                })
+                .cloned()
                 .unwrap_or_default();
-            if !installed_cloud.is_empty() {
-                let mut models = val["providers"]["ollama"]["models"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                for id in installed_cloud {
-                    if !models.iter().any(|m| m["id"].as_str() == Some(id.as_str())) {
-                        models.push(serde_json::json!({"id": id, "label": id}));
+            let mut merged: Vec<serde_json::Value> = Vec::new();
+            for id in installed {
+                if !merged.iter().any(|m| m["id"].as_str() == Some(id.as_str())) {
+                    merged.push(serde_json::json!({
+                        "id": id,
+                        "label": format!("{} (installed)", id),
+                    }));
+                }
+            }
+            for item in curated {
+                if let Some(id) = item["id"].as_str() {
+                    if !merged.iter().any(|m| m["id"].as_str() == Some(id)) {
+                        merged.push(item);
                     }
                 }
-                val["providers"]["ollama"]["models"] = serde_json::json!(models);
             }
+            val["providers"]["ollama"]["models"] = serde_json::json!(merged);
         }
+
+        // Cloud providers: merge every live model from the user's account into the catalog
+        // so all cloud models are selectable without waiting on a static list.
+        let merge_cloud = |val: &mut serde_json::Value, cat: &str, live: Option<Vec<(String, String)>>| {
+            let Some(live_models) = live else { return };
+            if live_models.is_empty() { return; }
+            if !val["providers"].is_object() {
+                val["providers"] = serde_json::json!({});
+            }
+            if !val["providers"][cat].is_object() {
+                val["providers"][cat] = serde_json::json!({});
+            }
+            let mut models = val["providers"][cat]["models"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for (id, label) in live_models {
+                if !models.iter().any(|m| m["id"].as_str() == Some(id.as_str())) {
+                    models.push(serde_json::json!({"id": id, "label": label}));
+                }
+            }
+            val["providers"][cat]["models"] = serde_json::json!(models);
+        };
+        merge_cloud(&mut val, "claude", anthropic_live);
+        merge_cloud(&mut val, "codex", openai_live);
+        merge_cloud(&mut val, "grok", grok_live);
+        merge_cloud(&mut val, "gemini", gemini_live);
+
         val
     }
-
     // Snapshot the cached catalog and drop the MutexGuard BEFORE any await —
     // holding a std Mutex guard across .await makes the future non-Send and
     // breaks the axum Handler bound.
