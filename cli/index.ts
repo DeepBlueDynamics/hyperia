@@ -310,7 +310,15 @@ const runLegacy = (argv: string[]) =>
     });
 
 const cmd = process.argv[2];
-if (cmd && MCP_COMMANDS.has(cmd)) {
+if (cmd === 'tui') {
+  // The normal Hyperia CLI still owns launch, plugins and MCP commands.
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const {main: tui} = require('./tui/ghost.mjs') as {main: (argv: string[]) => Promise<void>};
+  void tui(process.argv.slice(3)).catch((err: Error) => {
+    console.error(err.message);
+    process.exitCode = 1;
+  });
+} else if (cmd && MCP_COMMANDS.has(cmd)) {
   void runMcp(process.argv.slice(2));
 } else if (cmd === 'launch') {
   void runLegacy([...process.argv.slice(0, 2), ...process.argv.slice(3)]);

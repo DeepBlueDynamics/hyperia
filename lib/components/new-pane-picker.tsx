@@ -4,20 +4,15 @@ import rpc from '../rpc';
 import {isPowerShell, pickNativeShell, profileFitsPlatform as fitsPlatform} from '../utils/native-shell';
 import {LS_LAST_SHELL, reportLastUsedShell, resolvePickerShell} from '../utils/picker-shell';
 
+import GhostCanvas from './ghost-canvas';
 import UrlPicker from './url-picker';
 
 import './new-pane-picker.css';
 
 const isWindows = ['Windows', 'Win16', 'Win32', 'WinCE'].includes(navigator.platform) || process.platform === 'win32';
 
-// A shell whose path is a Windows path (.exe / backslashes / "C:") only fits a
-// Windows host, and vice-versa — a config synced between machines can carry the
-// other platform's shells, which we hide here. (Mirrors the helper in term.tsx.)
 const profileFitsPlatform = (p: any): boolean => fitsPlatform(p, isWindows);
 
-// Built-in agent names that live under "New Agent", not the shell list. These
-// mirror the harness catalog in app/config/detect.ts (the agents nemesis8 knows
-// how to install) — detected profiles arrive under exactly these names.
 const AGENT_NAMES = new Set([
   'claude code',
   'nemesis8',
@@ -30,26 +25,32 @@ const AGENT_NAMES = new Set([
   'pi'
 ]);
 
-// Install instructions per harness — shown in the picker's "install an agent"
-// view. Nothing here auto-runs: the user copies the command or opens a shell
-// with it pre-typed (never submitted). Mirrors app/config/detect.ts AGENT_DEFS
-// (the catalog nemesis8 supports, ../nemesis8/providers/*.toml).
+const PROVIDER_LABELS: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  gemini: 'Gemini',
+  grok: 'Grok',
+  ollama: 'Ollama'
+};
+
+const formatProvider = (p?: string): string => {
+  const key = (p || '').trim().toLowerCase();
+  if (!key || key === 'none') return '';
+  return PROVIDER_LABELS[key] || key.charAt(0).toUpperCase() + key.slice(1);
+};
+
 interface InstallEntry {
   name: string;
-  /** POSIX (macOS/Linux) install command. */
   unix?: string;
-  /** Windows (PowerShell) install command. */
   win?: string;
-  /** Free-text note when there's no command for this platform. */
   note?: string;
-  /** Configured (not installed) — shows a "configure" action opening its modal. */
   configure?: boolean;
 }
 
 const INSTALL_CATALOG: InstallEntry[] = [
   {
     name: 'Hyperia',
-    note: "Hyperia's built-in agent — configure it to enable.",
+    note: "Hyperia's built-in Ghost assistant — configure provider & model to enable.",
     configure: true
   },
   {
@@ -85,14 +86,11 @@ const INSTALL_CATALOG: InstallEntry[] = [
   }
 ];
 
-// Persisted picker defaults — what the S / A hotkeys launch. Written on every
-// explicit shell/agent selection, read once when the picker mounts, so the
-// quick keys keep working across sessions.
 const LS_DEFAULT_SHELL = LS_LAST_SHELL;
 const LS_DEFAULT_AGENT = 'hyperia.picker.defaultAgent';
-// The saved tab the R hotkey / Saved Tabs box defaults to = the last
-// one restored from the picker.
 const LS_DEFAULT_SESSION = 'hyperia.picker.defaultSession';
+const LS_GHOST_MOTION = 'hyperia.picker.ghostMotion';
+
 const readStoredDefault = (key: string): string | undefined => {
   try {
     return window.localStorage.getItem(key) || undefined;
@@ -108,21 +106,49 @@ const writeStoredDefault = (key: string, value: string) => {
   }
 };
 
-// Self-update command shown in the picker footer. Like the install catalog,
-// it never auto-runs: [run] opens a shell with it typed but NOT submitted.
-// On Windows the [run] shell is the newest detected PowerShell, so the command
-// runs as-is there; only a cmd-only machine needs the powershell -c wrapper.
-const updateCommandFor = (nativeIsPowerShell: boolean): string =>
+const readStoredMotion = (): boolean => {
+  try {
+    const saved = window.localStorage.getItem(LS_GHOST_MOTION);
+    if (saved === '0' || saved === 'false') return false;
+    if (saved === '1' || saved === 'true') return true;
+  } catch {
+    /* storage unavailable */
+  }
+  try {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return false;
+  } catch {
+    /* matchMedia unavailable */
+  }
+  return true;
+};
+
+const PUBLISHED_VERSION_URL = 'https://deepbluedynamics.com/api/hyperia/version';
+const DEFAULT_INSTALL_SH = 'https://deepbluedynamics.com/hyperia/install.sh';
+const DEFAULT_INSTALL_PS1 = 'https://deepbluedynamics.com/hyperia/install.ps1';
+
+const updateCommandFor = (
+  nativeIsPowerShell: boolean,
+  installPs1 = DEFAULT_INSTALL_PS1,
+  installSh = DEFAULT_INSTALL_SH
+): string =>
   isWindows
     ? nativeIsPowerShell
-      ? 'irm https://deepbluedynamics.com/hyperia/install.ps1 | iex'
-      : 'powershell -c "irm https://deepbluedynamics.com/hyperia/install.ps1 | iex"'
-    : 'curl -fsSL https://deepbluedynamics.com/hyperia/install.sh | sh';
+      ? `irm ${installPs1} | iex`
+      : `powershell -c "irm ${installPs1} | iex"`
+    : `curl -fsSL ${installSh} | sh`;
 
-// Version strings compare with or without a leading "v" ("0.15.11" == "v0.15.11").
 const normalizeVersion = (v?: string): string => (v || '').trim().replace(/^v/i, '');
 
-// Icon per agent harness.
+const compareSemver = (running: string, latest: string): number => {
+  const left = running.split('.').map((n) => parseInt(n, 10) || 0);
+  const right = latest.split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    const diff = (right[i] || 0) - (left[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+};
+
 const agentIconClass = (name: string): {icon: string; style?: React.CSSProperties} => {
   const n = name.toLowerCase().replace(/^install /, '');
   if (n === 'hyperia') return {icon: 'ti ti-ghost', style: {color: 'var(--info-text)'}};
@@ -137,7 +163,6 @@ const agentIconClass = (name: string): {icon: string; style?: React.CSSPropertie
   return {icon: 'ti ti-robot'};
 };
 
-// Pick a Tabler icon class for a shell profile from its name.
 const shellIconClass = (name: string): string => {
   const n = name.toLowerCase();
   if (n.includes('powershell') || n.includes('pwsh')) return 'ti ti-terminal-2';
@@ -151,48 +176,30 @@ const shellIconClass = (name: string): string => {
 const capitalize = (s: string): string => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
 
 // ---------------------------------------------------------------------------
-// InlineCombobox: a type-to-filter text input backed by a dropdown list. Used
-// once for shells and once for agents. It owns its own text/open/highlight
-// state; the parent supplies the item list, the default text, and the "add"/
-// "create" fallbacks.
+// InlineCombobox: type-to-filter text input backed by a dropdown list.
 // ---------------------------------------------------------------------------
 
 interface ComboItem {
-  // `key` is the launch identity (usually the profile name); also matched when
-  // filtering so typing the raw profile name works even if the label differs.
   key: string;
   label: string;
   iconClass?: string;
   iconStyle?: React.CSSProperties;
   onSelect: () => void;
-  // Custom (user-saved) profiles get a gear that opens the edit modal (which
-  // itself holds Delete). Replaces the old right-click-to-delete affordance.
   onEdit?: () => void;
-  // Rows with a config surface (Hyperia) get a gear button on the right.
   onConfigure?: () => void;
-  // Saved-session rows get a trash button (two-click confirm) on the right.
   onDelete?: () => void;
 }
 
 interface ComboboxProps {
   label: string;
-  // Static glyph shown at the left of the box (like the URL box's globe).
   leadingIcon: string;
   items: ComboItem[];
-  // Field value when the user hasn't typed anything (e.g. last-used shell).
   defaultText: string;
   placeholder: string;
-  // First dropdown row (e.g. "add a shell"). Omit for a pure list (Saved
-  // Sessions) that has no "add" affordance — the row is then not rendered.
   addLabel?: string;
-  // Bottom row shown only when the typed text matches nothing (e.g. "create
-  // new shell"). Both this and the add row route to the parent's `onAdd`.
-  // Omit (with onAdd) for a list that can't create new entries by typing.
   createLabel?: string;
   onAdd?: () => void;
   isGlimmerActive?: boolean;
-  // Hotkey chip (e.g. "S") shown next to the label; `keyHintTitle` explains
-  // what pressing the key launches.
   keyHint?: string;
   keyHintTitle?: string;
 }
@@ -200,22 +207,12 @@ interface ComboboxProps {
 interface ComboboxState {
   text: string;
   open: boolean;
-  // `dirty` = the user has typed since focusing. We only FILTER the list once
-  // dirty — otherwise opening the field (pre-filled with the default name)
-  // would filter the dropdown down to just that one default and hide every
-  // other shell/agent. Focused-but-clean shows the whole list.
   dirty: boolean;
-  // Index into rows(); -1 means "nothing highlighted, resolve from text".
   focusedIndex: number;
-  // Which row's trash is armed for a two-click delete confirm (its item key),
-  // or null. Reset whenever the dropdown closes.
   armedDeleteKey: string | null;
 }
 
 type ComboRow = {type: 'add'} | {type: 'item'; item: ComboItem} | {type: 'create'};
-
-// Row/label/box/badge/dropdown styles live in new-pane-picker.css
-// (.hy-picker-row, -label, -box, -input, -badge, -dropdown, -opt).
 
 class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
   inputRef = React.createRef<HTMLInputElement>();
@@ -228,24 +225,17 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
   };
 
   componentDidUpdate(prev: ComboboxProps) {
-    // Refresh the field when the caller's default changes (e.g. "last used"
-    // updated after a launch) — but never while the user is actively editing.
     if (prev.defaultText !== this.props.defaultText && !this.state.open) {
       this.setState({text: this.props.defaultText});
     }
   }
 
-  // Case-insensitive substring filter on both label and launch key. Only applied
-  // once the user has actually typed (dirty) — a clean/just-focused field shows
-  // the ENTIRE list even though it displays the default name.
   private filteredItems(): ComboItem[] {
     const q = this.state.text.trim().toLowerCase();
     if (!this.state.dirty || !q) return this.props.items;
     return this.props.items.filter((it) => it.label.toLowerCase().includes(q) || it.key.toLowerCase().includes(q));
   }
 
-  // Show the "create new …" fallback only when the user has typed something
-  // that matches no existing item (mirrors the URL box's search fallback).
   private showCreate(): boolean {
     return (
       !!this.props.createLabel && this.state.dirty && this.state.text.trim() !== '' && this.filteredItems().length === 0
@@ -253,21 +243,15 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
   }
 
   private rows(): ComboRow[] {
-    // The "add" row is optional — a pure list (Saved Tabs) omits it.
     const rows: ComboRow[] = this.props.addLabel ? [{type: 'add'}] : [];
     for (const item of this.filteredItems()) rows.push({type: 'item', item});
     if (this.showCreate()) rows.push({type: 'create'});
     return rows;
   }
 
-  // Closing resets the field back to the default name so a half-typed, un-
-  // committed value never lingers, and disarms any pending delete.
   private close = () =>
     this.setState({open: false, dirty: false, focusedIndex: -1, armedDeleteKey: null, text: this.props.defaultText});
 
-  // Enter / badge with no explicit highlight: resolve from typed text. Exact
-  // name match wins; else the first substring (type-ahead) match; else the text
-  // matched nothing → route to the add/create flow.
   private commitText = () => {
     const q = this.state.text.trim().toLowerCase();
     if (q) {
@@ -287,15 +271,13 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
       }
     }
     this.close();
-    // A list with no "add" affordance (Saved Tabs) simply closes when the
-    // text matches nothing.
     this.props.onAdd?.();
   };
 
   private commitRow = (row: ComboRow) => {
     this.close();
     if (row.type === 'item') row.item.onSelect();
-    else this.props.onAdd?.(); // 'add' and 'create' both open the custom modal
+    else this.props.onAdd?.();
   };
 
   private commit = () => {
@@ -324,18 +306,13 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
               type="text"
               value={text}
               placeholder={placeholder}
-              // Focus opens the full list (dirty:false) and selects the text so
-              // the first keystroke replaces the default rather than appending.
               onFocus={(e) => {
                 e.target.select();
                 this.setState({open: true, dirty: false, focusedIndex: -1});
               }}
-              // Blur closes the dropdown; row clicks use onMouseDown +
-              // preventDefault so the selection fires before this blur.
               onBlur={() => this.close()}
               onChange={(e) => this.setState({text: e.target.value, open: true, dirty: true, focusedIndex: -1})}
               onContextMenu={(e) => {
-                // Don't let a right-click bubble to the chooser's glimmer flash.
                 e.preventDefault();
                 e.stopPropagation();
               }}
@@ -359,8 +336,6 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
               className="hy-picker-input"
             />
             <span
-              // Inline "enter" badge inside the box, exactly like the URL box.
-              // Keep input focus (preventDefault) so the highlight/text survives.
               onMouseDown={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -368,7 +343,7 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
               onClick={() => this.commit()}
               className="hy-picker-badge"
             >
-              {keyHint ? keyHint.toLowerCase() : 'enter'}
+              {keyHint ? `[${keyHint}]` : 'enter'}
             </span>
           </div>
 
@@ -405,9 +380,6 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
                   return (
                     <div
                       key={it.key}
-                      // Left-click only launches. A right/middle click must never
-                      // fire the row (that was the "right-click just opens a
-                      // terminal" bug); edit/delete now live on the gear.
                       onMouseDown={(ev) => {
                         if (ev.button !== 0) return;
                         ev.preventDefault();
@@ -415,7 +387,6 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
                       }}
                       onMouseEnter={() => this.setState({focusedIndex: i})}
                       onContextMenu={(ev) => {
-                        // Swallow the OS menu; no right-click actions on rows.
                         ev.preventDefault();
                         ev.stopPropagation();
                       }}
@@ -423,7 +394,6 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
                     >
                       <i
                         className={`${it.iconClass || 'ti ti-terminal-2'} hy-picker-optIcon`}
-                        // Per-item tint (agent colour) stays inline.
                         style={it.iconStyle}
                         aria-hidden="true"
                       />
@@ -434,7 +404,6 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
                           title="Edit"
                           onMouseDown={(ev) => {
                             if (ev.button !== 0) return;
-                            // Open the edit modal, not the row's launch.
                             ev.preventDefault();
                             ev.stopPropagation();
                             this.close();
@@ -449,7 +418,6 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
                           title="Configure"
                           onMouseDown={(ev) => {
                             if (ev.button !== 0) return;
-                            // Fire the config action, not the row's launch.
                             ev.preventDefault();
                             ev.stopPropagation();
                             this.close();
@@ -462,9 +430,6 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
                         (this.state.armedDeleteKey === it.key ? (
                           <span
                             title="Click again to delete"
-                            // mousedown + preventDefault keeps the input focused
-                            // so the dropdown doesn't blur-close between the two
-                            // clicks of the confirm.
                             onMouseDown={(ev) => {
                               if (ev.button !== 0) return;
                               ev.preventDefault();
@@ -502,6 +467,28 @@ class InlineCombobox extends React.Component<ComboboxProps, ComboboxState> {
 }
 
 // ---------------------------------------------------------------------------
+// Ghost chat transcript types
+// ---------------------------------------------------------------------------
+
+interface GhostMessage {
+  kind: 'user' | 'tool' | 'assistant' | 'error' | 'info';
+  text: string;
+}
+
+interface GhostWidget {
+  id: string;
+  kind: 'picker' | 'button' | 'input' | 'unsupported';
+  prompt?: string;
+  label?: string;
+  hint?: string;
+  inputKind?: string;
+  options?: Array<{label?: string; value: string}>;
+  sending?: boolean;
+}
+
+const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+// ---------------------------------------------------------------------------
 
 export interface NewPanePickerProps {
   profiles?: any[];
@@ -512,152 +499,115 @@ export interface NewPanePickerProps {
   cwd?: string;
   setWebPaneUrl?: (groupUid: string, url: string) => void;
 
-  // Picker state (owned by Term).
   urlInput?: string;
   urlError?: string;
   pickerZoom: number;
   isGlimmerActive?: boolean;
 
-  // Gate for the W/S/A pane hotkeys — true only while this pane is the active
-  // session and nothing (e.g. the custom-profile modal) covers the picker.
   hotkeysEnabled?: boolean;
-
-  // Mark THIS pane the active session. A picker pane has no xterm to focus, so
-  // clicking it can't activate the pane the way a shell pane does — without this
-  // a second picker's W/S/A hotkeys stay dead until it's activated some other
-  // way. Called on mousedown anywhere in the picker.
   onActivate?: () => void;
 
-  // Callbacks into Term.
   onUrlChange: (value: string) => void;
   onSubmitUrl: (url?: string) => void;
   onTriggerGlimmer: () => void;
   onOpenCustomModal: (kind: 'shell' | 'agent') => void;
-  // Open the custom-profile modal pre-filled to EDIT an existing profile.
   onEditProfile: (kind: 'shell' | 'agent', profile: any) => void;
 }
 
 interface NewPanePickerState {
-  // Remembered defaults (what the S / A hotkeys launch, and what the combo-
-  // boxes pre-fill). Seeded from localStorage and re-persisted on every
-  // explicit selection, so they survive across sessions.
   lastUsedShell?: string;
   lastUsedAgent?: string;
-  // Running Hyperia version (sidecar /api/status) and the latest published
-  // one (deepbluedynamics.com/api/hyperia/version) — drives the footer's update row.
-  currentVersion?: string;
-  latestVersion?: string;
-  // 'install' swaps the picker content for the agent install-instructions view.
-  view?: 'main' | 'install';
-  // Which install command was just copied (flash feedback).
-  copiedInstall?: string;
-  // Whether the Hyperia agent is configured (provider+model+key) — adds it to
-  // the agent pulldown. Fetched from the sidecar on mount.
-  hyperiaConfigured?: boolean;
-  // Saved tab-workspaces (#183) — the "Saved Tabs" combobox, mirroring the
-  // + menu. Fetched on mount + refreshed when main echoes a fresh list.
-  savedWorkspaces?: Array<{name: string; savedAt: string; panes: number; webPanes: number}>;
-  // The last session restored from the picker — what the R hotkey and the
-  // Saved Tabs box pre-fill. Seeded from localStorage.
   lastUsedSession?: string;
+  view: 'main' | 'chat' | 'install';
+  copiedInstall?: string;
+  hyperiaConfigured?: boolean;
+  ghostProvider?: string;
+  ghostModel?: string;
+  ghostState?: string;
+  savedWorkspaces?: Array<{name: string; savedAt: string; panes: number; webPanes: number}>;
+
+  // On-demand read-only update check
+  checkingUpdate?: boolean;
+  updateSummary?: string;
+  updateAvailable?: boolean;
+  updateInstallPs1?: string;
+  updateInstallSh?: string;
+
+  // Unified Ghost TUI state
+  motion: boolean;
+  chatInput: string;
+  chatHistory: GhostMessage[];
+  chatBusy: boolean;
+  chatNotice?: string;
+  widget: GhostWidget | null;
+  widgetInput: string;
+  spinnerTick: number;
 }
 
-// The "New Webpane" chooser shown when a pane has the synthetic `picker`
-// profile. Top→bottom: title, URL entry, a New Shell combobox, a New Agent
-// combobox. No dividers between sections.
 /** The shells a picker offers (non-agent, platform-fit; stock before custom). */
 export function pickerShellProfiles(profiles: any[]): any[] {
-  return (
-    profiles
-      .filter((p: any) => {
-        const n = String(p?.name || '').toLowerCase();
-        if (!n || AGENT_NAMES.has(n) || p.kind === 'agent') return false;
-        return profileFitsPlatform(p);
-      })
-      // Stock (system-detected) shells first, user-added custom shells after.
-      .sort((a: any, b: any) => (a.kind ? 1 : 0) - (b.kind ? 1 : 0))
-  );
+  return profiles
+    .filter((p: any) => {
+      const n = String(p?.name || '').toLowerCase();
+      if (!n || AGENT_NAMES.has(n) || p.kind === 'agent') return false;
+      return profileFitsPlatform(p);
+    })
+    .sort((a: any, b: any) => (a.kind ? 1 : 0) - (b.kind ? 1 : 0));
 }
 
 export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePickerState> {
   state: NewPanePickerState = {
     lastUsedShell: readStoredDefault(LS_DEFAULT_SHELL),
     lastUsedAgent: readStoredDefault(LS_DEFAULT_AGENT),
-    lastUsedSession: readStoredDefault(LS_DEFAULT_SESSION)
+    lastUsedSession: readStoredDefault(LS_DEFAULT_SESSION),
+    view: 'main',
+    motion: readStoredMotion(),
+    chatInput: '',
+    chatHistory: [],
+    chatBusy: false,
+    widget: null,
+    widgetInput: '',
+    spinnerTick: 0
   };
 
-  // The picker's own focusable root. We pull keyboard focus here on mount so the
-  // W/S/A hotkeys fire immediately — otherwise focus sits on the previous pane's
-  // (or this pane's hidden) xterm <textarea>, and handleHotkey's typing-guard
-  // swallows the letters until you click the pane.
   private rootRef = React.createRef<HTMLDivElement>();
+  private chatInputRef = React.createRef<HTMLInputElement>();
+  private transcriptRef = React.createRef<HTMLDivElement>();
   private focusTimer: ReturnType<typeof setTimeout> | undefined;
+  private spinnerTimer: ReturnType<typeof setInterval> | undefined;
+  private activeAbort: AbortController | null = null;
+  private pastPrompts: string[] = [];
+  private recallIndex = 0;
+  private recallDraft = '';
+  private unmounted = false;
   private onWsList?: (payload: {rows: NewPanePickerState['savedWorkspaces']}) => void;
 
+  private sidecarOrigin = (): string => `http://localhost:${process.env.HYPERIA_PORT || '9800'}`;
+
   componentDidMount() {
-    // Is the Hyperia agent configured? (provider+model+key in config.agent.*)
-    const port = process.env.HYPERIA_PORT || '9800';
-    fetch(`http://localhost:${port}/api/agent/config`)
-      .then((r) => r.json())
-      .then((j) => this.setState({hyperiaConfigured: !!j?.configured}))
-      .catch(() => {});
+    this.unmounted = false;
+    void this.refreshGhostStatus();
 
-    // Footer: the running version (sidecar) and the latest published one.
-    fetch(`http://localhost:${port}/api/status`)
-      .then((r) => r.json())
-      .then((j) => {
-        if (j?.version) this.setState({currentVersion: String(j.version)});
-      })
-      .catch(() => {});
-    // The endpoint may return plain text ("0.15.11") or JSON ({version: …}).
-    fetch('https://deepbluedynamics.com/api/hyperia/version')
-      .then((r) => r.text())
-      .then((t) => {
-        let v = t.trim();
-        try {
-          const j = JSON.parse(v);
-          if (j && typeof j === 'object' && j.version) v = String(j.version).trim();
-        } catch {
-          /* plain text */
-        }
-        // Accept ONLY a strict version string — the endpoint may not exist
-        // yet and can return an HTML error page / arbitrary file content,
-        // which previously rendered as garbage in the footer.
-        if (/^v?\d+\.\d+(\.\d+)?$/.test(v)) this.setState({latestVersion: v});
-      })
-      .catch(() => {});
-
-    // Saved tab-workspaces for the "Saved Tabs" list. Main echoes the fresh
-    // list after any save/delete, so this stays current without store plumbing.
     this.onWsList = ({rows}) => this.setState({savedWorkspaces: rows || []});
     rpc.on('tab workspaces list', this.onWsList);
     try {
       rpc.emit('list tab workspaces');
     } catch {
-      /* rpc not ready yet — harmless; user can reopen the picker */
+      /* rpc not ready yet */
     }
 
-    // W/S/A quick-launch hotkeys — window-level; gated on this pane being the
-    // active session (hotkeysEnabled) and on focus not being in a text field.
     window.addEventListener('keydown', this.handleHotkey);
 
-    // Take focus onto the picker root so the hotkeys work without a click first.
-    // Deferred so it lands after Term's mount-time focus pass; skipped if the
-    // user is already typing in one of the picker's own inputs (URL / combo box).
     this.focusTimer = setTimeout(() => {
       const el = this.rootRef.current;
       if (!el) return;
       const active = document.activeElement as HTMLElement | null;
-      if (active && active !== el && el.contains(active)) return; // user is in a field
+      if (active && active !== el && el.contains(active)) return;
       el.focus({preventScroll: true});
     }, 70);
   }
 
-  componentDidUpdate(prevProps: NewPanePickerProps) {
-    // Saving a custom profile reloads the config, which pushes a new `profiles`
-    // list here. saveCustomProfile has already written the remembered-default
-    // localStorage key, so re-seed lastUsedShell/Agent from it — that makes the
-    // just-saved profile what the S / A quick-key launches.
+  componentDidUpdate(prevProps: NewPanePickerProps, prevState: NewPanePickerState) {
     if (prevProps.profiles !== this.props.profiles) {
       const shell = readStoredDefault(LS_DEFAULT_SHELL);
       const agent = readStoredDefault(LS_DEFAULT_AGENT);
@@ -666,22 +616,124 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
         lastUsedAgent: agent || s.lastUsedAgent
       }));
     }
+    if (
+      this.state.view === 'chat' &&
+      (prevState.chatHistory !== this.state.chatHistory || prevState.widget !== this.state.widget)
+    ) {
+      const box = this.transcriptRef.current;
+      if (box) box.scrollTop = box.scrollHeight;
+    }
+    if (!prevState.chatBusy && this.state.chatBusy) {
+      this.spinnerTimer = setInterval(() => {
+        if (!this.unmounted) this.setState((s) => ({spinnerTick: (s.spinnerTick + 1) % SPINNER_FRAMES.length}));
+      }, 100);
+    } else if (prevState.chatBusy && !this.state.chatBusy) {
+      if (this.spinnerTimer) {
+        clearInterval(this.spinnerTimer);
+        this.spinnerTimer = undefined;
+      }
+    }
   }
 
   componentWillUnmount() {
+    this.unmounted = true;
     window.removeEventListener('keydown', this.handleHotkey);
     if (this.focusTimer) clearTimeout(this.focusTimer);
+    if (this.spinnerTimer) clearInterval(this.spinnerTimer);
+    if (this.activeAbort) {
+      this.activeAbort.abort();
+      this.activeAbort = null;
+    }
     if (this.onWsList) rpc.removeListener('tab workspaces list', this.onWsList);
   }
 
-  // W/S/A quick paths. Only in the main view (the hints live on its section
-  // labels), never while typing in an input, and never with modifiers held.
+  private refreshGhostStatus = async () => {
+    const origin = this.sidecarOrigin();
+    try {
+      const [cfgRes, dbgRes] = await Promise.all([
+        fetch(`${origin}/api/agent/config`)
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+        fetch(`${origin}/api/ghost/debug`)
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      ]);
+      if (this.unmounted) return;
+      const provider = String(dbgRes?.provider || cfgRes?.provider || '').trim();
+      const model = String(dbgRes?.model || cfgRes?.model || '').trim();
+      this.setState({
+        hyperiaConfigured: Boolean(cfgRes?.configured || (provider && provider !== 'none' && model)),
+        ghostProvider: provider,
+        ghostModel: model,
+        ghostState: dbgRes?.state || 'idle'
+      });
+    } catch {
+      /* sidecar unavailable */
+    }
+  };
+
+  private toggleMotion = () => {
+    this.setState((s) => {
+      const next = !s.motion;
+      writeStoredDefault(LS_GHOST_MOTION, next ? '1' : '0');
+      return {motion: next};
+    });
+  };
+
+  private enterChat = (focusInput = true) => {
+    this.setState({view: 'chat'}, () => {
+      if (focusInput) {
+        requestAnimationFrame(() => this.chatInputRef.current?.focus());
+      }
+    });
+  };
+
+  private returnToPicker = () => {
+    this.setState({view: 'main'}, () => {
+      requestAnimationFrame(() => this.rootRef.current?.focus({preventScroll: true}));
+    });
+  };
+
   private handleHotkey = (e: KeyboardEvent) => {
     if (!this.props.hotkeysEnabled) return;
-    if ((this.state.view || 'main') !== 'main') return;
+    if (e.key === 'F2' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.toggleMotion();
+      return;
+    }
+    if (this.state.view === 'install') {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        this.returnToPicker();
+      }
+      return;
+    }
+    if (this.state.view === 'chat') {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (this.state.widget) {
+          void this.submitWidgetResponse(true);
+        } else if (this.state.chatBusy) {
+          void this.stopGhost();
+        } else {
+          this.returnToPicker();
+        }
+      }
+      return;
+    }
+
     if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.enterChat(true);
+      return;
+    }
 
     const key = e.key.toLowerCase();
     if (key === 'w') {
@@ -697,53 +749,53 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
       e.stopPropagation();
       this.launchDefaultAgent();
     } else if (key === 'r') {
-      // R restores the default saved tab (last one loaded). No-op when
-      // there are no saved tabs.
       e.preventDefault();
       e.stopPropagation();
       this.launchDefaultSession();
+    } else if (key === 'd') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.openDashboardPane();
+    } else if (key === 'c') {
+      e.preventDefault();
+      e.stopPropagation();
+      this.openAgentConfig();
+    } else if (key === 'u') {
+      e.preventDefault();
+      e.stopPropagation();
+      void this.checkForUpdates();
     }
   };
 
-  // W: swap THIS picker pane into a web pane on the sidecar-served guide —
-  // the same exit + setWebPaneUrl pattern the URL box and agent config use.
   private openGuidePane = () => {
     const {groupUid, uid, setWebPaneUrl} = this.props;
     if (!setWebPaneUrl || !groupUid) return;
-    const port = process.env.HYPERIA_PORT || '9800';
     rpc.emit('exit', {uid});
-    setWebPaneUrl(groupUid, `http://localhost:${port}/guide`);
+    setWebPaneUrl(groupUid, `${this.sidecarOrigin()}/guide`);
   };
 
-  // S: the remembered default shell; falls back to the same resolution the
-  // combobox displays (configured defaultProfile, then the first shell).
   private launchDefaultShell = () => {
     const item = this.resolveDefaultShell(this.buildShellItems());
     item?.onSelect();
   };
 
-  // A: the remembered default agent; with nothing remembered (or the agent
-  // gone), the Hyperia Agent path is the fallback.
   private launchDefaultAgent = () => {
     const items = this.buildAgentItems();
     const remembered = this.state.lastUsedAgent && items.find((i) => i.key === this.state.lastUsedAgent);
     if (remembered) remembered.onSelect();
-    else this.launchHyperiaShell();
+    else this.launchHyperiaGhost();
   };
 
-  // R: restore the default saved tab (last one loaded → else the first).
   private launchDefaultSession = () => {
     const item = this.resolveDefaultSession(this.buildSessionItems());
     item?.onSelect();
   };
 
-  // Open the Hyperia Agent configuration pane (sidecar-served) in this pane.
   private openAgentConfig = () => {
     const {groupUid, uid, setWebPaneUrl} = this.props;
     if (!setWebPaneUrl || !groupUid) return;
-    const port = process.env.HYPERIA_PORT || '9800';
     rpc.emit('exit', {uid});
-    setWebPaneUrl(groupUid, `http://localhost:${port}/agent/config`);
+    setWebPaneUrl(groupUid, `${this.sidecarOrigin()}/agent/config`);
   };
 
   private newWithProfile = (profile: string) => {
@@ -770,25 +822,21 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
     this.newWithProfile(name);
   };
 
-  // Restore a saved tab-workspace into a new tab (main grafts it in). Remember
-  // it as the default so R / the box pre-select the last one you loaded.
   private restoreSession = (name: string) => {
     this.setState({lastUsedSession: name});
     writeStoredDefault(LS_DEFAULT_SESSION, name);
     try {
       rpc.emit('restore tab workspace', {name});
     } catch {
-      /* rpc not ready yet — harmless */
+      /* rpc not ready yet */
     }
   };
 
-  // Delete a saved tab-workspace. Main echoes a fresh list back to every open
-  // picker/+ menu. If it was the remembered default, forget it.
   private deleteSession = (name: string) => {
     try {
       rpc.emit('delete tab workspace', {name});
     } catch {
-      /* rpc not ready yet — harmless */
+      /* rpc not ready yet */
     }
     if (readStoredDefault(LS_DEFAULT_SESSION) === name) {
       writeStoredDefault(LS_DEFAULT_SESSION, '');
@@ -796,36 +844,20 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
     }
   };
 
-  // Dashboard link: swap THIS picker pane into the sidecar-served /dashboard —
-  // same exit + setWebPaneUrl pattern the guide (W) uses.
   private openDashboardPane = () => {
     const {groupUid, uid, setWebPaneUrl} = this.props;
     if (!setWebPaneUrl || !groupUid) return;
-    const port = process.env.HYPERIA_PORT || '9800';
     rpc.emit('exit', {uid});
-    setWebPaneUrl(groupUid, `http://localhost:${port}/dashboard`);
+    setWebPaneUrl(groupUid, `${this.sidecarOrigin()}/dashboard`);
   };
 
-  // Hyperia Agent always gets its OWN tab (labeled "Hyperia Agent"; focuses
-  // the existing one if open) — routed through the shared 'open web pane req'
-  // handler in lib/index.tsx. The picker pane closes itself. Remembered under
-  // the agent item's key ('Hyperia') so the A hotkey resolves back to it.
-  private launchHyperiaShell = () => {
-    const {uid} = this.props;
-    const port = process.env.HYPERIA_PORT || '9800';
-    const shellUrl = `http://localhost:${port}/shell`;
+  // Picking Hyperia from New Agent enters the unified inline Ghost TUI right here.
+  private launchHyperiaGhost = () => {
     this.setState({lastUsedAgent: 'Hyperia'});
     writeStoredDefault(LS_DEFAULT_AGENT, 'Hyperia');
-    rpc.emitter.emit('open web pane req', {url: shellUrl});
-    rpc.emit('exit', {uid});
+    this.enterChat(true);
   };
 
-  // "Open in shell" from the install view: open the default shell in this pane
-  // with the install command TYPED at the prompt but NOT submitted — the user
-  // reviews it and presses Enter themselves.
-  // Always the platform's own plain shell (newest pwsh on Windows, the login
-  // shell elsewhere) picked from the detected profiles. NOT the config default:
-  // that can be a custom agent shell, which would swallow the install command.
   private openInstallShell = (command: string) => {
     const {groupUid, uid, sessionCwd, cwd} = this.props;
     const native = this.nativeShell();
@@ -850,7 +882,75 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
     return pickNativeShell((this.props as any).profiles || [], isWindows, loginShell);
   };
 
-  private updateCommand = () => updateCommandFor(isPowerShell(this.nativeShell()));
+  private updateCommand = () =>
+    updateCommandFor(
+      isPowerShell(this.nativeShell()),
+      this.state.updateInstallPs1 || DEFAULT_INSTALL_PS1,
+      this.state.updateInstallSh || DEFAULT_INSTALL_SH
+    );
+
+  // On-demand, read-only update check against deepbluedynamics.com/api/hyperia/version.
+  private checkForUpdates = async () => {
+    if (this.state.checkingUpdate) return;
+    this.setState({checkingUpdate: true, updateSummary: 'Checking versions…', updateAvailable: false});
+    try {
+      const origin = this.sidecarOrigin();
+      const [statusRes, pubRes] = await Promise.all([
+        fetch(`${origin}/api/status`, {cache: 'no-store'}),
+        fetch(PUBLISHED_VERSION_URL, {cache: 'no-store', credentials: 'omit'})
+      ]);
+      if (!statusRes.ok) throw new Error(`Hyperia status returned HTTP ${statusRes.status}`);
+      if (!pubRes.ok) throw new Error(`Release service returned HTTP ${pubRes.status}`);
+      const statusJson = await statusRes.json();
+      const running = normalizeVersion(statusJson?.version);
+      const pubText = (await pubRes.text()).trim();
+      let latestRaw = pubText;
+      let installPs1 = DEFAULT_INSTALL_PS1;
+      let installSh = DEFAULT_INSTALL_SH;
+      try {
+        const pubJson = JSON.parse(pubText);
+        if (pubJson && typeof pubJson === 'object') {
+          latestRaw = String(pubJson.version || pubJson.tag_name || '');
+          if (typeof pubJson.install_ps1 === 'string' && pubJson.install_ps1.startsWith('https://')) {
+            installPs1 = pubJson.install_ps1;
+          }
+          if (typeof pubJson.install_sh === 'string' && pubJson.install_sh.startsWith('https://')) {
+            installSh = pubJson.install_sh;
+          }
+        }
+      } catch {
+        /* plain text */
+      }
+      const latest = normalizeVersion(latestRaw);
+      if (!/^\d+\.\d+(\.\d+)?$/.test(running) || !/^\d+\.\d+(\.\d+)?$/.test(latest)) {
+        throw new Error('Invalid version format.');
+      }
+      const delta = compareSemver(running, latest);
+      const summary =
+        delta === 0
+          ? `Hyperia v${running} is up to date.`
+          : delta < 0
+            ? `Hyperia v${running} is ahead of published v${latest}.`
+            : `Hyperia v${running} installed · v${latest} available.`;
+      if (!this.unmounted) {
+        this.setState({
+          updateSummary: summary,
+          updateAvailable: delta > 0,
+          updateInstallPs1: installPs1,
+          updateInstallSh: installSh
+        });
+      }
+    } catch (err: any) {
+      if (!this.unmounted) {
+        this.setState({
+          updateSummary: err?.message ? `Update check failed: ${err.message}` : 'Could not check versions.',
+          updateAvailable: false
+        });
+      }
+    } finally {
+      if (!this.unmounted) this.setState({checkingUpdate: false});
+    }
+  };
 
   private copyInstall = (command: string) => {
     try {
@@ -860,27 +960,240 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
     }
     this.setState({copiedInstall: command});
     setTimeout(() => {
-      if (this.state.copiedInstall === command) this.setState({copiedInstall: undefined});
+      if (!this.unmounted && this.state.copiedInstall === command) {
+        this.setState({copiedInstall: undefined});
+      }
     }, 1200);
   };
 
-  // The install-instructions view: every harness in the catalog with its
-  // platform install command. Nothing auto-runs.
+  // --- Ghost inline SSE chat (supports ALL configured Hyperia providers) ---
+
+  private appendMessage = (msg: GhostMessage) => {
+    this.setState((s) => ({chatHistory: [...s.chatHistory, msg].slice(-160)}));
+  };
+
+  private appendAssistantDelta = (delta: string) => {
+    if (!delta) return;
+    this.setState((s) => {
+      const next = [...s.chatHistory];
+      const last = next[next.length - 1];
+      if (last && last.kind === 'assistant') {
+        next[next.length - 1] = {kind: 'assistant', text: (last.text + delta).slice(-64000)};
+      } else {
+        next.push({kind: 'assistant', text: delta});
+      }
+      return {chatHistory: next.slice(-160)};
+    });
+  };
+
+  private sendChatMessage = async () => {
+    const message = this.state.chatInput.trim();
+    if (!message || this.state.chatBusy) return;
+
+    this.pastPrompts.push(message);
+    if (this.pastPrompts.length > 75) this.pastPrompts.shift();
+    this.recallIndex = this.pastPrompts.length;
+    this.recallDraft = '';
+
+    const abort = new AbortController();
+    this.activeAbort = abort;
+
+    this.setState((s) => ({
+      view: 'chat',
+      chatInput: '',
+      chatBusy: true,
+      chatNotice: 'Connecting to Ghost…',
+      widget: null,
+      widgetInput: '',
+      chatHistory: [...s.chatHistory, {kind: 'user' as const, text: message}].slice(-160)
+    }));
+
+    const origin = this.sidecarOrigin();
+    try {
+      const dbgRes = await fetch(`${origin}/api/ghost/debug`, {signal: abort.signal});
+      if (!dbgRes.ok) throw new Error(`Hyperia returned HTTP ${dbgRes.status}.`);
+      const dbg = await dbgRes.json();
+      const provider = String(dbg?.provider || '').trim();
+      const model = String(dbg?.model || '').trim();
+      if (!provider || provider === 'none' || !model) {
+        throw new Error('Configure a Hyperia provider and model first (press C for Configure).');
+      }
+      if (!this.unmounted) {
+        this.setState({ghostProvider: provider, ghostModel: model, hyperiaConfigured: true});
+      }
+      if (dbg?.state === 'running') {
+        throw new Error('Shared Ghost is already working in another pane. Try again in a moment.');
+      }
+
+      if (!this.unmounted) this.setState({chatNotice: 'Esc stop'});
+      const res = await fetch(`${origin}/api/ghost/chat`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({message}),
+        signal: abort.signal
+      });
+      if (!res.ok) throw new Error(`Ghost returned HTTP ${res.status}.`);
+      if (!res.body) throw new Error('Expected a Ghost event stream.');
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let gotAnyReply = false;
+
+      let streaming = true;
+      while (streaming) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, {stream: true});
+        let match: RegExpExecArray | null;
+        while ((match = /\r?\n\r?\n/.exec(buffer)) !== null) {
+          const block = buffer.slice(0, match.index);
+          buffer = buffer.slice(match.index + match[0].length);
+          const dataLines = block
+            .split(/\r?\n/)
+            .filter((line) => line.startsWith('data:'))
+            .map((line) => line.slice(5).trimStart())
+            .join('\n');
+          if (!dataLines) continue;
+          let ev: any;
+          try {
+            ev = JSON.parse(dataLines);
+          } catch {
+            continue;
+          }
+          if (this.unmounted || abort.signal.aborted) {
+            streaming = false;
+            break;
+          }
+          switch (ev.type) {
+            case 'text_delta':
+              gotAnyReply = true;
+              this.appendAssistantDelta(String(ev.text || ''));
+              break;
+            case 'tool_start':
+              gotAnyReply = true;
+              this.appendMessage({kind: 'tool', text: String(ev.name || 'tool')});
+              break;
+            case 'show_widget': {
+              gotAnyReply = true;
+              const data = ev.input || {};
+              const kind =
+                ev.kind === 'picker' || ev.kind === 'button' || ev.kind === 'input' ? ev.kind : 'unsupported';
+              this.setState({
+                widget: {
+                  id: String(ev.id || data.id || ''),
+                  kind,
+                  prompt: data.prompt,
+                  label: data.label,
+                  hint: data.hint,
+                  inputKind: data.kind,
+                  options: Array.isArray(data.options) ? data.options : undefined
+                },
+                widgetInput: '',
+                chatNotice: 'Respond to widget or press Esc to dismiss'
+              });
+              break;
+            }
+            case 'retrying':
+              this.appendMessage({kind: 'info', text: 'Provider retrying…'});
+              break;
+            case 'watercooler':
+              this.appendMessage({kind: 'info', text: 'Ghost paused.'});
+              break;
+            case 'error':
+              throw new Error(String(ev.message || 'Ghost reported an error. Check your provider in /agent/config.'));
+            case 'done':
+              streaming = false;
+              break;
+          }
+        }
+      }
+      if (!gotAnyReply && !abort.signal.aborted) {
+        this.appendMessage({kind: 'error', text: 'No response from Ghost.'});
+      }
+    } catch (err: any) {
+      if (!abort.signal.aborted && !this.unmounted) {
+        this.appendMessage({
+          kind: 'error',
+          text: err?.message || 'Hyperia sidecar unavailable or stream interrupted.'
+        });
+      }
+    } finally {
+      if (this.activeAbort === abort) this.activeAbort = null;
+      if (!this.unmounted) {
+        this.setState({chatBusy: false, widget: null, chatNotice: undefined});
+        requestAnimationFrame(() => this.chatInputRef.current?.focus());
+      }
+    }
+  };
+
+  private stopGhost = async () => {
+    const abort = this.activeAbort;
+    if (abort) {
+      abort.abort();
+      this.activeAbort = null;
+    }
+    try {
+      await fetch(`${this.sidecarOrigin()}/api/ghost/stop`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: '{}'
+      });
+      if (!this.unmounted) {
+        this.appendMessage({kind: 'info', text: 'Stop requested. A running tool may still finish.'});
+      }
+    } catch {
+      if (!this.unmounted) {
+        this.appendMessage({kind: 'info', text: 'Stopped.'});
+      }
+    } finally {
+      if (!this.unmounted) {
+        this.setState({chatBusy: false, widget: null, chatNotice: undefined});
+      }
+    }
+  };
+
+  private submitWidgetResponse = async (dismissed: boolean, explicitValue?: string) => {
+    const {widget, widgetInput} = this.state;
+    if (!widget || widget.sending) return;
+    this.setState({widget: {...widget, sending: true}});
+    const payload = dismissed
+      ? {id: widget.id, dismissed: true}
+      : {id: widget.id, value: explicitValue !== undefined ? explicitValue : widgetInput};
+    try {
+      const r = await fetch(`${this.sidecarOrigin()}/api/ghost/ui-response`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload)
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j?.ok) throw new Error('Widget reply rejected');
+      if (!this.unmounted) {
+        this.setState({widget: null, widgetInput: '', chatNotice: 'Esc stop'});
+      }
+    } catch {
+      if (!this.unmounted) {
+        this.setState({widget: {...widget, sending: false}, chatNotice: 'Widget reply failed'});
+      }
+    }
+  };
+
+  // --- Install view (100% preserved) ---
+
   private renderInstallView() {
     const {profiles, pickerZoom} = this.props;
     const profileList: any[] = profiles || [];
     const installedNames = new Set(profileList.map((p: any) => String(p.name).toLowerCase()));
 
     return (
-      <div className="term_pickerContainer hy-picker-root" style={{zoom: pickerZoom}}>
+      <div className="term_pickerContainer hy-picker-root hy-picker-root--scroll" style={{zoom: pickerZoom}}>
         <div className="hy-picker-stack hy-picker-stack--tight">
           <div className="hy-picker-row">
-            <span onClick={() => this.setState({view: 'main'})} className="hy-picker-back">
+            <span onClick={() => this.returnToPicker()} className="hy-picker-back">
               <i className="ti ti-arrow-left hy-picker-backIcon" aria-hidden="true" />
               Back
             </span>
             <div className="hy-picker-installTitle">Install an Agent</div>
-            {/* spacer to balance the back button */}
             <span className="hy-picker-spacer" />
           </div>
 
@@ -888,8 +1201,6 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
             const {icon, style} = agentIconClass(entry.name);
             const installed = installedNames.has(entry.name.toLowerCase());
             const command = isWindows ? entry.win : entry.unix;
-            // On Windows a unix-only installer is shown as reference text (run
-            // it in WSL) — no "open in shell" for a command pwsh can't run.
             const referenceOnly = !command && !!entry.unix;
             const shown = command || entry.unix;
             const copied = this.state.copiedInstall === shown;
@@ -938,12 +1249,8 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
     );
   }
 
-  // --- Shell items (everything that isn't an agent, platform-filtered) ---
-  // (list comes from pickerShellProfiles, shared with the navigator's Go)
-  // Shared by render() and the S hotkey.
   private buildShellItems(): ComboItem[] {
     const shellProfiles = pickerShellProfiles(this.props.profiles || []);
-
     return shellProfiles.map((p: any) => {
       const displayName = capitalize(p.name);
       return {
@@ -951,19 +1258,11 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
         label: displayName,
         iconClass: shellIconClass(p.name),
         onSelect: () => this.launchShell(p.name),
-        // Custom shells get a gear → edit modal (Delete lives inside it).
         onEdit: p.kind ? () => this.props.onEditProfile('shell', p) : undefined
       };
     });
   }
 
-  // Default shell: remembered LAST-USED → configured defaultProfile → first
-  // shell. The shell you last launched is what the picker pre-fills and what
-  // S/Enter opens — "new pane = what I was just working in". The configured
-  // default is only the seed before any shell has ever been picked. (This
-  // deliberately reverses the old configured-default-wins rule: with an
-  // SSH-into-a-box profile as the configured default, every picker kept
-  // preselecting the server no matter what you'd just chosen.)
   private resolveDefaultShell(shellItems: ComboItem[]): ComboItem | undefined {
     const name = resolvePickerShell(
       shellItems.map((i) => i.key),
@@ -973,14 +1272,11 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
     return shellItems.find((i) => i.key === name);
   }
 
-  // --- Saved session items (#183) — the tab-workspace library as combo rows.
-  // Each row restores on select and carries a two-click trash (onDelete). ---
   private buildSessionItems(): ComboItem[] {
     return (this.state.savedWorkspaces || []).map((ws) => {
       const total = ws.panes + ws.webPanes;
       return {
         key: ws.name,
-        // Words, not a "▢" glyph: in the list it read as a broken emoji.
         label: ws.name + (total ? `  ·  ${total} ${total === 1 ? 'pane' : 'panes'}` : ''),
         iconClass: 'ti ti-bookmark',
         iconStyle: {color: 'var(--info-text)'},
@@ -990,18 +1286,12 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
     });
   }
 
-  // Default saved tab: remembered LAST-LOADED → else the first saved one.
   private resolveDefaultSession(sessionItems: ComboItem[]): ComboItem | undefined {
     return (
       (this.state.lastUsedSession && sessionItems.find((i) => i.key === this.state.lastUsedSession)) || sessionItems[0]
     );
   }
 
-  // --- Agent items — detection-driven (app/config/detect.ts catalog) ---
-  // INSTALLED harnesses arrive as profiles named exactly per AGENT_NAMES
-  // (Nemesis8 installed also brings "Nemesis8 Danger" = `nemesis8 --danger`).
-  // Missing ones are NOT listed — the "install an agent" row opens the
-  // instruction view instead. Shared by render() and the A hotkey.
   private buildAgentItems(): ComboItem[] {
     const profileList: any[] = this.props.profiles || [];
     const agentItems: ComboItem[] = [];
@@ -1017,20 +1307,16 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
         onSelect: () => this.launchAgent(p.name)
       });
     }
-    // Hyperia's own agent — only once CONFIGURED (provider+model+key via the
-    // config pane). Launches the agent shell; reconfigure via the install view.
     if (this.state.hyperiaConfigured) {
       agentItems.push({
         key: 'Hyperia',
         label: 'Hyperia',
         iconClass: 'ti ti-ghost',
         iconStyle: {color: 'var(--info-text)'},
-        onSelect: () => this.launchHyperiaShell(),
+        onSelect: () => this.launchHyperiaGhost(),
         onConfigure: () => this.openAgentConfig()
       });
     }
-    // Hyperia (when configured) then both Nemesis8 entries lead the list;
-    // everything else keeps detect order.
     const agentRank = (label: string): number => {
       const n = label.toLowerCase();
       if (n === 'hyperia') return 0;
@@ -1039,10 +1325,6 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
       return 3;
     };
     agentItems.sort((a, b) => agentRank(a.label) - agentRank(b.label));
-    // NOTE: the Hyperia agent is intentionally NOT a launchable entry — it isn't
-    // "installed" yet. It lives in the install view with a configure flow
-    // (launchHyperiaShell kept for that flow to reuse).
-    // Custom agents the user saved (kind 'agent').
     for (const p of profileList.filter(
       (agentProfile: any) => agentProfile.kind === 'agent' && profileFitsPlatform(agentProfile)
     )) {
@@ -1057,8 +1339,135 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
     return agentItems;
   }
 
+  private renderGhostWidget() {
+    const {widget, widgetInput} = this.state;
+    if (!widget) return null;
+    return (
+      <div className="hy-tui-widget">
+        {widget.prompt && <div className="hy-tui-widgetPrompt">{widget.prompt}</div>}
+        {widget.kind === 'picker' && widget.options && (
+          <div className="hy-tui-widgetOpts">
+            {widget.options.map((opt, idx) => (
+              <button
+                key={`${opt.value}-${idx}`}
+                type="button"
+                disabled={widget.sending}
+                className="hy-tui-widgetBtn"
+                onClick={() => void this.submitWidgetResponse(false, opt.value)}
+              >
+                {opt.label || opt.value}
+              </button>
+            ))}
+            <button
+              type="button"
+              disabled={widget.sending}
+              className="hy-tui-widgetBtn hy-tui-widgetBtn--ghost"
+              onClick={() => void this.submitWidgetResponse(true)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+        {widget.kind === 'button' && (
+          <div className="hy-tui-widgetOpts">
+            <button
+              type="button"
+              disabled={widget.sending}
+              className="hy-tui-widgetBtn"
+              onClick={() => void this.submitWidgetResponse(false, 'clicked')}
+            >
+              {widget.label || 'Confirm'}
+            </button>
+            <button
+              type="button"
+              disabled={widget.sending}
+              className="hy-tui-widgetBtn hy-tui-widgetBtn--ghost"
+              onClick={() => void this.submitWidgetResponse(true)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+        {widget.kind === 'input' && (
+          <div className="hy-tui-widgetOpts">
+            <input
+              type={widget.inputKind === 'password' ? 'password' : 'text'}
+              value={widgetInput}
+              autoFocus
+              className="hy-picker-input"
+              style={{
+                border: '0.5px solid var(--border-neutral)',
+                borderRadius: 4,
+                padding: '4px 8px',
+                height: 26,
+                minWidth: 180
+              }}
+              onChange={(e) => this.setState({widgetInput: e.target.value})}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void this.submitWidgetResponse(false);
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  void this.submitWidgetResponse(true);
+                }
+              }}
+            />
+            <button
+              type="button"
+              disabled={widget.sending}
+              className="hy-tui-widgetBtn"
+              onClick={() => void this.submitWidgetResponse(false)}
+            >
+              Send
+            </button>
+            <button
+              type="button"
+              disabled={widget.sending}
+              className="hy-tui-widgetBtn hy-tui-widgetBtn--ghost"
+              onClick={() => void this.submitWidgetResponse(true)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+        {widget.kind === 'unsupported' && (
+          <div className="hy-tui-widgetOpts">
+            <button
+              type="button"
+              disabled={widget.sending}
+              className="hy-tui-widgetBtn hy-tui-widgetBtn--ghost"
+              onClick={() => void this.submitWidgetResponse(true)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   render() {
     const {urlInput, urlError, pickerZoom, isGlimmerActive} = this.props;
+    const {
+      view,
+      motion,
+      chatInput,
+      chatHistory,
+      chatBusy,
+      chatNotice,
+      widget,
+      spinnerTick,
+      ghostProvider,
+      ghostModel,
+      checkingUpdate,
+      updateSummary,
+      updateAvailable
+    } = this.state;
+
+    if (view === 'install') {
+      return this.renderInstallView();
+    }
 
     const shellItems = this.buildShellItems();
     const defaultShellItem = this.resolveDefaultShell(shellItems);
@@ -1069,186 +1478,300 @@ export class NewPanePicker extends React.Component<NewPanePickerProps, NewPanePi
     const defaultAgentItem = rememberedAgentItem || agentItems[0];
     const agentDefaultText = defaultAgentItem ? defaultAgentItem.label : '';
 
-    // Saved Tabs box — only when there's at least one saved tab. Its
-    // default (pre-fill + what R restores) is the last-loaded session, else the
-    // first. defaultText is the bare name (the row label carries the pane count).
     const sessionItems = this.buildSessionItems();
     const defaultSessionItem = this.resolveDefaultSession(sessionItems);
     const sessionDefaultText = defaultSessionItem ? defaultSessionItem.key : '';
 
-    // Footer version status. "Up to date" only when BOTH versions resolved and
-    // match — an unreachable check leaves the run button enabled.
-    const {currentVersion, latestVersion} = this.state;
-    const upToDate =
-      !!currentVersion && !!latestVersion && normalizeVersion(currentVersion) === normalizeVersion(latestVersion);
-    const updateCopied = this.state.copiedInstall === this.updateCommand();
-
-    if (this.state.view === 'install') {
-      return this.renderInstallView();
-    }
+    const isChat = view === 'chat';
+    const working = chatBusy && !widget;
+    const provLabel = formatProvider(ghostProvider);
+    const modelBadge =
+      provLabel && ghostModel
+        ? `${provLabel} / ${ghostModel}`
+        : ghostModel
+          ? ghostModel
+          : 'Unconfigured · click to set';
+    const updateCmd = this.updateCommand();
+    const updateCopied = this.state.copiedInstall === updateCmd;
 
     return (
       <div
         ref={this.rootRef}
-        // Focusable (but not tab-stop) so the picker can hold keyboard focus for
-        // its W/S/A hotkeys without a visible focus ring.
         tabIndex={-1}
         className="term_pickerContainer hy-picker-root"
-        // Content pinned to the TOP (no vertical centering) and the whole pane
-        // scrolls when it's too short to show everything. Zoom is per-pane state.
         style={{zoom: pickerZoom}}
-        // Clicking anywhere in the picker makes THIS pane the active session, so
-        // W/S/A work in whichever picker you click (not just the one that won
-        // activation on mount). BUBBLE phase (not capture): a child handles its
-        // own mousedown FIRST. The combobox rows / enter badge call
-        // preventDefault() on mousedown to KEEP their input focus so the click
-        // commits — so we only grab focus for the picker background (defaultPrevented
-        // is false, target isn't a field). Grabbing it in the capture phase used to
-        // blur the dropdown and eat the click — picking a shell did nothing.
         onMouseDown={(e) => {
           this.props.onActivate?.();
           const t = e.target as HTMLElement | null;
           const typing = !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
-          if (!e.defaultPrevented && !typing) this.rootRef.current?.focus({preventScroll: true});
+          if (!e.defaultPrevented && !typing && !isChat) {
+            this.rootRef.current?.focus({preventScroll: true});
+          }
         }}
         onContextMenu={(e) => {
-          // A picker pane is still a pane — right-click gives the regular app
-          // context menu (Split, New Tab/Window, Stickys, …), same as a shell.
-          // No text selection in a picker, so pass an empty selection.
           e.preventDefault();
           e.stopPropagation();
           try {
             rpc.emit('open context menu', '');
           } catch {
-            /* rpc not ready yet — harmless */
+            /* rpc not ready yet */
           }
         }}
       >
-        <div className="hy-picker-stack">
-          <div className="hy-picker-title">Webpanes, Shells and Agents. Pick one.</div>
-
-          {/* New Webpane row — "New Webpane" label left of the URL box, same
-              width/shape as the shell + agent rows below it. */}
-          <div className="hy-picker-row">
-            <div className="hy-picker-label" title="Press W — open the Hyperia guide">
-              <span>New Webpane</span>
-            </div>
-            <div className="hy-picker-boxCol">
-              <UrlPicker
-                value={urlInput || ''}
-                onChange={(v) => this.props.onUrlChange(v)}
-                onNavigate={(url) => this.props.onSubmitUrl(url)}
-              />
-              {urlError && <div className="hy-picker-urlError">{urlError}</div>}
-            </div>
+        {/* ZONE 1: Picker controls (main mode) OR collapsed Esc header (chat mode) */}
+        {isChat ? (
+          <div className="hy-tui-chatBar">
+            <button type="button" className="hy-tui-backBtn" onClick={this.returnToPicker}>
+              ‹ Esc Picker
+            </button>
+            <span>Hyperia / Ghost</span>
           </div>
+        ) : (
+          <div className="hy-picker-stack">
+            <div className="hy-picker-row">
+              <div className="hy-picker-label" title="Press W — open the Hyperia guide">
+                <span>New Webpane</span>
+              </div>
+              <div className="hy-picker-boxCol">
+                <UrlPicker
+                  value={urlInput || ''}
+                  onChange={(v) => this.props.onUrlChange(v)}
+                  onNavigate={(url) => this.props.onSubmitUrl(url)}
+                />
+                {urlError && <div className="hy-picker-urlError">{urlError}</div>}
+              </div>
+            </div>
 
-          {/* New Shell combobox. */}
-          <InlineCombobox
-            label="New Shell"
-            leadingIcon="ti ti-terminal-2"
-            items={shellItems}
-            defaultText={shellDefaultText}
-            placeholder="Type to filter shells…"
-            addLabel="add a shell"
-            createLabel="create new shell"
-            onAdd={() => this.props.onOpenCustomModal('shell')}
-            isGlimmerActive={isGlimmerActive}
-            keyHint="S"
-            keyHintTitle={`Press S — launch ${shellDefaultText || 'the default shell'}`}
-          />
-
-          {/* New Agent combobox. "install an agent" opens the instruction view
-              (install commands shown, never auto-run) — NOT the custom-profile
-              modal, which stays a shell-only affordance. */}
-          <InlineCombobox
-            label="New Agent"
-            leadingIcon="ti ti-robot"
-            items={agentItems}
-            defaultText={agentDefaultText}
-            placeholder="Type to filter agents…"
-            addLabel="install an agent"
-            createLabel="install an agent:"
-            onAdd={() => this.setState({view: 'install'})}
-            isGlimmerActive={isGlimmerActive}
-            keyHint="A"
-            keyHintTitle={`Press A — launch ${rememberedAgentItem ? rememberedAgentItem.label : 'the Hyperia Agent'}`}
-          />
-
-          {/* Saved Tabs (#183) — the tab-workspace library as a combobox,
-              the SAME shape as New Shell / New Agent. Select restores into a new
-              tab; each row's trash deletes (two-click). R restores the default
-              (last-loaded). Shown only when at least one session is saved. */}
-          {sessionItems.length > 0 && (
             <InlineCombobox
-              label="Saved Tabs"
-              leadingIcon="ti ti-bookmark"
-              items={sessionItems}
-              defaultText={sessionDefaultText}
-              placeholder="Type to filter sessions…"
+              label="New Shell"
+              leadingIcon="ti ti-terminal-2"
+              items={shellItems}
+              defaultText={shellDefaultText}
+              placeholder="Type to filter shells…"
+              addLabel="add a shell"
+              createLabel="create new shell"
+              onAdd={() => this.props.onOpenCustomModal('shell')}
               isGlimmerActive={isGlimmerActive}
-              keyHint="R"
-              keyHintTitle={`Press R — restore ${sessionDefaultText || 'the last session'}`}
+              keyHint="S"
+              keyHintTitle={`Press S — launch ${shellDefaultText || 'the default shell'}`}
             />
-          )}
 
-          {/* Quick page links — below the pickers, above the version footer.
-              Styled to match the sidecar pages (agent config): quiet text
-              links, info accent, no chrome. */}
-          <div className="hy-picker-row hy-picker-row--links">
+            <InlineCombobox
+              label="New Agent"
+              leadingIcon="ti ti-robot"
+              items={agentItems}
+              defaultText={agentDefaultText}
+              placeholder="Type to filter agents…"
+              addLabel="install an agent"
+              createLabel="install an agent:"
+              onAdd={() => this.setState({view: 'install'})}
+              isGlimmerActive={isGlimmerActive}
+              keyHint="A"
+              keyHintTitle={`Press A — launch ${rememberedAgentItem ? rememberedAgentItem.label : 'Hyperia Ghost'}`}
+            />
+
+            {sessionItems.length > 0 && (
+              <InlineCombobox
+                label="Saved Tabs"
+                leadingIcon="ti ti-bookmark"
+                items={sessionItems}
+                defaultText={sessionDefaultText}
+                placeholder="Type to filter sessions…"
+                isGlimmerActive={isGlimmerActive}
+                keyHint="R"
+                keyHintTitle={`Press R — restore ${sessionDefaultText || 'the last session'}`}
+              />
+            )}
+
+            <div className="hy-picker-row hy-picker-row--links">
+              <button
+                type="button"
+                className="hy-tui-action"
+                onClick={this.openDashboardPane}
+                title="Open the Hyperia dashboard in this pane"
+              >
+                <span className="hy-tui-key">[D]</span>
+                <span>Dashboard</span>
+              </button>
+              <button
+                type="button"
+                className="hy-tui-action"
+                onClick={this.openAgentConfig}
+                title="Open Hyperia provider, services & Hertz Pi configuration"
+              >
+                <span className="hy-tui-key">[C]</span>
+                <span>Configure</span>
+              </button>
+              <button
+                type="button"
+                className="hy-tui-action"
+                onClick={() => void this.checkForUpdates()}
+                disabled={checkingUpdate}
+                title="Check installed vs published version on deepbluedynamics.com (read-only)"
+              >
+                <span className="hy-tui-key">[U]</span>
+                <span>{checkingUpdate ? 'Checking…' : 'Check for updates'}</span>
+              </button>
+            </div>
+
+            {updateSummary && (
+              <div className="hy-tui-updateBar" role="status">
+                <span>{updateSummary}</span>
+                {updateAvailable && (
+                  <>
+                    <span
+                      className="hy-picker-badge"
+                      onClick={() => this.copyInstall(updateCmd)}
+                      title="Copy the update command"
+                    >
+                      {updateCopied ? 'copied ✓' : 'copy'}
+                    </span>
+                    <span
+                      className="hy-picker-badge hy-picker-badge--mint"
+                      onClick={() => this.openInstallShell(updateCmd)}
+                      title="Open a shell with the update command typed — press Enter yourself"
+                    >
+                      run
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ZONE 2: Ambient Braille Water + Pixel Ghost canvas, plus chat transcript when in chat mode */}
+        <div className="hy-tui-stage">
+          <GhostCanvas motion={motion} working={working} compact={isChat && chatHistory.length > 0} />
+
+          {isChat && (
+            <div ref={this.transcriptRef} className="hy-tui-transcript">
+              {chatHistory.map((m, idx) => {
+                const tag =
+                  m.kind === 'user'
+                    ? '❯'
+                    : m.kind === 'tool'
+                      ? '↳'
+                      : m.kind === 'assistant'
+                        ? '◆'
+                        : m.kind === 'error'
+                          ? '!'
+                          : '·';
+                return (
+                  <div key={idx} className={`hy-tui-msg${m.kind === 'tool' ? ' hy-tui-msg--tool' : ''}`}>
+                    <span className={`hy-tui-tag hy-tui-tag--${m.kind}`}>{tag}</span>
+                    <span className={`hy-tui-body--${m.kind}`}>{m.text}</span>
+                  </div>
+                );
+              })}
+              {working && (
+                <div className="hy-tui-msg">
+                  <span className="hy-tui-tag hy-tui-tag--assistant">
+                    {motion ? SPINNER_FRAMES[spinnerTick] : SPINNER_FRAMES[0]}
+                  </span>
+                  <span className="hy-tui-body--assistant" style={{color: '#6cf8d4'}}>
+                    Working…
+                  </span>
+                </div>
+              )}
+              {this.renderGhostWidget()}
+            </div>
+          )}
+        </div>
+
+        {/* ZONE 3: Pinned bottom ◆ Hyperia Prompt Shelf */}
+        <div className="hy-tui-shelf">
+          {chatNotice && <div className="hy-tui-notice">{chatNotice}</div>}
+          <div className="hy-tui-shelfHeader">
+            <span className="hy-tui-brand">{working ? '◆ Hyperia · working' : '◆ Hyperia'}</span>
             <span
-              onClick={this.openDashboardPane}
-              title="Open the Hyperia dashboard in this pane"
-              className="hy-picker-link"
-            >
-              Dashboard
-            </span>
-            <span className="hy-picker-dot">·</span>
-            <span
+              className={`hy-tui-model${!ghostModel ? ' hy-tui-model--dim' : ''}`}
               onClick={this.openAgentConfig}
-              title="Open the Hyperia agent configuration in this pane"
-              className="hy-picker-link"
+              title="Click to configure Hyperia provider, model, and Hertz Pi pairing"
             >
-              configure
+              {modelBadge}
             </span>
           </div>
-
-          {/* Footer — running version + self-update command. Like the install
-              view, [run] opens a shell with the command TYPED but not
-              submitted; nothing here auto-runs. */}
-          <div className="hy-picker-row hy-picker-row--stack hy-picker-row--footer">
-            <div className="hy-picker-line">
-              <span className="hy-picker-note">
-                {currentVersion ? `Hyperia v${normalizeVersion(currentVersion)}` : 'Hyperia'}
-              </span>
-              {upToDate ? (
-                <span className="hy-picker-ok">✓ up to date</span>
-              ) : latestVersion ? (
-                <span className="hy-picker-ok hy-picker-info">v{normalizeVersion(latestVersion)} available</span>
-              ) : null}
-              <span className="hy-picker-grow" />
+          <div className={`hy-tui-rule${isChat ? ' hy-tui-rule--active' : ''}`} />
+          <div className="hy-tui-promptRow">
+            <span className="hy-tui-caret">❯</span>
+            <input
+              ref={this.chatInputRef}
+              type="text"
+              value={chatInput}
+              disabled={working}
+              placeholder={isChat ? 'Ask Hyperia…' : 'Ask Hyperia about this tab…'}
+              className="hy-tui-promptInput"
+              onFocus={() => {
+                if (!isChat) this.setState({view: 'chat'});
+              }}
+              onChange={(e) => this.setState({chatInput: e.target.value})}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void this.sendChatMessage();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (widget) void this.submitWidgetResponse(true);
+                  else if (chatBusy) void this.stopGhost();
+                  else this.returnToPicker();
+                } else if (e.key === 'ArrowUp' && this.pastPrompts.length > 0) {
+                  e.preventDefault();
+                  if (this.recallIndex === this.pastPrompts.length) this.recallDraft = this.state.chatInput;
+                  this.recallIndex = Math.max(0, this.recallIndex - 1);
+                  this.setState({chatInput: this.pastPrompts[this.recallIndex] || ''});
+                } else if (e.key === 'ArrowDown' && this.pastPrompts.length > 0) {
+                  e.preventDefault();
+                  this.recallIndex = Math.min(this.pastPrompts.length, this.recallIndex + 1);
+                  this.setState({
+                    chatInput:
+                      this.recallIndex === this.pastPrompts.length
+                        ? this.recallDraft
+                        : this.pastPrompts[this.recallIndex] || ''
+                  });
+                }
+              }}
+            />
+            {working ? (
               <span
-                onClick={() => this.copyInstall(this.updateCommand())}
-                title="Copy the update command"
-                className="hy-picker-badge"
+                className="hy-picker-badge hy-picker-badge--mint"
+                onClick={() => void this.stopGhost()}
+                title="Stop current turn (Esc)"
               >
-                {updateCopied ? 'copied ✓' : 'copy'}
+                [Esc] stop
               </span>
-              {upToDate ? (
-                <span title="Already up to date" className="hy-picker-badge hy-picker-badge--off">
-                  run
-                </span>
-              ) : (
-                <span
-                  onClick={() => this.openInstallShell(this.updateCommand())}
-                  title="Open a shell with the update command typed — press Enter yourself"
-                  className="hy-picker-badge hy-picker-info"
-                >
-                  run
-                </span>
-              )}
-            </div>
-            <div className="hy-picker-cmd">{this.updateCommand()}</div>
+            ) : isChat ? (
+              <span
+                className="hy-picker-badge hy-picker-badge--mint"
+                onClick={() => void this.sendChatMessage()}
+                title="Send message (Enter)"
+              >
+                [Enter]
+              </span>
+            ) : (
+              <span
+                className="hy-picker-badge hy-picker-badge--mint"
+                onClick={() => this.enterChat(true)}
+                title="Focus Hyperia Ghost chat (Tab)"
+              >
+                [Tab]
+              </span>
+            )}
+          </div>
+          <div className="hy-tui-rule" />
+          <div className="hy-tui-foot">
+            <span>
+              {working
+                ? 'Esc interrupt'
+                : isChat
+                  ? 'Enter send   ↑↓ recall   Esc picker'
+                  : 'W/S/A/R pick   D/C/U actions   Tab ask'}
+            </span>
+            <button type="button" className="hy-tui-motionToggle" onClick={this.toggleMotion}>
+              {motion ? 'F2 effects on' : 'F2 effects off'}
+            </button>
           </div>
         </div>
       </div>

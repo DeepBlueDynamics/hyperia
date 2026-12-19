@@ -753,6 +753,7 @@ SETUP
   (endpoint = $HYPERIA_MCP_URL; in a container: http://host.docker.internal:9800)
 
 COMMON
+  hyperia tui [--live|--demo] [--chat] [--still]  terminal picker & Ghost (connects or starts sidecar)
   hyperia status                 window/tab/pane tree
   hyperia run "<cmd>" --pane <id>   run a command in a pane
   hyperia cd <dir> --pane <id>      change a pane's dir (applies when idle)
