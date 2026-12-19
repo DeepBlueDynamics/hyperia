@@ -63,6 +63,13 @@ body {
 .hy-tl-text b {
   color: var(--text-primary);
 }
+.hy-tl-card-detail {
+  margin: -4px 0 10px 23px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
 .hy-tl-buttons {
   display: flex;
   gap: 6px;

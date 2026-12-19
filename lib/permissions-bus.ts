@@ -259,6 +259,8 @@ export type ToastRequest = {
   /** Friendly display name (pane codename) — prefer over `requester` in UI. */
   requesterName?: string;
   action: string; // create_pane | create_tab | create_window | create_web | create_sticky
+  /** Context / story explaining what the agent is doing (e.g. URL, file, pane). */
+  purpose?: string;
 };
 
 const toasts = new Map<string, ToastRequest>(); // id → request

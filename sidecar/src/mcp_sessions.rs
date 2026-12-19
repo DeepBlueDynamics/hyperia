@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use futures::StreamExt;
 
 use axum::body::{to_bytes, Body};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -346,6 +346,33 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Revoke and cancel every active MCP session owned by `pane` (e.g. on
+    /// `SessionExit` or PTY replacement). Persists only when at least one
+    /// active pane session was revoked.
+    pub fn revoke_pane(&self, pane: &str) -> Result<usize, String> {
+        if pane.is_empty() {
+            return Ok(0);
+        }
+        let mut records = self.records()?;
+        let mut next = records.clone();
+        let mut revoked_ids = Vec::new();
+        for record in next.iter_mut() {
+            if record.parent_is_pane && record.parent == pane && !record.revoked {
+                record.revoked = true;
+                revoked_ids.push(record.session_id.clone());
+            }
+        }
+        if revoked_ids.is_empty() {
+            return Ok(0);
+        }
+        self.persist(&next)?;
+        *records = next;
+        let count = revoked_ids.len();
+        for id in revoked_ids {
+            self.cancel(&id);
+        }
+        Ok(count)
+    }
     fn cancel(&self, id: &str) {
         if let Some(activity) = self.signals.lock().unwrap().get(id) { activity.signal.send_replace(true); }
     }
@@ -536,7 +563,11 @@ async fn handle(State(state): State<HttpState>, mut request: Request<Body>) -> R
     match lease { Some(lease) => guard_body(response, lease), None => response }
 }
 
-async fn whoami(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+async fn whoami(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     let id = state.bridge.resolve_caller(crate::bearer_token(&headers).as_deref()).await;
     if id.is_anonymous() { return failure(StatusCode::UNAUTHORIZED, "Authentication required"); }
     let session = crate::bearer_token(&headers).and_then(|token| state.bridge.identity().sessions.by_token(&token));
@@ -545,19 +576,84 @@ async fn whoami(State(state): State<HttpState>, headers: HeaderMap) -> Response 
         CallerIdentity::Pane { pane, .. } => Some(pane.clone()),
         _ => None,
     });
+    let pane_name = match pane.as_deref() {
+        Some(uid) => state.bridge.pane_display_name(uid).await,
+        None => None,
+    };
     let mailbox = actor.as_ref().map(|a| a.principal.to_key()).unwrap_or_else(|| id.principal_key());
-    Json(json!({
+    let expected_pane = params.get("pane").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let (pane_match, pane_bound_agent, pane_mismatch_warning) = match expected_pane {
+        Some(expected) => {
+            let resolved_expected = {
+                let sessions = state.bridge.sessions().await;
+                if sessions.contains_key(expected) {
+                    expected.to_string()
+                } else if expected.len() >= 4 {
+                    let mut matches: Vec<&String> = sessions.keys().filter(|k| k.starts_with(expected)).collect();
+                    if matches.len() == 1 { matches.remove(0).clone() } else { expected.to_string() }
+                } else {
+                    expected.to_string()
+                }
+            };
+            let matched = pane.as_deref() == Some(resolved_expected.as_str());
+            let bound_agent = crate::messaging::context()
+                .ok()
+                .and_then(|store| store.bindings.agent_for_pane(&resolved_expected));
+            let warning = if matched {
+                None
+            } else {
+                let actual_desc = match (&pane, &pane_name) {
+                    (Some(p), Some(n)) => format!("pane {p} ({n})"),
+                    (Some(p), None) => format!("pane {p}"),
+                    (None, _) => "no pane (unbound)".into(),
+                };
+                let bound_note = match &bound_agent {
+                    Some(other) => format!(" Physical pane {resolved_expected} is currently bound to agent:{other}."),
+                    None => String::new(),
+                };
+                let msg = format!(
+                    "Identity/pane mismatch: your token resolves to {} bound to {}, which does not match physical pane {resolved_expected}.{bound_note}",
+                    id.principal_key(),
+                    actual_desc,
+                );
+                crate::audit::record(json!({
+                    "ts": now_ms(),
+                    "identity": id.principal_key(),
+                    "kind": id.kind(),
+                    "path": "/api/identity/whoami",
+                    "event": "identity_pane_mismatch",
+                    "expected_pane": resolved_expected,
+                    "bound_pane": pane,
+                    "pane_bound_agent": bound_agent,
+                    "status": 200,
+                }));
+                Some(msg)
+            };
+            (Some(matched), bound_agent, warning)
+        }
+        None => (None, None, None),
+    };
+    let mut body = json!({
         "principal": id.principal_key(), "mailbox": mailbox, "label": id.label(), "kind": id.kind(),
         "credential_kind": match &id { CallerIdentity::Pane { .. } => "pane token", CallerIdentity::Agent { .. } => "agent token", _ => "system token" },
         "canonical_address": match &id { CallerIdentity::Agent { name, .. } => Some(name), _ => None },
         "parent": session.as_ref().map(|s| format!("{}:{}", if s.parent_is_pane { "pane" } else { "agent" }, s.parent)),
         "session_id": session.as_ref().map(|s| &s.session_id),
-        "legacy": session.is_none(), "pane": pane,
+        "legacy": session.is_none(), "pane": pane, "pane_name": pane_name,
         "parent_mailbox": actor.as_ref().and_then(|a| a.parent.as_ref()).map(|p| p.to_key()),
         "parent_mailbox_rule": "A child session also reads mail addressed to its parent agent (read-tracked per session, so each sibling sees it once); mail addressed to a child stays private to it. Sends go out as the child."
-    })).into_response()
+    });
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(m) = pane_match {
+            obj.insert("pane_match".into(), json!(m));
+            obj.insert("pane_bound_agent".into(), json!(pane_bound_agent));
+            if let Some(w) = pane_mismatch_warning {
+                obj.insert("pane_mismatch_warning".into(), json!(w));
+            }
+        }
+    }
+    Json(body).into_response()
 }
-
 #[derive(Deserialize)]
 struct LabelRequest { label: String }
 

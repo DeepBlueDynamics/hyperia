@@ -47,6 +47,7 @@
     text.appendChild(el(doc, 'span', '', (item.who ? ' ' : '') + (item.text || '')));
     head.appendChild(text);
     card.appendChild(head);
+    if (item.detail) card.appendChild(el(doc, 'div', 'hy-tl-card-detail', item.detail));
     const buttons = Array.isArray(item.buttons) ? item.buttons : [];
     if (buttons.length) {
       const row = el(doc, 'div', 'hy-tl-buttons');

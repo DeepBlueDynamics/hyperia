@@ -655,3 +655,75 @@ async fn agent_and_pane_addresses_resolve_to_the_same_message_grant() {
     // An unbound agent recipient keeps its own address.
     assert_eq!(crate::messaging::recipient_grant_key(&Principal::Agent("loose".into()), None), "agent:loose");
 }
+
+#[tokio::test]
+async fn revoke_pane_revokes_and_cancels_pane_sessions() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let (pane_session, _) = bridge.identity().create_pane_session("pane-closing", json!({})).await.unwrap();
+    let agent_session = bridge.identity().create_session("parent", json!({})).await.unwrap();
+    let mut lease = bridge.identity().sessions.lease_token(&pane_session.forward_token).unwrap();
+
+    assert_eq!(bridge.identity().sessions.revoke_pane("pane-closing").unwrap(), 1);
+    assert_eq!(bridge.identity().sessions.revoke_pane("pane-closing").unwrap(), 0);
+    tokio::time::timeout(Duration::from_secs(1), lease.cancelled()).await.unwrap();
+    assert!(bridge.identity().sessions.by_token(&pane_session.forward_token).is_none());
+    // Agent sessions are unaffected by closing an unrelated pane.
+    assert!(bridge.identity().sessions.by_token(&agent_session.forward_token).is_some());
+}
+
+#[tokio::test]
+async fn whoami_returns_pane_name_and_flags_physical_pane_mismatch() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    bridge.perms().set_pane_token("pane-a-1111", "hyp_pane_tok_a").await;
+    bridge.sessions().await.insert("pane-a-1111".into(), crate::bridge::SessionInfo {
+        out_meter: Default::default(),
+        name: "shell".into(),
+        shell_name: "Joint Angelfish".into(),
+        tab_name: "Tab 1".into(),
+        description: String::new(),
+        rows: 24,
+        cols: 80,
+        pid: 101,
+        root_tab_uid: "tab-1".into(),
+        window_id: 1,
+        split_label: "a".into(),
+        tab_order: 0,
+        tab_active: true,
+        pane_active: true,
+        screen: crate::screen::ScreenBuffer::new(24, 80, 100),
+        bsp_x: 0.0,
+        bsp_y: 0.0,
+        bsp_w: 100.0,
+        bsp_h: 100.0,
+        cwd: String::new(),
+        last_user_activity: None,
+        last_output_at: None,
+        title: String::new(),
+        shell_state: "idle".into(),
+        shell_app: None,
+        shell_last_exit: None,
+        shell_has_integration: false,
+    });
+    let srv = server(bridge, true).await;
+
+    let matched: Value = client()
+        .get(format!("{}/api/identity/whoami?pane=pane-a-1111", srv.url))
+        .bearer_auth("hyp_pane_tok_a")
+        .send().await.unwrap()
+        .json().await.unwrap();
+    assert_eq!(matched["pane"], "pane-a-1111");
+    assert_eq!(matched["pane_name"], "Joint Angelfish");
+    assert_eq!(matched["pane_match"], true);
+    assert!(matched.get("pane_mismatch_warning").is_none());
+
+    let mismatched: Value = client()
+        .get(format!("{}/api/identity/whoami?pane=pane-b-2222", srv.url))
+        .bearer_auth("hyp_pane_tok_a")
+        .send().await.unwrap()
+        .json().await.unwrap();
+    assert_eq!(mismatched["pane_match"], false);
+    assert!(mismatched["pane_mismatch_warning"].as_str().unwrap().contains("pane-b-2222"));
+    assert!(mismatched["pane_mismatch_warning"].as_str().unwrap().contains("Joint Angelfish"));
+}

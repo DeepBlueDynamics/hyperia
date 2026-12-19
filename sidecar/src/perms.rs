@@ -766,7 +766,17 @@ impl PermStore {
         if pane.is_empty() || token.is_empty() {
             return;
         }
-        self.tokens.lock().await.insert(pane.to_string(), token.to_string());
+        {
+            let mut tokens = self.tokens.lock().await;
+            if let Some((other_pane, _)) = tokens.iter().find(|(p, t)| p.as_str() != pane && t.as_str() == token) {
+                tracing::error!(
+                    target: "identity",
+                    "Refusing duplicate pane token for {pane}: token is already registered to pane {other_pane}"
+                );
+                return;
+            }
+            tokens.insert(pane.to_string(), token.to_string());
+        }
         self.save().await;
     }
 
@@ -922,5 +932,14 @@ mod pane_close_tests {
         assert!(perms.pending_request(&to_pane.id).await.is_none());
         assert!(perms.pending_request(&from_pane.id).await.is_none());
         assert!(perms.pending_request(&unrelated.id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn set_pane_token_rejects_duplicate_token_on_second_pane() {
+        let perms = PermStore::for_tests();
+        perms.set_pane_token("pane-alpha", "hyp_pane_shared").await;
+        perms.set_pane_token("pane-beta", "hyp_pane_shared").await;
+        assert_eq!(perms.pane_for_token("hyp_pane_shared").await.as_deref(), Some("pane-alpha"));
+        assert!(!perms.has_pane_token("pane-beta").await);
     }
 }

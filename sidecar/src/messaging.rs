@@ -138,19 +138,55 @@ pub fn recipient_grant_key(recipient: &Principal, bound_pane: Option<&str>) -> S
     }
 }
 
-/// Prompt name for a requester: "n8-olive-crow (in pane Eldest Dog)" when a
-/// grant will be remembered for its pane slot.
-pub async fn requester_prompt_name(bridge: &Bridge, requester: &str, label: &str) -> String {
-    match bridge.perms().slot_pane(requester) {
-        Some(pane) => {
-            let short = label.rsplit('/').next().unwrap_or(label);
-            let pane_name = bridge.pane_display_name(&pane).await.unwrap_or(pane);
-            format!("{short} (in pane {pane_name})")
-        }
-        None => label.to_string(),
+/// Pure formatter for ACL / held-input requester display names.
+///
+/// Leads with the Hyperia pane name when bound (the name the human sees on the
+/// pane), and explicitly identifies `nemesis8` or external agents so ACL toasts
+/// are never cryptic container/agent IDs.
+pub fn format_requester_prompt_name(requester: &str, label: &str, pane_name: Option<&str>) -> String {
+    if !requester.starts_with("agent:") {
+        return label.to_string();
+    }
+    let is_n8 = label.starts_with("nemesis8/")
+        || label.starts_with("n8-")
+        || requester.starts_with("agent:nemesis8/");
+    let short = label
+        .strip_prefix("nemesis8/")
+        .unwrap_or_else(|| label.rsplit('/').next().unwrap_or(label));
+    match pane_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pane) if is_n8 => format!("{pane} (nemesis8 agent {short})"),
+        Some(pane) => format!("{pane} (agent {short})"),
+        None if is_n8 => format!("{short} (nemesis8 agent)"),
+        None => format!("{label} (external agent)"),
     }
 }
 
+/// Prompt name for a requester: leads with its bound Hyperia pane name when
+/// attached, and labels nemesis8 / external agents clearly when unbound.
+pub async fn requester_prompt_name(bridge: &Bridge, requester: &str, label: &str) -> String {
+    let mut slot = bridge.perms().slot_pane(requester);
+    if slot.is_none() {
+        if let Some(agent_name) = requester.strip_prefix("agent:") {
+            let parent = bridge.identity().session_parent(agent_name).await;
+            if let Ok(store) = context() {
+                let bound = store
+                    .bindings
+                    .pane_for_agent(agent_name)
+                    .or_else(|| parent.as_deref().and_then(|p| store.bindings.pane_for_agent(p)));
+                if let Some(pane) = bound {
+                    if bridge.sessions().await.contains_key(&pane) {
+                        slot = Some(pane);
+                    }
+                }
+            }
+        }
+    }
+    let pane_name = match slot {
+        Some(pane) => Some(bridge.pane_display_name(&pane).await.unwrap_or(pane)),
+        None => None,
+    };
+    format_requester_prompt_name(requester, label, pane_name.as_deref())
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SendRequest {
     pub window: Option<u32>,
@@ -366,10 +402,51 @@ pub(crate) async fn approve_binding_in(bridge: &Bridge, store: &MailContext, req
         || !bridge.identity().list().await.iter().any(|agent| agent.name == name) {
         return Err(error(StatusCode::CONFLICT, "Binding target or requester changed; submit a new binding request."));
     }
+    let _ = record_binding_displacements(bridge, store, name, &req.target_pane).await;
     store.bindings.verify_and_bind(name, &req.target_pane, ProofOfResidency::System, |_, _| false)
         .map_err(mailbox_error)?;
     bridge.arm_msg_notify(&req.target_pane).await;
     Ok(())
+}
+
+/// Inspect active bindings that will be displaced when `agent` binds to `pane`,
+/// log + audit any live displacement so crossed identities are never silent.
+async fn record_binding_displacements(
+    bridge: &Bridge,
+    store: &MailContext,
+    agent: &str,
+    pane: &str,
+) -> Vec<serde_json::Value> {
+    let sessions = bridge.sessions().await;
+    let mut displaced = Vec::new();
+    if let Some(prev_agent) = store.bindings.agent_for_pane(pane) {
+        if prev_agent != agent {
+            displaced.push(serde_json::json!({"agent": prev_agent, "pane": pane, "reason": "pane_rebound"}));
+        }
+    }
+    if let Some(prev_pane) = store.bindings.pane_for_agent(agent) {
+        if prev_pane != pane && sessions.contains_key(&prev_pane) {
+            displaced.push(serde_json::json!({"agent": agent, "pane": prev_pane, "reason": "agent_moved_pane"}));
+        }
+    }
+    if !displaced.is_empty() {
+        tracing::warn!(
+            target: "identity",
+            "Binding agent:{agent} to pane {pane} displaced active binding(s): {:?}",
+            displaced
+        );
+        crate::audit::record(serde_json::json!({
+            "ts": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+            "identity": format!("agent:{agent}"),
+            "kind": "agent",
+            "path": "/api/pane/bind-agent",
+            "event": "binding_replaced",
+            "new_pane": pane,
+            "replaced": displaced,
+            "status": 200,
+        }));
+    }
+    displaced
 }
 
 #[derive(Deserialize)]
@@ -435,10 +512,11 @@ pub(crate) async fn bind_in(
             Some(_) => return Err(error(StatusCode::CONFLICT, "Another binding request is pending for this identity.")),
             None => {
                 let pending = bridge.perms().create_request(&requester_key, "", &req.pane, &action,
-                    "Associate this authenticated agent's inbox with the addressed pane.").await;
+                    "Associate this authenticated agent's inbox with the addressed pane so it can receive pane mail and radio calls.").await;
+                let requester_name = requester_prompt_name(bridge, &requester_key, name).await;
                 bridge.notify(serde_json::json!({
                     "type": "PermissionRequest", "id": pending.id, "requester": pending.requester,
-                    "requesterName": name, "requesterPane": "", "targetPane": req.pane,
+                    "requesterName": requester_name, "requesterPane": "", "targetPane": req.pane,
                     "action": action, "purpose": pending.purpose,
                 })).await.map_err(|e| error(StatusCode::SERVICE_UNAVAILABLE, e))?;
                 pending
@@ -447,12 +525,16 @@ pub(crate) async fn bind_in(
         return Ok(Json(serde_json::json!({"ok": true, "agent": name, "session": session, "state": "awaiting_approval", "request_id": pending.id,
             "message": "Mailbox binding is awaiting approval. Approval applies the stored binding request automatically."})));
     }
+    let displaced = record_binding_displacements(bridge, store, name, &req.pane).await;
     let proof = if caller.is_system() { ProofOfResidency::System } else { ProofOfResidency::PaneToken(token) };
     let binding = store.bindings.verify_and_bind(name, &req.pane, proof, |_, _| verified).map_err(mailbox_error)?;
     bridge.arm_msg_notify(&req.pane).await;
-    Ok(Json(serde_json::json!({"ok": true, "agent": name, "session": session, "binding": binding})))
+    let mut out = serde_json::json!({"ok": true, "agent": name, "session": session, "binding": binding});
+    if !displaced.is_empty() {
+        out["replaced_binding"] = serde_json::Value::Array(displaced);
+    }
+    Ok(Json(out))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +595,30 @@ mod tests {
         // A successful call must also leave the shared session table usable.
         drop(tokio::time::timeout(Duration::from_secs(2), bridge.sessions())
             .await.expect("mailbox actor retained the session lock"));
+    }
+
+    #[test]
+    fn format_requester_prompt_name_labels_nemesis8_and_bound_panes() {
+        assert_eq!(
+            format_requester_prompt_name("agent:nemesis8/n8-merry-eel", "nemesis8/n8-merry-eel", None),
+            "n8-merry-eel (nemesis8 agent)"
+        );
+        assert_eq!(
+            format_requester_prompt_name("agent:nemesis8/n8-merry-eel", "nemesis8/n8-merry-eel", Some("Joint Angelfish")),
+            "Joint Angelfish (nemesis8 agent n8-merry-eel)"
+        );
+        assert_eq!(
+            format_requester_prompt_name("agent:hertz-radio", "hertz-radio", None),
+            "hertz-radio (external agent)"
+        );
+        assert_eq!(
+            format_requester_prompt_name("agent:host-claude", "host-claude", Some("Eldest Dog")),
+            "Eldest Dog (agent host-claude)"
+        );
+        // Non-agent callers (pane tokens, System) pass through unchanged.
+        assert_eq!(
+            format_requester_prompt_name("pane:abc", "Joint Angelfish", None),
+            "Joint Angelfish"
+        );
     }
 }

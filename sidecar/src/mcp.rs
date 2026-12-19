@@ -155,6 +155,12 @@ pub struct SetLabelRequest {
     pub label: String,
 }
 
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
+pub struct WhoamiRequest {
+    /// Optional: pass your physical pane ID (or unique 4+ char prefix) to verify
+    /// that your authenticated token matches the pane you are actually running in.
+    pub pane: Option<String>,
+}
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct AuditSearchRequest {
@@ -2261,12 +2267,15 @@ impl HyperiaMcp {
         Ok(CallToolResult::success(vec![Content::text(resp)]))
     }
 
-    #[tool(description = "Show your authenticated identity, unique label, canonical mailbox address, parent and session ID. A child session also reads mail addressed to its parent agent (each session sees it once); mail addressed to a child stays private to it. Single-session agents run as themselves with no session ID. No credentials are returned.")]
-    async fn whoami(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
-        let result = self.get_as("/api/identity/whoami", forwarded_auth(&ctx).as_deref()).await?;
+    #[tool(description = "Show your authenticated identity, unique label, canonical mailbox address, bound pane (with friendly pane_name), parent and session ID. Optionally pass `pane` (your physical pane ID) to check for crossed/mismatched tokens (`pane_match` and `pane_mismatch_warning`). A child session also reads mail addressed to its parent agent (each session sees it once); mail addressed to a child stays private to it. Single-session agents run as themselves with no session ID. No credentials are returned.")]
+    async fn whoami(&self, Parameters(req): Parameters<WhoamiRequest>, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
+        let path = match req.pane.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => format!("/api/identity/whoami?pane={}", urlencoding::encode(p)),
+            None => "/api/identity/whoami".to_string(),
+        };
+        let result = self.get_as(&path, forwarded_auth(&ctx).as_deref()).await?;
         Ok(CallToolResult::success(vec![Content::text(result)]))
     }
-
     #[tool(description = "Set a unique display label for your own MCP session. The label survives restarts; the canonical principal and existing mailbox messages do not change.")]
     async fn set_label(&self, Parameters(req): Parameters<SetLabelRequest>, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         let result = self.post_json_as("/api/identity/set-label", &serde_json::json!({"label": req.label}), forwarded_auth(&ctx).as_deref()).await?;

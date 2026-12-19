@@ -142,6 +142,28 @@ test('render: agent-supplied text is never interpreted as markup', (t) => {
   t.true(text(root.children[0]).includes('<img onerror=1> <b>bold</b>'));
 });
 
+test('render: a card renders its optional detail line when present', (t) => {
+  const doc = fakeDoc();
+  const root = node('div');
+  R.render(
+    doc,
+    root,
+    [
+      {
+        id: 'c1',
+        kind: 'card',
+        who: 'n8-merry-eel (nemesis8 agent)',
+        text: 'wants to open a web pane.',
+        detail: 'Opening https://news.ycombinator.com'
+      }
+    ],
+    () => {}
+  );
+  const detail = root.children[0].children.find((c) => c.className === 'hy-tl-card-detail');
+  t.truthy(detail);
+  t.is(detail?.textContent, 'Opening https://news.ycombinator.com');
+});
+
 test('render: re-render replaces, and junk items are skipped', (t) => {
   const doc = fakeDoc();
   const root = node('div');

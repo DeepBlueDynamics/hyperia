@@ -80,6 +80,7 @@ export function layerItemsFor(reqs: ToastRequest[], expired: ToastRequest[]): To
     emoji: '🤖',
     who: r.requesterName || r.requester,
     text: `wants to ${actionPhrase(r.action)}.`,
+    detail: r.purpose || undefined,
     buttons: LAYER_BUTTONS
   }));
   if (!reqs.length && expired.length) {
@@ -171,6 +172,7 @@ export default function AgentToast(): React.ReactElement | null {
               <span className="hy-toast-agent-muted"> wants to {actionPhrase(r.action)}.</span>
             </span>
           </div>
+          {r.purpose ? <div className="hy-toast-agent-detail">{r.purpose}</div> : null}
           <div className="hy-toast-agent-actions">
             <button
               type="button"

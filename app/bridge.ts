@@ -911,7 +911,8 @@ function handleCommand(msg: Record<string, unknown>) {
         id: msg.id as string,
         requester: (msg.requester as string) || 'Unknown agent',
         requesterName: (msg.requesterName as string) || '',
-        action: (msg.action as string) || 'create'
+        action: (msg.action as string) || 'create',
+        purpose: (msg.purpose as string) || undefined
       };
       for (const w of (app as any).getWindows?.() || []) {
         if (w?.rpc) w.rpc.emit('agent toast', payload);

@@ -87,6 +87,14 @@
   font-size: 15px;
 }
 
+.hy-toast-agent-detail {
+  margin: -4px 0 10px 23px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-secondary, #9a9aa2);
+  overflow-wrap: anywhere;
+}
+
 .hy-toast-agent-muted {
   color: var(--text-secondary, #9a9aa2);
 }

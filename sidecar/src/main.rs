@@ -1140,7 +1140,14 @@ async fn post_split(
     // Consent AFTER building the command so a pending prompt can HOLD the split
     // itself — approving then EXECUTES it (parity with held keystrokes) instead
     // of granting a permission the agent has to come back and re-use.
-    if let Err(resp) = enforce_create(&state, &headers, "create_pane").await {
+    let split_purpose = if let Some(ref u) = url {
+        format!("Opening {} in a split web pane", toast_purpose_snippet(u, 110))
+    } else if let Some(ref c) = command {
+        format!("Splitting a pane to run: {}", toast_purpose_snippet(c, 90))
+    } else {
+        "Opening a new split shell pane".to_string()
+    };
+    if let Err(resp) = enforce_create_with_purpose(&state, &headers, "create_pane", &split_purpose).await {
         if resp.0 == StatusCode::ACCEPTED {
             let id = state.bridge.resolve_caller(bearer_token(&headers).as_deref()).await;
             state.bridge.hold_create(&id.principal_key(), cmd).await;
@@ -1831,10 +1838,30 @@ fn not_held(resp: (StatusCode, String)) -> (StatusCode, String) {
 /// Gate a CREATE action (split / new tab / window / web-pane / sticky) on the
 /// caller's identity + create grant. System bypasses; anonymous is soft-walled;
 /// a denial reports back; otherwise it raises a create-consent toast and 202s.
+fn toast_purpose_snippet(raw: &str, max_chars: usize) -> String {
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() <= max_chars {
+        single
+    } else {
+        let mut out: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 async fn enforce_create(
     state: &AppState,
     headers: &HeaderMap,
     action: &str,
+) -> Result<(), (StatusCode, String)> {
+    enforce_create_with_purpose(state, headers, action, "").await
+}
+
+async fn enforce_create_with_purpose(
+    state: &AppState,
+    headers: &HeaderMap,
+    action: &str,
+    purpose: &str,
 ) -> Result<(), (StatusCode, String)> {
     use identity::CallerIdentity;
     use perms::AuthDecision;
@@ -1876,7 +1903,7 @@ async fn enforce_create(
                     let fresh = state
                         .bridge
                         .perms()
-                        .create_request(&label, &requester_pane, &focus, action, "")
+                        .create_request(&label, &requester_pane, &focus, action, purpose)
                         .await;
                     let requester_name = requester_display_name(&state, &id)
                         .await
@@ -1899,6 +1926,7 @@ async fn enforce_create(
                     "requester": req.requester,
                     "requesterName": requester_name,
                     "action": req.action,
+                    "purpose": req.purpose,
                 }))
                 .await;
             // Wait for the human's decision so the create COMPLETES on approval
@@ -1964,6 +1992,15 @@ async fn enforce_capability(
     headers: &HeaderMap,
     cap: &str,
 ) -> Result<(), (StatusCode, String)> {
+    enforce_capability_with_purpose(state, headers, cap, "").await
+}
+
+async fn enforce_capability_with_purpose(
+    state: &AppState,
+    headers: &HeaderMap,
+    cap: &str,
+    purpose: &str,
+) -> Result<(), (StatusCode, String)> {
     use identity::CallerIdentity;
     use perms::AuthDecision;
     let id = state.bridge.resolve_caller(bearer_token(headers).as_deref()).await;
@@ -1997,7 +2034,7 @@ async fn enforce_capability(
                 let req = state
                     .bridge
                     .perms()
-                    .create_request(&label, &requester_pane, &focus, &format!("cap:{cap}"), "")
+                    .create_request(&label, &requester_pane, &focus, &format!("cap:{cap}"), purpose)
                     .await;
                 let requester_name = requester_display_name(&state, &id)
                     .await
@@ -2010,7 +2047,7 @@ async fn enforce_capability(
                     .bridge
                     .notify(serde_json::json!({
                         "type": "AgentToast", "id": req.id, "requester": req.requester,
-                        "requesterName": requester_name, "action": req.action,
+                        "requesterName": requester_name, "action": req.action, "purpose": req.purpose,
                     }))
                     .await;
             }
@@ -3557,7 +3594,8 @@ async fn post_open_web_pane(
     }
     let cmd = serde_json::json!({"type": "OpenWebPane", "url": url});
     // Held like a split: approving the prompt opens the pane.
-    if let Err(resp) = enforce_create(&state, &headers, "create_web").await {
+    let web_purpose = format!("Opening {}", toast_purpose_snippet(&url, 120));
+    if let Err(resp) = enforce_create_with_purpose(&state, &headers, "create_web", &web_purpose).await {
         if resp.0 == StatusCode::ACCEPTED {
             let caller = state.bridge.resolve_caller(bearer_token(&headers).as_deref()).await;
             state.bridge.hold_create(&caller.principal_key(), cmd).await;
@@ -3821,11 +3859,12 @@ async fn post_render(
                 .map(|f| f.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Rendered document".into())
         });
+    let render_purpose = format!("Rendering \"{}\" in a web pane", toast_purpose_snippet(&title, 90));
     let id = state.render.insert(render::RenderDoc { title, source }).await;
     let port = std::env::var("HYPERIA_PORT").unwrap_or_else(|_| "9800".into());
     let url = format!("http://localhost:{port}/render/{id}");
     let cmd = serde_json::json!({"type": "OpenWebPane", "url": url});
-    if let Err(resp) = enforce_create(&state, &headers, "create_web").await {
+    if let Err(resp) = enforce_create_with_purpose(&state, &headers, "create_web", &render_purpose).await {
         if resp.0 == StatusCode::ACCEPTED {
             let caller = state.bridge.resolve_caller(bearer_token(&headers).as_deref()).await;
             state.bridge.hold_create(&caller.principal_key(), cmd).await;
@@ -3864,7 +3903,7 @@ async fn post_web_pane_reload(
     headers: HeaderMap,
     Query(addr): Query<PaneAddress>,
 ) -> (StatusCode, String) {
-    if let Err(resp) = enforce_capability(&state, &headers, "web_nav").await {
+    if let Err(resp) = enforce_capability_with_purpose(&state, &headers, "web_nav", "Reloading a web pane").await {
         return resp;
     }
     let uid = match state
@@ -3887,7 +3926,7 @@ async fn post_web_pane_content(
     headers: HeaderMap,
     Query(addr): Query<PaneAddress>,
 ) -> (StatusCode, String) {
-    if let Err(resp) = enforce_capability(&state, &headers, "web_nav").await {
+    if let Err(resp) = enforce_capability_with_purpose(&state, &headers, "web_nav", "Reading rendered page markdown from a web pane").await {
         return resp;
     }
     let uid = match state
@@ -3928,7 +3967,7 @@ async fn post_web_pane_click(
     Query(addr): Query<PaneAddress>,
     body: String,
 ) -> (StatusCode, String) {
-    if let Err(resp) = enforce_capability(&state, &headers, "web_nav").await {
+    if let Err(resp) = enforce_capability_with_purpose(&state, &headers, "web_nav", "Clicking an element inside a web pane").await {
         return resp;
     }
     let parsed = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
@@ -3967,7 +4006,7 @@ async fn post_web_pane_eval(
     body: String,
 ) -> (StatusCode, String) {
     // Arbitrary JS in a webview — gate on "web_eval".
-    if let Err(resp) = enforce_capability(&state, &headers, "web_eval").await {
+    if let Err(resp) = enforce_capability_with_purpose(&state, &headers, "web_eval", "Evaluating JavaScript inside a web pane").await {
         return resp;
     }
     let parsed = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
@@ -3996,7 +4035,7 @@ async fn post_web_pane_mouse(
     Query(addr): Query<PaneAddress>,
     body: String,
 ) -> (StatusCode, String) {
-    if let Err(resp) = enforce_capability(&state, &headers, "web_nav").await {
+    if let Err(resp) = enforce_capability_with_purpose(&state, &headers, "web_nav", "Moving or clicking the mouse in a web pane").await {
         return resp;
     }
     let parsed = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
@@ -4222,7 +4261,7 @@ async fn post_note_create(
     headers: HeaderMap,
     body: String,
 ) -> (StatusCode, String) {
-    if let Err(resp) = enforce_create(&state, &headers, "create_sticky").await {
+    if let Err(resp) = enforce_create_with_purpose(&state, &headers, "create_sticky", "Creating a floating sticky note").await {
         return not_held(resp);
     }
     use identity::CallerIdentity;
@@ -4682,7 +4721,11 @@ async fn post_edit_apply(
     use aegis_edit::{Document, TextEdit};
     // Editing files on disk is one of the most powerful things an agent can do
     // — gate it on the "files" capability.
-    if let Err(resp) = enforce_capability(&state, &headers, "files").await {
+    let edit_purpose = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["path"].as_str().map(|p| format!("Editing {}", toast_purpose_snippet(p, 110))))
+        .unwrap_or_else(|| "Editing a file on disk".to_string());
+    if let Err(resp) = enforce_capability_with_purpose(&state, &headers, "files", &edit_purpose).await {
         return resp;
     }
     let err = |code: StatusCode, msg: String| (code, serde_json::json!({"ok": false, "error": msg}).to_string());

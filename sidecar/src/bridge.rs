@@ -2269,6 +2269,11 @@ impl Bridge {
                 };
                 if pid_replaced {
                     self.inner.replaced_incarnations.lock().await.insert(uid.clone());
+                    // A new PTY process replaced this pane incarnation: revoke
+                    // any pane-owned MCP sessions from the previous process.
+                    if let Err(e) = self.inner.identity.sessions.revoke_pane(&uid) {
+                        tracing::warn!("Failed to revoke replaced pane MCP sessions for {uid}: {e}");
+                    }
                 } else {
                     self.inner.replaced_incarnations.lock().await.remove(&uid);
                 }
@@ -2514,6 +2519,16 @@ impl Bridge {
                             "targetPane": req.target_pane, "decision": "cancelled",
                         })).await;
                     });
+                }
+                // Revoke any pane-owned MCP sessions and drop stale agent↔pane
+                // bindings so a closed pane never lingers or crosses identities.
+                if let Err(e) = self.inner.identity.sessions.revoke_pane(uid) {
+                    tracing::warn!("Failed to revoke MCP sessions for closed pane {uid}: {e}");
+                }
+                if let Ok(mail) = crate::messaging::context() {
+                    if let Err(e) = mail.bindings.unbind_pane(uid) {
+                        tracing::warn!("Failed to unbind closed pane {uid}: {e}");
+                    }
                 }
                 // Drop a pending "you've got mail" notice for the closed pane
                 // (it will never go idle again). The mail itself stays on the bus.
