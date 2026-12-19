@@ -36,8 +36,9 @@ import {renderScrollbackPng} from '../utils/scrollback-shot';
 import {countPathHorizontalStacks} from '../utils/term-groups';
 
 import FindBar from './find-bar';
-import {NewPanePicker, pickerShellProfiles} from './new-pane-picker';
+import {pickerShellProfiles} from './new-pane-picker';
 import {PaneBand} from './pane-band';
+import {PickerTuiHost} from './picker-tui-host';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const path = require('path');
@@ -319,6 +320,53 @@ export default class Term extends React.PureComponent<
   navigatorFitFrame: number | null = null;
   findInputRef = React.createRef<HTMLInputElement>();
   termOuterRef = React.createRef<HTMLDivElement>();
+  pickerTui: PickerTuiHost | null = null;
+
+  private attachPickerTui = () => {
+    if (this.pickerTui || !this.term) return;
+    this.pickerTui = new PickerTuiHost(this.term, {
+      getProfiles: () => (this.props as any).profiles || [],
+      getDefaultProfile: () => (this.props as any).defaultProfile || undefined,
+      launchProfile: (profile: string) => {
+        rpc.emit('new', {
+          isNewGroup: false,
+          cwd: (this.props as any).sessionCwd || (this.props as any).cwd,
+          activeUid: this.props.uid,
+          profile,
+          groupUid: (this.props as any).groupUid
+        });
+      },
+      submitUrl: (url: string) => this.submitUrl(url),
+      openUrlInPane: (url: string) => {
+        const groupUid = (this.props as any).groupUid;
+        const setWebPaneUrl = (this.props as any).setWebPaneUrl;
+        if (!setWebPaneUrl || !groupUid) return;
+        rpc.emit('exit', {uid: this.props.uid});
+        setWebPaneUrl(groupUid, url);
+      },
+      openCustomModal: (kind: 'shell' | 'agent') => {
+        this.setState({
+          isCustomModalOpen: true,
+          customKind: kind,
+          editingOriginalName: undefined,
+          profileName: '',
+          shellPath: '',
+          shellArgs: '',
+          baseShell: kind === 'shell' ? this.defaultBaseShellPath() : '',
+          command: '',
+          envVars: [],
+          newEnvKey: '',
+          newEnvVal: ''
+        });
+      }
+    });
+  };
+
+  private detachPickerTui = () => {
+    if (!this.pickerTui) return;
+    this.pickerTui.dispose();
+    this.pickerTui = null;
+  };
 
   // ── Drag-and-drop file copy ──────────────────────────────────────────────
   // Drop a file (or folder) from Explorer / Finder onto an IDLE shell pane and
@@ -1108,17 +1156,11 @@ export default class Term extends React.PureComponent<
 
     this.fitAddon.fit();
 
-    // A picker pane has no real terminal to type into. Focusing its (hidden)
-    // xterm <textarea> would make document.activeElement a TEXTAREA, which the
-    // picker's W/S/A window-hotkey handler reads as "the user is typing in a
-    // field" and ignores — that's the bug where the shortcut letters do nothing
-    // until you click the pane. Let the picker own focus itself (NewPanePicker
-    // focuses its own root on mount).
-    if (
-      this.props.isTermActive &&
-      (this.props as any).sessionProfile !== 'picker' &&
-      canAutoFocusTermNow(this.props.uid)
-    ) {
+    if ((this.props as any).sessionProfile === 'picker') {
+      this.attachPickerTui();
+    }
+
+    if (this.props.isTermActive && canAutoFocusTermNow(this.props.uid)) {
       this.term.focus();
     }
 
@@ -1139,6 +1181,10 @@ export default class Term extends React.PureComponent<
 
     this.disposableListeners.push(
       this.term.onData((data) => {
+        if (this.pickerTui) {
+          this.pickerTui.handleData(data);
+          return;
+        }
         if (this.props.onData) {
           if (this.props.disableMouseReporting && (data.startsWith('\x1b[M') || data.startsWith('\x1b[<'))) {
             return;
@@ -1163,12 +1209,19 @@ export default class Term extends React.PureComponent<
     if (props.onResize) {
       this.disposableListeners.push(
         this.term.onResize(({cols, rows}) => {
+          this.pickerTui?.handleResize();
           props.onResize(cols, rows);
         })
       );
 
       // the row and col of init session is null, so reize the node-pty
       props.onResize(this.term.cols, this.term.rows);
+    } else {
+      this.disposableListeners.push(
+        this.term.onResize(() => {
+          this.pickerTui?.handleResize();
+        })
+      );
     }
 
     if (props.onCursorMove) {
@@ -2966,6 +3019,21 @@ export default class Term extends React.PureComponent<
       this.focus();
     }
 
+    const wasPicker = (prevProps as any).sessionProfile === 'picker';
+    const isNowPicker = (this.props as any).sessionProfile === 'picker';
+    if (!wasPicker && isNowPicker) {
+      this.attachPickerTui();
+    } else if (wasPicker && !isNowPicker) {
+      this.detachPickerTui();
+    } else if (
+      isNowPicker &&
+      this.pickerTui &&
+      ((prevProps as any).profiles !== (this.props as any).profiles ||
+        (prevProps as any).defaultProfile !== (this.props as any).defaultProfile)
+    ) {
+      this.pickerTui.syncDefaults();
+    }
+
     if (!prevProps.cleared && this.props.cleared) {
       this.clear();
     }
@@ -3030,6 +3098,7 @@ export default class Term extends React.PureComponent<
   };
 
   componentWillUnmount() {
+    this.detachPickerTui();
     (this.checkActiveProgram as any).cancel();
     activeTerminals.delete(this.props.uid);
     rpc.removeListener('picker-zoom-in', this.handlePickerZoomIn);
@@ -3670,56 +3739,11 @@ export default class Term extends React.PureComponent<
             {this.renderNavigatorFooter()}
           </div>
         )}
-        {isPicker ? (
-          <NewPanePicker
-            profiles={(this.props as any).profiles}
-            defaultProfile={(this.props as any).defaultProfile}
-            groupUid={(this.props as any).groupUid}
-            uid={(this.props as any).uid}
-            sessionCwd={(this.props as any).sessionCwd}
-            cwd={(this.props as any).cwd}
-            setWebPaneUrl={(this.props as any).setWebPaneUrl}
-            urlInput={this.state.urlInput}
-            urlError={this.state.urlError}
-            pickerZoom={this.state.pickerZoom}
-            isGlimmerActive={this.state.isGlimmerActive}
-            // W/S/A quick keys only for the active pane, and not while the
-            // custom-profile modal covers the picker.
-            hotkeysEnabled={this.props.isTermActive && !this.state.isCustomModalOpen}
-            // A picker pane has no xterm to focus, so clicking it can't activate
-            // the pane like a shell does — wire the click straight to onActive so
-            // a second picker's hotkeys come alive when you click into it.
-            onActivate={() => this.props.onActive?.()}
-            onUrlChange={(v) => this.setState({urlInput: v, urlError: ''})}
-            onSubmitUrl={(url) => this.submitUrl(url)}
-            onTriggerGlimmer={() => this.triggerPickerGlimmer()}
-            onOpenCustomModal={(kind) =>
-              this.setState({
-                isCustomModalOpen: true,
-                customKind: kind,
-                // Fresh, blank form — never inherit a previous edit's values.
-                editingOriginalName: undefined,
-                profileName: '',
-                shellPath: '',
-                shellArgs: '',
-                // New shells default to base-shell mode (PowerShell) — the natural
-                // way to run a command like ssh. Agents stay direct.
-                baseShell: kind === 'shell' ? this.defaultBaseShellPath() : '',
-                command: '',
-                envVars: [],
-                newEnvKey: '',
-                newEnvVal: ''
-              })
-            }
-            onEditProfile={(kind, p) => this.openEditProfile(kind, p)}
-          />
-        ) : (
-          <div
-            ref={this.onTermWrapperRef}
-            className={'term_fit term_wrapper hy-term-canvas ' + (this.state.isDirNavigatorOpen ? 'term_dimmed' : '')}
-            style={{'--hy-term-bg': (this.props as any).backgroundColor} as React.CSSProperties}
-          />
-        )}
+        <div
+          ref={this.onTermWrapperRef}
+          className={'term_fit term_wrapper hy-term-canvas ' + (this.state.isDirNavigatorOpen ? 'term_dimmed' : '')}
+          style={{'--hy-term-bg': (this.props as any).backgroundColor} as React.CSSProperties}
+        />
 
         {this.state.isCustomModalOpen && (
           <div

@@ -1,0 +1,393 @@
+import type {Terminal} from '@xterm/xterm';
+
+import {controller} from '../../cli/tui/controller.mjs';
+import {createRenderer, hitTest} from '../../cli/tui/screen.mjs';
+import {decodeVtInput} from '../../cli/tui/vt-input.mjs';
+import rpc from '../rpc';
+import {profileFitsPlatform as fitsPlatform} from '../utils/native-shell';
+import {LS_LAST_SHELL, reportLastUsedShell, resolvePickerShell} from '../utils/picker-shell';
+
+import {pickerShellProfiles} from './new-pane-picker';
+
+type TuiController = ReturnType<typeof controller>;
+type TuiRenderer = ReturnType<typeof createRenderer>;
+
+// Shared-engine Electron host for the Hyperia Picker + Ghost TUI.
+// Drives cli/tui/screen.mjs + cli/tui/controller.mjs directly into xterm.js
+// (term.write / term.onData / term.onResize) with NO PTY and NO HTML form.
+
+const isWindows =
+  (typeof navigator !== 'undefined' && ['Windows', 'Win16', 'Win32', 'WinCE'].includes(navigator.platform)) ||
+  process.platform === 'win32';
+
+const AGENT_NAMES = new Set([
+  'claude code',
+  'nemesis8',
+  'nemesis8 danger',
+  'antigravity',
+  'codex',
+  'opencode',
+  'grok',
+  'hermes',
+  'pi'
+]);
+
+const LS_DEFAULT_AGENT = 'hyperia.picker.defaultAgent';
+const LS_DEFAULT_SESSION = 'hyperia.picker.defaultSession';
+const LS_GHOST_MOTION = 'hyperia.picker.ghostMotion';
+const PUBLISHED_VERSION_URL = 'https://deepbluedynamics.com/api/hyperia/version';
+
+const ADD_SHELL_LABEL = '+ add a shell';
+const ADD_AGENT_LABEL = '+ add an agent';
+
+const readStore = (key: string): string | undefined => {
+  try {
+    return window.localStorage.getItem(key) || undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const writeStore = (key: string, value: string) => {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    /* storage unavailable */
+  }
+};
+
+const readStoredMotion = (): boolean => {
+  const saved = readStore(LS_GHOST_MOTION);
+  if (saved === '0' || saved === 'false') return false;
+  if (saved === '1' || saved === 'true') return true;
+  try {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return false;
+  } catch {
+    /* matchMedia unavailable */
+  }
+  return true;
+};
+
+const readWebHistory = (): string[] => {
+  try {
+    const raw = window.localStorage.getItem('web_pane_history');
+    if (!raw) return ['https://deepbluedynamics.com/hyperia'];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return ['https://deepbluedynamics.com/hyperia'];
+    const urls: string[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      const val = typeof item?.value === 'string' ? item.value.trim() : '';
+      if (!val || !/^https?:\/\//i.test(val)) continue;
+      const clean = val.split('?')[0].split('#')[0];
+      const key = clean.toLowerCase().replace(/\/+$/, '');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      urls.push(clean);
+      if (urls.length >= 16) break;
+    }
+    return urls.length > 0 ? urls : ['https://deepbluedynamics.com/hyperia'];
+  } catch {
+    return ['https://deepbluedynamics.com/hyperia'];
+  }
+};
+
+const normalizeVersion = (v?: string): string => (v || '').trim().replace(/^v/i, '');
+
+const compareSemver = (running: string, latest: string): number => {
+  const a = running.split('.').map((n) => parseInt(n, 10) || 0);
+  const b = latest.split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    const diff = (b[i] || 0) - (a[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+};
+
+export interface PickerTuiHostCallbacks {
+  getProfiles: () => any[];
+  getDefaultProfile: () => string | undefined;
+  launchProfile: (profile: string) => void;
+  submitUrl: (url: string) => void;
+  openUrlInPane: (url: string) => void;
+  openCustomModal: (kind: 'shell' | 'agent') => void;
+}
+
+export class PickerTuiHost {
+  private term: Terminal;
+  private cb: PickerTuiHostCallbacks;
+  private renderer: TuiRenderer;
+  private app: TuiController;
+  private tick: ReturnType<typeof setInterval> | null = null;
+  private dirty = true;
+  private disposed = false;
+  private elapsed = 0;
+  private prevMs = performance.now();
+  private savedWorkspaces: Array<{name: string; updatedAt?: string}> = [];
+  private onWsList: (payload: {rows?: Array<{name: string; updatedAt?: string}>}) => void;
+
+  constructor(term: Terminal, cb: PickerTuiHostCallbacks) {
+    this.term = term;
+    this.cb = cb;
+    this.renderer = createRenderer();
+
+    const origin = () => `http://localhost:${process.env.HYPERIA_PORT || '9800'}`;
+    const defaults = this.computeDefaults();
+
+    this.app = controller({
+      live: true,
+      motion: readStoredMotion(),
+      sidecarOrigin: origin(),
+      initialState: {
+        shell: defaults.shell,
+        agent: defaults.agent,
+        restore: defaults.restore,
+        restoreTitle: 'Saved Tabs'
+      },
+      options: (mode: string) => this.loadOptions(mode),
+      open: (mode: string, value: string) => this.handleOpen(mode, value),
+      onChange: () => {
+        this.dirty = true;
+      }
+    } as any);
+
+    this.onWsList = ({rows}) => {
+      this.savedWorkspaces = Array.isArray(rows) ? rows : [];
+      this.syncDefaults();
+    };
+    rpc.on('tab workspaces list', this.onWsList);
+    try {
+      rpc.emit('list tab workspaces');
+    } catch {
+      /* rpc not ready yet */
+    }
+
+    // Initialize clean xterm canvas: hide hardware cursor, enable bracketed paste & SGR mouse.
+    this.term.write('\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[0m\x1b[2J\x1b[H');
+    this.paint();
+    this.tick = setInterval(() => this.paint(), 55);
+    void this.app.connect();
+  }
+
+  private shellNames(): string[] {
+    return pickerShellProfiles(this.cb.getProfiles() || []).map((p: any) => String(p.name));
+  }
+
+  private agentNames(): string[] {
+    const profiles = (this.cb.getProfiles() || []).filter((p: any) => fitsPlatform(p, isWindows));
+    const names: string[] = [];
+    for (const p of profiles) {
+      const n = String(p?.name || '').trim();
+      if (!n) continue;
+      if (p.kind === 'agent' || AGENT_NAMES.has(n.toLowerCase())) {
+        if (!names.includes(n)) names.push(n);
+      }
+    }
+    if (!names.includes('Hyperia')) names.push('Hyperia');
+    return names;
+  }
+
+  private computeDefaults(): {shell: string; agent: string; restore: string} {
+    const shells = this.shellNames();
+    const shell =
+      resolvePickerShell(shells, readStore(LS_LAST_SHELL), this.cb.getDefaultProfile() || undefined) ||
+      shells[0] ||
+      'Choose shell…';
+
+    const agents = this.agentNames();
+    const lastAgent = readStore(LS_DEFAULT_AGENT);
+    const agent = (lastAgent && agents.includes(lastAgent) ? lastAgent : agents[0]) || 'Hyperia';
+
+    const lastSession = readStore(LS_DEFAULT_SESSION);
+    const savedNames = this.savedWorkspaces.map((w) => w.name);
+    const restore = (lastSession && savedNames.includes(lastSession) ? lastSession : savedNames[0]) || 'No saved tabs';
+
+    return {shell, agent, restore};
+  }
+
+  syncDefaults() {
+    if (this.disposed) return;
+    const d = this.computeDefaults();
+    this.app.setDefaults({
+      shell: d.shell,
+      agent: d.agent,
+      restore: d.restore,
+      restoreTitle: 'Saved Tabs'
+    });
+  }
+
+  private loadOptions(mode: string): Promise<string[]> {
+    if (mode === 'web') return Promise.resolve(readWebHistory());
+    if (mode === 'shell') {
+      const shells = this.shellNames();
+      return Promise.resolve([...shells, ADD_SHELL_LABEL]);
+    }
+    if (mode === 'agent') {
+      const agents = this.agentNames();
+      return Promise.resolve([...agents, ADD_AGENT_LABEL]);
+    }
+    if (mode === 'restore') {
+      return Promise.resolve(this.savedWorkspaces.map((w) => w.name).filter(Boolean));
+    }
+    return Promise.resolve([]);
+  }
+
+  private async handleOpen(mode: string, value: string): Promise<string | null> {
+    const origin = `http://localhost:${process.env.HYPERIA_PORT || '9800'}`;
+    if (mode === 'dashboard') {
+      this.cb.openUrlInPane(`${origin}/dashboard`);
+      return null;
+    }
+    if (mode === 'configure') {
+      this.cb.openUrlInPane(`${origin}/agent/config`);
+      return null;
+    }
+    if (mode === 'update') {
+      return this.checkVersion(origin);
+    }
+    if (mode === 'web') {
+      const target = value.trim();
+      if (!target) {
+        this.cb.openUrlInPane(`${origin}/guide`);
+        return null;
+      }
+      this.cb.submitUrl(target);
+      return null;
+    }
+    if (mode === 'shell') {
+      if (value === ADD_SHELL_LABEL) {
+        this.cb.openCustomModal('shell');
+        return null;
+      }
+      writeStore(LS_LAST_SHELL, value);
+      reportLastUsedShell(value);
+      this.cb.launchProfile(value);
+      return null;
+    }
+    if (mode === 'agent') {
+      if (value === ADD_AGENT_LABEL) {
+        this.cb.openCustomModal('agent');
+        return null;
+      }
+      if (value.toLowerCase() === 'hyperia') {
+        writeStore(LS_DEFAULT_AGENT, 'Hyperia');
+        void this.app.activate('chat');
+        return null;
+      }
+      writeStore(LS_DEFAULT_AGENT, value);
+      this.cb.launchProfile(value);
+      return null;
+    }
+    if (mode === 'restore') {
+      if (!value || value === 'No saved tabs') {
+        throw new Error('No saved tabs available to restore.');
+      }
+      writeStore(LS_DEFAULT_SESSION, value);
+      rpc.emit('restore tab workspace', {name: value});
+      return `Restored ${value}.`;
+    }
+    return null;
+  }
+
+  private async checkVersion(origin: string): Promise<string> {
+    const [statusRes, pubRes] = await Promise.all([
+      fetch(`${origin}/api/status`, {cache: 'no-store'}),
+      fetch(PUBLISHED_VERSION_URL, {cache: 'no-store', credentials: 'omit'})
+    ]);
+    if (!statusRes.ok) throw new Error(`Hyperia status returned HTTP ${statusRes.status}.`);
+    if (!pubRes.ok) throw new Error(`Release service returned HTTP ${pubRes.status}.`);
+    const statusJson = await statusRes.json();
+    const running = normalizeVersion(statusJson?.version);
+    const pubText = (await pubRes.text()).trim();
+    let latestRaw = pubText;
+    try {
+      const pubJson = JSON.parse(pubText);
+      if (pubJson && typeof pubJson === 'object') {
+        latestRaw = String(pubJson.version || pubJson.tag_name || '');
+      }
+    } catch {
+      /* plain text */
+    }
+    const latest = normalizeVersion(latestRaw);
+    if (!/^\d+\.\d+(\.\d+)?$/.test(running) || !/^\d+\.\d+(\.\d+)?$/.test(latest)) {
+      throw new Error('Invalid version format.');
+    }
+    const delta = compareSemver(running, latest);
+    if (delta === 0) return `Hyperia v${running} is up to date.`;
+    if (delta < 0) return `Hyperia v${running} is ahead of published v${latest}.`;
+    const cmd = isWindows
+      ? 'irm https://deepbluedynamics.com/hyperia/install.ps1 | iex'
+      : 'curl -fsSL https://deepbluedynamics.com/hyperia/install.sh | sh';
+    return `Hyperia v${running} installed · v${latest} available. Update in a shell: ${cmd}`;
+  }
+
+  handleData(chunk: string) {
+    if (this.disposed) return;
+    const events = decodeVtInput(chunk);
+    const cols = Math.max(1, this.term.cols || 80);
+    const rows = Math.max(1, this.term.rows || 24);
+    const page = Math.max(1, rows - 9);
+    const prevMotion = this.app.state.motion;
+
+    for (const ev of events) {
+      if (ev.type === 'mouse') {
+        if (ev.press && ev.button === 0 && ev.x > 0 && ev.y > 0) {
+          const hit = hitTest(this.app.state, cols, rows, ev.x - 1, ev.y - 1);
+          if (hit) void this.app.activate(hit);
+        } else if (ev.press && (ev.button === 64 || ev.button === 65)) {
+          void this.app.key('', {name: ev.button === 64 ? 'pageup' : 'pagedown'}, 3);
+        }
+      } else {
+        const key = (ev.key || {}) as {name?: string; ctrl?: boolean; meta?: boolean};
+        if (key.ctrl && key.name === 'c' && this.app.state.busy) {
+          void this.app.stop();
+        } else {
+          void this.app.key(ev.ch || '', key, page);
+        }
+      }
+    }
+
+    if (this.app.state.motion !== prevMotion) {
+      writeStore(LS_GHOST_MOTION, this.app.state.motion ? '1' : '0');
+    }
+    this.dirty = true;
+    this.paint();
+  }
+
+  handleResize() {
+    if (this.disposed) return;
+    this.renderer.reset();
+    this.dirty = true;
+    this.paint();
+  }
+
+  private paint() {
+    if (this.disposed) return;
+    const now = performance.now();
+    if (this.app.state.motion) this.elapsed += (now - this.prevMs) / 1000;
+    this.prevMs = now;
+    if (!this.dirty && !this.app.state.motion && !this.app.state.busy) return;
+    const cols = this.term.cols || 0;
+    const rows = this.term.rows || 0;
+    if (cols < 1 || rows < 1) return;
+    this.dirty = false;
+    const frame = this.renderer.render(this.app.state, cols, rows, this.elapsed);
+    if (frame) this.term.write(frame);
+  }
+
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.tick) {
+      clearInterval(this.tick);
+      this.tick = null;
+    }
+    rpc.removeListener('tab workspaces list', this.onWsList);
+    void this.app.stop();
+    try {
+      this.term.write('\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[0m\x1b[2J\x1b[H');
+    } catch {
+      /* terminal already disposed */
+    }
+  }
+}

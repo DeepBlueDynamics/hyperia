@@ -185,12 +185,12 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		const hasSpace = w >= 46
 		const labelWidth = hasSpace ? 14 : 0
 		const fieldStart = start + labelWidth
-		const names = ['URL or history', s.shell || (s.live ? 'Choose shell…' : 'PowerShell 7'), s.agent || (s.live ? 'Choose agent…' : 'Claude Code'), s.live ? 'Restore in new windows' : 'chonk.cpp']
+		const names = ['URL or history', s.shell || (s.live ? 'Choose shell…' : 'PowerShell 7'), s.agent || (s.live ? 'Choose agent…' : 'Claude Code'), s.restore || (s.live ? 'Restore in new windows' : 'chonk.cpp')]
 		if (w > 57) names[0] = 'Browse history or type a URL'
-		if (s.live) names[0] = 'Enter URL or browse recent'
+		if (s.live && !s.restoreTitle) names[0] = 'Enter URL or browse recent'
 		for (let j = 0; j < 4; j++) {
 			const active = selected === j, key = 'WSAR'[j]
-			const title = j === 3 && s.live ? 'Workspaces' : titles[j]
+			const title = j === 3 && s.live && !s.restoreTitle ? 'Workspaces' : (j === 3 && s.restoreTitle ? s.restoreTitle : titles[j])
 			const fg = [C.blue, C.mint, C.gold, C.purple][j]
 			const x = fieldStart, end = start + bodyWidth, bg = active ? '12332f' : C.field
 			if (hasSpace) put(start, y, title, active ? C.mint : C.dim)
@@ -318,30 +318,37 @@ function rgb(c) {
 	if (colors.size < 5000) colors.set(c, result)
 	return result
 }
-let previous = []
-export function resetFrame() { previous = [] }
-export function render(s, cols, rows, t = 0) {
-	const {grid} = frame(s, cols, rows, t)
-	const full = previous.length !== grid.length || previous[0]?.length !== grid[0]?.length
-	let out = full ? '\x1b[0m\x1b[2J' : ''
-	for (let j = 0; j < grid.length; j++) {
-		const row = grid[j], old = previous[j]
-		let fg, bg, em, x = 0
-		for (let i = 0; i < row.length; i++) {
-			const cur = row[i], prev = old?.[i]
-			if (!cur && (full || !prev)) continue
-			if (cur && prev && !full && cur[0] === prev[0] && cur[1] === prev[1] && cur[2] === prev[2] && cur[3] === prev[3]) continue
-			const [char, c, b, bold] = cur || [' ']
-			if (!char) continue
-			if (!x || x !== i + 1) out += '\x1b[' + (j + 1) + ';' + (i + 1) + 'H'
-			if (!x || fg !== c || bg !== b || em !== bold) {
-				out += '\x1b[' + (bold ? '1' : '22') + ';' + (c ? '38;2;' + rgb(c) : '39') + ';' + (b ? '48;2;' + rgb(b) : '49') + 'm'
-				fg = c; bg = b; em = bold
+export function createRenderer() {
+	let previous = []
+	return {
+		reset() { previous = [] },
+		render(s, cols, rows, t = 0) {
+			const {grid} = frame(s, cols, rows, t)
+			const full = previous.length !== grid.length || previous[0]?.length !== grid[0]?.length
+			let out = full ? '\x1b[0m\x1b[2J' : ''
+			for (let j = 0; j < grid.length; j++) {
+				const row = grid[j], old = previous[j]
+				let fg, bg, em, x = 0
+				for (let i = 0; i < row.length; i++) {
+					const cur = row[i], prev = old?.[i]
+					if (!cur && (full || !prev)) continue
+					if (cur && prev && !full && cur[0] === prev[0] && cur[1] === prev[1] && cur[2] === prev[2] && cur[3] === prev[3]) continue
+					const [char, c, b, bold] = cur || [' ']
+					if (!char) continue
+					if (!x || x !== i + 1) out += '\x1b[' + (j + 1) + ';' + (i + 1) + 'H'
+					if (!x || fg !== c || bg !== b || em !== bold) {
+						out += '\x1b[' + (bold ? '1' : '22') + ';' + (c ? '38;2;' + rgb(c) : '39') + ';' + (b ? '48;2;' + rgb(b) : '49') + 'm'
+						fg = c; bg = b; em = bold
+					}
+					out += char
+					x = i + 2
+				}
 			}
-			out += char
-			x = i + 2
+			previous = grid
+			return out ? out + '\x1b[0m' : ''
 		}
 	}
-	previous = grid
-	return out ? out + '\x1b[0m' : ''
 }
+const defaultRenderer = createRenderer()
+export function resetFrame() { defaultRenderer.reset() }
+export function render(s, cols, rows, t = 0) { return defaultRenderer.render(s, cols, rows, t) }
