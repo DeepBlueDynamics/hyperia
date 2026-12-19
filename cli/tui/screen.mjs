@@ -46,19 +46,6 @@ const ramp = Array.from({length: 48}, (_, i) => {
 	return Array.from({length: 18}, (_, l) => tone(rgb, (l + 1) / 15))
 })
 const masks = [1, 2, 4, 64, 8, 16, 32, 128]
-const pix = [
-	'   11111   ',
-	'  1222221  ',
-	' 122222231 ',
-	'12222222231',
-	'12200220031',
-	'12200220031',
-	'12222222231',
-	'12422222241',
-	'12222223331',
-	'12331333131',
-	' 11   11  1'
-]
 // The water is sampled at 2×4 dots per cell. Color and density vary separately.
 function water(grid, w, y0, y1, t, working, small) {
 	const h = y1 - y0
@@ -94,35 +81,15 @@ function water(grid, w, y0, y1, t, working, small) {
 		const col = ramp[hues[i]][min(17, round(levels[i] * (small ? .56 : working ? 1.12 : 1)))]
 		grid[y0 + floor(i / w)][i % w] = [String.fromCharCode(0x2800 + dots[i]), col]
 	}
-	// A fixed set of stars with asynchronous twinkles, never noisy random redraws.
-	for (let n = 1; n < w * h / 32; n++) {
-		const x = floor((sin(n * 483.72) * .5 + .5) * (w - 1)), y = floor((cos(n * 39.11) * .5 + .5) * (h - 1))
-		if (grid[y0 + y][x]) continue
+}
+// Fixed starfield spanning full height (0..y1) in empty cells, with gentle async twinkle.
+function stars(grid, w, y1, t) {
+	if (y1 < 2 || w < 23) return
+	for (let n = 1; n < w * y1 / 32; n++) {
+		const x = floor((sin(n * 483.72) * .5 + .5) * (w - 1)), y = floor((cos(n * 39.11) * .5 + .5) * (y1 - 1))
+		if (grid[y][x]) continue
 		const f = (1 + sin(n * 313 + t * .93)) * .5
-		grid[y0 + y][x] = [n % 13 === 0 ? '✦' : n % 5 === 0 ? '⋆' : '·', ramp[floor(x * 47 / w)][round(f * 7) + 1]]
-	}
-	if (h < 11 || w < 34 || small) return
-	const x0 = round((w - 11) / 2 + 1.65 * sin(.75 * t))
-	const top = round(max(0, center * 2 - waveHeight * .35 - 11 + 1.25 * sin(t * 1.85)))
-	const blink = t % 5.5 > 3.82 && t % 5.5 < 4.06, ping = (t * 1.6) % 6
-	const inks = ['', '8cffe3', '5bead4', '2aafbf', 'ffc292']
-	for (let x = 0; x < 11; x++) for (let r = floor(top / 2); r <= floor((top + 10) / 2); r++) {
-		const sample = y => {
-			const j = y - top
-			let a = pix[j]?.[x]
-			if (a === '4' && !working) a = '2'
-			if (a === '0' && blink && j === 4) a = '2'
-			if (j === 10 && round(ping) % 2 === 1) a = pix[j]?.[10 - x]
-			if (!a || a === ' ') return null
-			if (a === '0') return C.dark
-			return inks[Number(a)]
-		}
-		const up = sample(2 * r), down = sample(2 * r + 1)
-		if (!up && !down) continue
-		grid[y0 + r][x0 + x] = up && down ? ['▀', up, down] : up ? ['▀', up] : ['▄', down]
-	}
-	for (const [x, r] of [[x0 - 4, floor(top / 2) + 2], [x0 + 13, floor(top / 2)], [x0 + 15, floor(top / 2) + 3]]) {
-		if (x >= 0 && x < w && r < h) grid[y0 + r][x] = [sin(t * 1.3 + x) > .25 ? '✦' : '·', x < x0 ? C.mint : C.purple]
+		grid[y][x] = [n % 13 === 0 ? '✦' : n % 5 === 0 ? '⋆' : '·', ramp[floor(x * 47 / w)][round(f * 7) + 1]]
 	}
 }
 const wrapped = new WeakMap()
@@ -493,7 +460,10 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		})
 		if (scroll && h >= 14) right(0, '↑ ' + scroll + ' lines', C.gold)
 	}
-	if (!layoutOnly && s.motion !== false) water(grid, w, y, bottom, t, working, transcript.length > 0 && bottom - y < 14)
+	if (!layoutOnly && s.motion !== false) {
+		water(grid, w, y, bottom, t, working, transcript.length > 0 && bottom - y < 14)
+		stars(grid, w, bottom, t)
+	}
 	if (shelf >= 4) {
 		const header = shelf === 6 ? base + 1 : base
 		const name = working && w >= 44 ? 'Hyperia · working' : 'Hyperia'

@@ -106,3 +106,12 @@ test('Grouped agent options render metal vs container sections and hit exact opt
 	await a.activate(hitTest(a.state, 86, 36, opt2.x + 2, opt2.y))
 	assert.equal(a.state.input, 'n8: opencode2')
 })
+test('Background renders waves without ghost sprite and stars across full height', () => {
+	const s = controller().state
+	const {grid} = frame(s, 100, 44, 1.5)
+	const fullText = asText(grid)
+	assert.doesNotMatch(fullText, /[▀▄]/, 'ghost half-block sprite should be removed')
+	assert.match(fullText, /[\u2801-\u28ff]/, 'braille waves should still render')
+	const topBand = asText(grid.slice(0, 10))
+	assert.match(topBand, /[·⋆✦]/, 'stars should extend into the top band of the pane')
+})
