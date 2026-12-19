@@ -265,6 +265,131 @@ pub async fn delete_run(State(state): State<AppState>, headers: HeaderMap, Path(
     }
 }
 
+const INFRA_IMAGES: &[&str] = &["base", "core", "runtime", "gateway", "mcp", "builder", "common", "shared", "init"];
+
+/// Extract built Nemesis8 provider names from `docker images --format "{{.Repository}}"` lines.
+/// Recognizes `nemesis8-<provider>` and `nemesis8/<provider>` (including registry prefixes),
+/// excluding base/infra images.
+pub fn parse_docker_n8_providers(stdout: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in stdout.lines() {
+        let repo = raw.trim().to_ascii_lowercase();
+        if repo.is_empty() || repo == "<none>" {
+            continue;
+        }
+        let tail = repo.rsplit('/').next().unwrap_or(&repo);
+        let provider = if let Some(p) = tail.strip_prefix("nemesis8-") {
+            p
+        } else if repo.ends_with(&format!("nemesis8/{tail}")) {
+            tail
+        } else {
+            continue;
+        };
+        if provider.is_empty()
+            || INFRA_IMAGES.contains(&provider)
+            || !safe_id(provider)
+        {
+            continue;
+        }
+        if !out.iter().any(|x| x == provider) {
+            out.push(provider.to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Merge built/available provider names from Nemesis8 gateway `/providers` (if available)
+/// and locally built `nemesis8-*` Docker images. Only keeps entries that are built/installed.
+pub fn extract_built_providers(gateway: Option<&Value>, docker_providers: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |name: &str| {
+        let n = name.trim();
+        if n.is_empty() || !safe_id(n) {
+            return;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+            out.push(n.to_string());
+        }
+    };
+    if let Some(arr) = gateway
+        .and_then(|v| v.get("providers").or(Some(v)))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr {
+            match item {
+                Value::String(name) => push_unique(name),
+                Value::Object(o) => {
+                    let installed = o.get("installed").and_then(|b| b.as_bool());
+                    let built = o.get("built").and_then(|b| b.as_bool());
+                    if installed == Some(false) || built == Some(false) {
+                        continue;
+                    }
+                    if let Some(name) = o.get("name").and_then(|n| n.as_str()) {
+                        push_unique(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for p in docker_providers {
+        push_unique(p);
+    }
+    out.sort_by_key(|a| a.to_ascii_lowercase());
+    out
+}
+
+async fn docker_built_n8_providers() -> Vec<String> {
+    let mut cmd = tokio::process::Command::new("docker");
+    cmd.args(["images", "--format", "{{.Repository}}"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .filter(|o| o.status.success());
+    match out {
+        Some(o) => parse_docker_n8_providers(&String::from_utf8_lossy(&o.stdout)),
+        None => Vec::new(),
+    }
+}
+
+/// GET /api/n8/providers — loopback-only discovery of built Nemesis8 providers
+/// for the Hyperia picker's New Agent menu. Queries the local n8 gateway's
+/// `/providers` (when running) AND locally built `nemesis8-*` Docker images.
+pub async fn get_providers(
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+) -> ApiResult {
+    if !addr.ip().is_loopback() {
+        return err(StatusCode::FORBIDDEN, "n8 provider discovery is local-only.");
+    }
+    let bin = locate_n8();
+    let gw_fut = async {
+        if health().await.is_none() {
+            return None;
+        }
+        match gateway(reqwest::Method::GET, "/providers", None).await {
+            Ok((s, v)) if s.is_success() => Some(v),
+            _ => None,
+        }
+    };
+    let (gw_val, docker_provs) = tokio::join!(gw_fut, docker_built_n8_providers());
+    let providers = extract_built_providers(gw_val.as_ref(), &docker_provs);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "installed": bin.is_some(),
+            "path": bin.map(|b| b.to_string_lossy().to_string()),
+            "providers": providers,
+        })),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +458,31 @@ mod tests {
         assert_eq!(find_n8(path.to_str(), None, &["n8-test-bin"]), Some(dir.join("n8-test-bin")));
         assert_eq!(find_n8(path.to_str(), None, &["absent"]), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn docker_and_gateway_n8_providers_merge_built_only() {
+        let docker_out = "\
+nemesis8-antigravity
+nemesis8-opencode2
+nemesis8-base
+nemesis8/grok
+ghcr.io/deepbluedynamics/nemesis8-codex
+ubuntu
+<none>
+";
+        assert_eq!(
+            parse_docker_n8_providers(docker_out),
+            vec!["antigravity", "codex", "grok", "opencode2"]
+        );
+        let gw = json!({"providers": [
+            {"name": "claude", "installed": true},
+            {"name": "hermes", "installed": false},
+            {"name": "opencode2", "built": true}
+        ]});
+        assert_eq!(
+            extract_built_providers(Some(&gw), &["antigravity".into(), "opencode2".into()]),
+            vec!["antigravity", "claude", "opencode2"]
+        );
     }
 }

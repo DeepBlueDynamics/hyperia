@@ -109,6 +109,7 @@ export interface PickerTuiHostCallbacks {
   getProfiles: () => any[];
   getDefaultProfile: () => string | undefined;
   launchProfile: (profile: string) => void;
+  launchN8Provider: (provider: string, n8Path?: string) => void;
   submitUrl: (url: string) => void;
   openUrlInPane: (url: string) => void;
   openCustomModal: (kind: 'shell' | 'agent') => void;
@@ -125,6 +126,8 @@ export class PickerTuiHost {
   private elapsed = 0;
   private prevMs = performance.now();
   private savedWorkspaces: Array<{name: string; updatedAt?: string}> = [];
+  private n8Providers: string[] = [];
+  private n8Path = '';
   private onWsList: (payload: {rows?: Array<{name: string; updatedAt?: string}>}) => void;
   private downPos: {x: number; y: number} | null = null;
   private boundEl: HTMLElement | null = null;
@@ -245,6 +248,28 @@ export class PickerTuiHost {
     this.paint();
     this.tick = setInterval(() => this.paint(), 55);
     void this.app.connect();
+    void this.refreshN8Providers();
+  }
+
+  private async refreshN8Providers(): Promise<string[]> {
+    const origin = `http://localhost:${process.env.HYPERIA_PORT || '9800'}`;
+    try {
+      const res = await fetch(`${origin}/api/n8/providers`, {signal: AbortSignal.timeout(2500)});
+      if (!res.ok) return this.n8Providers;
+      const data = await res.json();
+      if (this.disposed) return this.n8Providers;
+      const list = Array.isArray(data?.providers)
+        ? data.providers.filter(
+            (p: unknown): p is string => typeof p === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(p)
+          )
+        : [];
+      this.n8Providers = list;
+      this.n8Path = typeof data?.path === 'string' ? data.path.trim() : '';
+      this.syncDefaults();
+    } catch {
+      /* sidecar or n8 unavailable */
+    }
+    return this.n8Providers;
   }
 
   private shellNames(): string[] {
@@ -260,6 +285,10 @@ export class PickerTuiHost {
       if (p.kind === 'agent' || AGENT_NAMES.has(n.toLowerCase())) {
         if (!names.includes(n)) names.push(n);
       }
+    }
+    for (const prov of this.n8Providers) {
+      const label = `n8: ${prov}`;
+      if (!names.includes(label)) names.push(label);
     }
     if (!names.includes('Hyperia')) names.push('Hyperia');
     return names;
@@ -301,8 +330,7 @@ export class PickerTuiHost {
       return Promise.resolve([...shells, ADD_SHELL_LABEL]);
     }
     if (mode === 'agent') {
-      const agents = this.agentNames();
-      return Promise.resolve([...agents, ADD_AGENT_LABEL]);
+      return this.refreshN8Providers().then(() => [...this.agentNames(), ADD_AGENT_LABEL]);
     }
     if (mode === 'restore') {
       return Promise.resolve(this.savedWorkspaces.map((w) => w.name).filter(Boolean));
@@ -350,6 +378,15 @@ export class PickerTuiHost {
       if (value.toLowerCase() === 'hyperia') {
         writeStore(LS_DEFAULT_AGENT, 'Hyperia');
         void this.app.activate('chat');
+        return null;
+      }
+      if (value.startsWith('n8: ')) {
+        const provider = value.slice(4).trim();
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(provider)) {
+          throw new Error('Invalid Nemesis8 provider name.');
+        }
+        writeStore(LS_DEFAULT_AGENT, value);
+        this.cb.launchN8Provider(provider, this.n8Path || undefined);
         return null;
       }
       writeStore(LS_DEFAULT_AGENT, value);
