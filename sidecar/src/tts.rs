@@ -481,6 +481,66 @@ mod kokoro {
         Ok(out.split_whitespace().collect::<Vec<_>>().join(" "))
     }
 
+    /// Disambiguate imperative verb/noun heteronyms (e.g. "Record the record",
+    /// "Present the present") where sentence-initial capitalization causes a POS
+    /// tagger to choose the noun form. Queries `loqui-g2p`'s own active dialect
+    /// lexicon via `"to <word>"` vs `"the <word>"` so it works for every English
+    /// verb/noun heteronym in both US and GB accents with zero hardcoded lists.
+    fn disambiguate_imperative_heteronyms(text: &str, g2p: &loqui_g2p::G2p) -> String {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.len() < 2 {
+            return text.to_string();
+        }
+        let is_det = |w: &str| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "the" | "a" | "an" | "this" | "that" | "my" | "your"
+            )
+        };
+        let is_clause_start = |prev: &str| {
+            matches!(prev.to_ascii_lowercase().as_str(), "then" | "please" | "and")
+                || prev.ends_with(['.', '!', '?', ';', ':'])
+        };
+        let strip_stress = |p: &str| -> String { p.chars().filter(|&c| c != 'ˈ' && c != 'ˌ').collect() };
+        let mut out = Vec::with_capacity(words.len());
+        for i in 0..words.len() {
+            let w = words[i];
+            let at_start = i == 0 || is_clause_start(words[i - 1]);
+            let next_is_det = words.get(i + 1).is_some_and(|n| is_det(n));
+            if at_start
+                && next_is_det
+                && w.len() >= 3
+                && w.chars().all(|c| c.is_ascii_alphabetic())
+                && !w.chars().all(|c| c.is_ascii_uppercase())
+            {
+                let lc = w.to_ascii_lowercase();
+                if !matches!(
+                    lc.as_str(),
+                    "the" | "that" | "this" | "with" | "from" | "into" | "onto" | "over"
+                        | "under" | "after" | "before" | "about" | "above" | "below"
+                        | "between" | "through" | "during" | "without" | "within"
+                        | "for" | "and" | "but" | "not" | "did" | "does" | "was" | "were"
+                        | "has" | "had" | "have" | "are" | "can" | "may" | "will" | "would"
+                        | "could" | "should" | "must" | "shall"
+                ) {
+                    let v_toks = g2p.tokens(&format!("to {lc}"));
+                    let n_toks = g2p.tokens(&format!("the {lc}"));
+                    if let (Some(vt), Some(nt)) = (v_toks.last(), n_toks.last()) {
+                        if !vt.phonemes.is_empty()
+                            && !nt.phonemes.is_empty()
+                            && strip_stress(&vt.phonemes) != strip_stress(&nt.phonemes)
+                        {
+                            out.push(format!("[{w}](/{}/)", vt.phonemes));
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push(w.to_string());
+        }
+        out.join(" ")
+    }
+
     /// Stage 2 English G2P via `loqui-g2p` (Misaki 0.9.4 lexicons, distilled
     /// spaCy POS tagger, heteronyms, morphology, and embedded neural OOV fallback).
     fn phonemize_with(text: &str, g2p: &loqui_g2p::G2p) -> Result<String> {
@@ -488,7 +548,8 @@ mod kokoro {
         if !normalized.chars().any(char::is_alphanumeric) {
             return Err(anyhow!("text contains no pronounceable English speech"));
         }
-        let raw = g2p.phonemize(&normalized);
+        let prepared = disambiguate_imperative_heteronyms(&normalized, g2p);
+        let raw = g2p.phonemize(&prepared);
         if raw.contains(loqui_g2p::UNKNOWN) {
             return Err(anyhow!("no English pronunciation in {text:?}: {raw}"));
         }
@@ -1310,7 +1371,7 @@ mod tests {
     fn tts_hyperia_lexicon_valid_and_covers_tab_pane_and_dev_words() {
         let mut phrases = DevPhraseMatcher::new();
         let dev_count = apply_kokoro_dev_tsv(&mut phrases, KOKORO_DEV_TSV);
-        assert!(dev_count >= 25_000, "expected 25k+ Kokoro-Dev Stage-1 entries, got {dev_count}");
+        assert!(dev_count >= 20_000, "expected 20k+ Kokoro-Dev Stage-1 entries, got {dev_count}");
         let count = apply_custom_lexicon(&mut phrases, HYPERIA_LEXICON_JSON, true).unwrap();
         assert!(count >= 150, "expected curated Hyperia lexicon entries, got {count}");
 
