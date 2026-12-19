@@ -600,8 +600,9 @@ mod kokoro {
     /// A pathological single word is split by phone; no phone is discarded.
     pub(super) fn chunk_phonemes(phones: &str, pack_len: usize) -> Result<Vec<Vec<i64>>> {
         let ids = checked_token_ids(phones)?;
-        // Preserve the existing v1.0 voice-pack convention: row = IDs.len() - 1.
-        let max_ids = MAX_MODEL_TOKENS.min(pack_len.saturating_add(1));
+        // Voice-pack rows are indexed 0..pack_len with row = IDs.len() - 1,
+        // so IDs.len() must stay <= pack_len (never pack_len + 1).
+        let max_ids = MAX_MODEL_TOKENS.min(pack_len);
         anyhow::ensure!(max_ids > 2, "voice pack has no usable styles");
         let budget = max_ids - 2;
         let body = &ids[1..ids.len() - 1];
@@ -1521,8 +1522,12 @@ mod tests {
             assert_eq!(flattened, original[1..original.len()-1]);
             assert!(chunks.iter().all(|c| c.len() <= 512 && c[0] == 0 && c[c.len()-1] == 0));
         }
-        assert!(chunk_phonemes("hello", 1).is_err());
-        assert!(chunk_phonemes("hello", 4).unwrap().iter().all(|c| c.len() <= 5));
+        assert!(chunk_phonemes("hello", 2).is_err());
+        // pack_len=510 matches real Kokoro v1.0 voice packs; every chunk must
+        // keep row = c.len() - 1 strictly < pack_len so style(row) never OOBs.
+        let realistic = chunk_phonemes(&"a".repeat(2000), 510).unwrap();
+        assert!(realistic.iter().all(|c| c.len() <= 510 && c.len() - 1 < 510));
+        assert!(chunk_phonemes("hello", 4).unwrap().iter().all(|c| c.len() <= 4 && c.len() - 1 < 4));
     }
 
     fn chunk_for_synth(text: &str, max_chars: usize) -> Vec<String> {
