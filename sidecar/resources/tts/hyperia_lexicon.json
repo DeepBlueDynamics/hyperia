@@ -1,5 +1,5 @@
 {
-  "_comment": "Hyperia first-party Kokoro/Misaki VOCAB_V10 phonetic dictionary. Merged into misaki-rs G2P on startup; users can override/extend any entry via ~/.hyperia/kokoro/custom_lexicon.json.",
+  "_comment": "Hyperia first-party Kokoro/Misaki VOCAB_V10 phonetic overrides. Applied in Stage 1 before loqui-g2p (Misaki lexicons + embedded neural OOV fallback); users can override/extend any entry via ~/.hyperia/kokoro/custom_lexicon.json.",
 
   "antlion": "ˈæntlˌIən",
   "blonde": "blˈɑnd",
@@ -344,10 +344,6 @@
   "dedupe": "dˌidˈup",
   "deduped": "dˌidˈupt",
   "deduping": "dˌidˈupɪŋ",
-  "chonk": "ʧˈɑŋk",
-  "Chonk": "ʧˈɑŋk",
   "chonk.cpp": "ʧˈɑŋk dˈɑt sˌipˌipˈi",
-  "Chonk.cpp": "ʧˈɑŋk dˈɑt sˌipˌipˈi",
-  "chonker": "ʧˈɑŋkəɹ",
-  "chonky": "ʧˈɑŋki"
+  "Chonk.cpp": "ʧˈɑŋk dˈɑt sˌipˌipˈi"
 }

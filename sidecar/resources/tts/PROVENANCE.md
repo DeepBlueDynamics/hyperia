@@ -1,8 +1,8 @@
 # Hyperia Kokoro TTS Lexicons
 
-## 1. Base G2P (`misaki-rs` 0.12.0)
+## 1. Base G2P (`loqui-g2p` 0.4.0)
 
-Hyperia uses `misaki-rs = "=0.12.0"` (`default-features = false, features = ["silver", "gb"]`, MIT-licensed, no GPL `espeak-ng`). Version `0.12.0` embeds Misaki `0.9.4`-compatible US/GB gold and silver lexicons directly in the crate and matches all 15 reference sentences in `plan/tts-quality/g2p_vectors.json` without any runtime Hugging Face download.
+Hyperia uses `loqui-g2p = "=0.4.0"` (MIT-licensed, `unsafe_code = "forbid"`, zero GPL `espeak-ng`). It reproduces the Misaki `0.9.4` English pipeline (US & GB gold/silver lexicons, distilled spaCy tokenizer + POS tagger, heteronyms, morphology, stress, and number rules) and replaces `espeak-ng` with an embedded character-level neural OOV fallback (`OovFallback::Neural`, ~3 MB per dialect) so unseen English words, names, and slang pronounce naturally as words instead of spelling letter-by-letter.
 
 ## 2. Kokoro-Dev Developer Lexicon (`kokoro-dev/Kokoro-Dev.tsv`)
 

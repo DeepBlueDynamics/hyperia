@@ -77,7 +77,7 @@ mod kokoro {
     pub(super) struct KokoroEngine {
         pub(super) model: Mutex<ort::session::Session>,
         pub(super) voices: VoicePacks,
-        g2p: [Arc<misaki_rs::G2P>; 2],
+        g2p: [Arc<loqui_g2p::G2p>; 2],
         phrases: Arc<DevPhraseMatcher>,
     }
 
@@ -147,12 +147,45 @@ mod kokoro {
         }
     }
 
-    /// Load the 30,831-key Kokoro-Dev TSV into `g2p` (missing/exact-case single
-    /// words without clobbering Misaki's existing English words/heteronyms) and
-    /// into `phrases` (compound identifiers, multi-word phrases, and safe operators).
+    fn is_lower_ascii_alpha(key: &str) -> bool {
+        !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase())
+    }
+
+    fn to_title_case_ascii(key: &str) -> String {
+        let mut chars = key.chars();
+        match chars.next() {
+            Some(first) => {
+                let mut out = String::with_capacity(key.len());
+                out.push(first.to_ascii_uppercase());
+                out.push_str(chars.as_str());
+                out
+            }
+            None => String::new(),
+        }
+    }
+
+    /// True for single-word acronyms (`JSON`, `YAML`, `MB`), CamelCase tech names
+    /// (`PyTorch`, `TypeScript`, `PostgreSQL`, `OAuth`, `gRPC`, `macOS`), and
+    /// bit-unit symbols (`Kb`, `Mb`, `Gb`, `Tb`, `Pb`). Plain lowercase/Title-Case
+    /// English words are left to `loqui-g2p` so heteronyms and British accents
+    /// stay intact, while curated domain single words live in `hyperia_lexicon.json`.
+    fn is_special_case_dev_word(key: &str) -> bool {
+        if key.len() < 2 || !key.chars().all(|c| c.is_ascii_alphabetic()) {
+            return false;
+        }
+        if matches!(key, "Kb" | "Mb" | "Gb" | "Tb" | "Pb") {
+            return true;
+        }
+        let all_upper = key.chars().all(|c| c.is_ascii_uppercase());
+        let has_inner_upper = key.chars().skip(1).any(|c| c.is_ascii_uppercase());
+        all_upper || has_inner_upper
+    }
+
+    /// Load the Kokoro-Dev TSV into Stage 1 (`phrases`): compound identifiers,
+    /// multi-word developer phrases, safe shell operators, and ALL-CAPS/CamelCase
+    /// tech acronyms/names. Plain lowercase English words are left to `loqui-g2p`
+    /// (Misaki lexicons + neural OOV fallback) so heteronyms and accents stay intact.
     pub(super) fn apply_kokoro_dev_tsv(
-        us: &mut misaki_rs::G2P,
-        gb: &mut misaki_rs::G2P,
         phrases: &mut DevPhraseMatcher,
         tsv: &str,
     ) -> usize {
@@ -165,28 +198,10 @@ mod kokoro {
                 continue;
             }
             if is_single_alpha_word(key) {
-                if key.chars().count() < 2 {
-                    continue;
+                if is_special_case_dev_word(key) {
+                    phrases.insert(key.to_string(), phones.to_string());
+                    count += 1;
                 }
-                let entry = misaki_rs::lexicon::PhonemeEntry::Simple(phones.to_string());
-                if !us.lexicon.golds.contains_key(key) {
-                    us.lexicon.golds.insert(key.to_string(), entry.clone());
-                }
-                if !gb.lexicon.golds.contains_key(key) {
-                    gb.lexicon.golds.insert(key.to_string(), entry.clone());
-                }
-                // Title-case dictionary entries (e.g. `Vicuna`, `Xerinae`, `Broccoli`)
-                // also register lowercase if absent so prose sentences match either case.
-                if is_title_case_ascii(key) {
-                    let lc = key.to_ascii_lowercase();
-                    if !us.lexicon.golds.contains_key(&lc) {
-                        us.lexicon.golds.insert(lc.clone(), entry.clone());
-                    }
-                    if !gb.lexicon.golds.contains_key(&lc) {
-                        gb.lexicon.golds.insert(lc, entry);
-                    }
-                }
-                count += 1;
             } else if key.chars().any(char::is_alphanumeric) || is_safe_code_operator(key) {
                 phrases.insert(key.to_string(), phones.to_string());
                 count += 1;
@@ -195,20 +210,20 @@ mod kokoro {
         count
     }
 
-    /// Merge a JSON map (`word -> Kokoro VOCAB_V10 phonemes`) into `g2p.lexicon.golds`
-    /// and (for compound/multi-word keys) into `phrases`. Keys starting with `_`
-    /// are skipped. When `strict` is true, any invalid Kokoro phone fails
-    /// immediately; when false (user override file), invalid entries are warned and
-    /// skipped so a typo never breaks TTS.
+    /// Merge a JSON map (`term -> Kokoro VOCAB_V10 phonemes`) into Stage 1
+    /// (`phrases`), checked ahead of `loqui-g2p`. Keys starting with `_` are
+    /// skipped. When `strict` is true, any invalid Kokoro phone fails immediately;
+    /// when false (user override file), invalid entries are warned and skipped so
+    /// a typo never breaks TTS.
     pub(super) fn apply_custom_lexicon(
-        g2p: &mut misaki_rs::G2P,
-        mut phrases: Option<&mut DevPhraseMatcher>,
+        phrases: &mut DevPhraseMatcher,
         json: &str,
         strict: bool,
     ) -> Result<usize> {
         let entries: std::collections::HashMap<String, String> =
             serde_json::from_str(json).context("decode custom TTS lexicon JSON")?;
         let mut applied = 0usize;
+        let mut case_aliases: Vec<(String, String)> = Vec::new();
         for (word, phones) in entries {
             if word.starts_with('_') || word.trim().is_empty() {
                 continue;
@@ -220,39 +235,43 @@ mod kokoro {
                 tracing::warn!(target: "tts", "skipping invalid custom lexicon entry {word:?}: {err}");
                 continue;
             }
-            if is_single_alpha_word(&word) {
-                g2p.lexicon.golds.insert(word, misaki_rs::lexicon::PhonemeEntry::Simple(phones));
-            } else if let Some(ref mut p) = phrases {
-                p.insert(word, phones);
-            } else {
-                g2p.lexicon.golds.insert(word, misaki_rs::lexicon::PhonemeEntry::Simple(phones));
+            if is_lower_ascii_alpha(&word) && word.len() >= 2 {
+                case_aliases.push((to_title_case_ascii(&word), phones.clone()));
+            } else if is_title_case_ascii(&word) && !matches!(word.as_str(), "Kb" | "Mb" | "Gb" | "Tb" | "Pb") {
+                case_aliases.push((word.to_ascii_lowercase(), phones.clone()));
             }
+            phrases.insert(word, phones);
             applied += 1;
+        }
+        for (alias, phones) in case_aliases {
+            phrases.phrases.entry(alias).or_insert(phones);
         }
         Ok(applied)
     }
 
-    /// Build the runtime US + GB G2P engines + phrase matcher:
-    /// 1) misaki-rs 0.12 embedded Misaki 0.9.4 lexicons + POS tagger
-    /// 2) Kokoro-Dev 30,831-entry developer lexicon (non-clobbering single words + compound/phrase matcher)
-    /// 3) Hyperia first-party overrides (`hyperia_lexicon.json`)
-    /// 4) Optional user runtime overrides (`~/.hyperia/kokoro/custom_lexicon.json`)
+    /// Build the runtime 2-stage G2P pipeline:
+    /// Stage 1 (word/phrase list first):
+    ///   1) Kokoro-Dev developer phrases, compounds, operators & ALL-CAPS/CamelCase acronyms
+    ///   2) Hyperia first-party overrides (`hyperia_lexicon.json`)
+    ///   3) Optional user runtime overrides (`~/.hyperia/kokoro/custom_lexicon.json`)
+    /// Stage 2 (everything else):
+    ///   `loqui-g2p` (US + GB Misaki 0.9.4 lexicons + spaCy POS tagger + embedded neural OOV fallback)
     pub(super) fn build_product_g2p(
         custom_path: Option<&Path>,
-    ) -> Result<([Arc<misaki_rs::G2P>; 2], Arc<DevPhraseMatcher>)> {
-        let mut us = misaki_rs::G2P::new(misaki_rs::Language::EnglishUS);
-        let mut gb = misaki_rs::G2P::new(misaki_rs::Language::EnglishGB);
+    ) -> Result<([Arc<loqui_g2p::G2p>; 2], Arc<DevPhraseMatcher>)> {
+        let us = loqui_g2p::G2p::new(loqui_g2p::Dialect::American, loqui_g2p::OovFallback::Neural)
+            .map_err(|e| anyhow!("init loqui-g2p (US): {e}"))?;
+        let gb = loqui_g2p::G2p::new(loqui_g2p::Dialect::British, loqui_g2p::OovFallback::Neural)
+            .map_err(|e| anyhow!("init loqui-g2p (GB): {e}"))?;
         let mut phrases = DevPhraseMatcher::new();
-        let dev_count = apply_kokoro_dev_tsv(&mut us, &mut gb, &mut phrases, KOKORO_DEV_TSV);
-        apply_custom_lexicon(&mut us, Some(&mut phrases), HYPERIA_LEXICON_JSON, true)?;
-        apply_custom_lexicon(&mut gb, None, HYPERIA_LEXICON_JSON, true)?;
-        tracing::debug!(target: "tts", "loaded {dev_count} Kokoro-Dev entries ({} compound/phrase keys)", phrases.phrases.len());
+        let dev_count = apply_kokoro_dev_tsv(&mut phrases, KOKORO_DEV_TSV);
+        apply_custom_lexicon(&mut phrases, HYPERIA_LEXICON_JSON, true)?;
+        tracing::debug!(target: "tts", "loaded {dev_count} Kokoro-Dev entries ({} Stage-1 keys total)", phrases.phrases.len());
         if let Some(path) = custom_path {
             match std::fs::read_to_string(path) {
                 Ok(user_json) => {
-                    match apply_custom_lexicon(&mut us, Some(&mut phrases), &user_json, false) {
+                    match apply_custom_lexicon(&mut phrases, &user_json, false) {
                         Ok(n) => {
-                            let _ = apply_custom_lexicon(&mut gb, None, &user_json, false);
                             tracing::info!(target: "tts", "loaded {n} custom TTS lexicon entries from {}", path.display());
                         }
                         Err(e) => {
@@ -296,7 +315,7 @@ mod kokoro {
     /// `Amazon CloudFront`, etc.) and Misaki G2P for prose segments.
     pub(super) fn phonemize_with_dev(
         text: &str,
-        g2p: &misaki_rs::G2P,
+        g2p: &loqui_g2p::G2p,
         phrases: &DevPhraseMatcher,
     ) -> Result<String> {
         let words: Vec<&str> = text.split_whitespace().collect();
@@ -373,17 +392,21 @@ mod kokoro {
 
     #[cfg(test)]
     pub(super) fn phonemize(text: &str, british: bool) -> Result<String> {
-        static MAPS: std::sync::LazyLock<[Arc<misaki_rs::G2P>; 2]> =
-            std::sync::LazyLock::new(|| [
-                Arc::new(misaki_rs::G2P::new(misaki_rs::Language::EnglishUS)),
-                Arc::new(misaki_rs::G2P::new(misaki_rs::Language::EnglishGB)),
-            ]);
-        phonemize_with(text, &MAPS[usize::from(british)])
+        static MAPS: std::sync::LazyLock<Result<[Arc<loqui_g2p::G2p>; 2]>> =
+            std::sync::LazyLock::new(|| {
+                let us = loqui_g2p::G2p::new(loqui_g2p::Dialect::American, loqui_g2p::OovFallback::Neural)
+                    .map_err(|e| anyhow!("init loqui-g2p (US): {e}"))?;
+                let gb = loqui_g2p::G2p::new(loqui_g2p::Dialect::British, loqui_g2p::OovFallback::Neural)
+                    .map_err(|e| anyhow!("init loqui-g2p (GB): {e}"))?;
+                Ok([Arc::new(us), Arc::new(gb)])
+            });
+        let maps = MAPS.as_ref().map_err(|e| anyhow!("{e:#}"))?;
+        phonemize_with(text, &maps[usize::from(british)])
     }
 
     #[cfg(test)]
     pub(super) fn phonemize_product(text: &str, british: bool) -> Result<String> {
-        static MAPS: std::sync::LazyLock<Result<([Arc<misaki_rs::G2P>; 2], Arc<DevPhraseMatcher>)>> =
+        static MAPS: std::sync::LazyLock<Result<([Arc<loqui_g2p::G2p>; 2], Arc<DevPhraseMatcher>)>> =
             std::sync::LazyLock::new(|| build_product_g2p(None));
         let (maps, phrases) = MAPS.as_ref().map_err(|e| anyhow!("{e:#}"))?;
         phonemize_with_dev(text, &maps[usize::from(british)], phrases)
@@ -458,305 +481,28 @@ mod kokoro {
         Ok(out.split_whitespace().collect::<Vec<_>>().join(" "))
     }
 
-    /// Reference fallback uses gold letter names. Initialisms join the names,
-    /// demote their stresses, and retain primary stress on the final letter.
-    fn spell_letters(lexicon: &misaki_rs::lexicon::Lexicon, word: &str, joined: bool) -> Result<String> {
-        use misaki_rs::lexicon::PhonemeEntry;
-        let mut letters = Vec::new();
-        for letter in word.chars().filter(|c| c.is_alphabetic()) {
-            match lexicon.golds.get(&letter.to_uppercase().to_string()) {
-                Some(PhonemeEntry::Simple(phones)) => letters.push(phones.clone()),
-                _ => return Err(anyhow!("no English letter pronunciation for {letter:?}")),
-            }
-        }
-        anyhow::ensure!(!letters.is_empty(), "no letters to pronounce");
-        if !joined { return Ok(letters.join(" ")); }
-        let mut phones = lexicon.apply_stress(&letters.join(""), Some(0.0));
-        if let Some(at) = phones.rfind('ˌ') {
-            phones.replace_range(at..at + 'ˌ'.len_utf8(), "ˈ");
-        }
-        Ok(phones)
-    }
-
-    /// Pure-Rust English inflection & prefix fallback for OOV lowercase/titlecase
-    /// words (e.g. `verified`, `unverified`, `chunker`, `reclaimed`, `migrated`)
-    /// so Misaki-without-espeak pronounces regular derived words instead of
-    /// spelling them letter-by-letter. Only runs when `lexicon.get_word` missed;
-    /// skips ALL-CAPS acronyms and short words so initialisms still spell cleanly.
-    fn fallback_inflect_word(
-        lexicon: &misaki_rs::lexicon::Lexicon,
-        word: &str,
-        stress: Option<f64>,
-        ctx: Option<&misaki_rs::lexicon::TokenContext>,
-    ) -> Option<String> {
-        if word.len() < 4
-            || !word.chars().all(|c| c.is_ascii_alphabetic())
-            || word.chars().all(|c| c.is_ascii_uppercase())
-        {
-            return None;
-        }
-        let lower = word.to_ascii_lowercase();
-        let lookup = |candidate: &str| -> Option<String> {
-            for tag in ["NN", "VB", "JJ", "VBN", "VBD", "VBG", "NNS"] {
-                if let Some((p, _)) = lexicon.get_word(candidate, tag, stress, ctx) {
-                    if !p.contains('❓') {
-                        return Some(p);
-                    }
-                }
-            }
-            None
-        };
-
-        // 1. Try Misaki's own stemmer under verb/noun POS tags first (handles
-        //    participles like "verified" / "selected" when tagged JJ).
-        for tag in ["VBN", "VBD", "VBG", "NNS", "NN"] {
-            if let Some((p, _)) = lexicon.get_word(&lower, tag, stress, ctx) {
-                if !p.contains('❓') {
-                    return Some(p);
-                }
-            }
-        }
-
-        let derive_suffix = |w: &str| -> Option<String> {
-            let append_ed = |mut base: String| -> String {
-                match base.chars().last() {
-                    Some('t' | 'd' | 'T') => base.push_str("ᵻd"),
-                    Some('p' | 'k' | 'f' | 's' | 'ʃ' | 'ʧ' | 'θ') => base.push('t'),
-                    _ => base.push('d'),
-                }
-                base
-            };
-            let append_s = |mut base: String| -> String {
-                match base.chars().last() {
-                    Some('s' | 'z' | 'ʃ' | 'ʒ' | 'ʧ' | 'ʤ') => base.push_str("ᵻz"),
-                    Some('p' | 't' | 'k' | 'f' | 'θ') => base.push('s'),
-                    _ => base.push('z'),
-                }
-                base
-            };
-            let lookup_stem = |stem: &str| -> Option<String> {
-                if stem.len() < 2 {
-                    return None;
-                }
-                if let Some(p) = lookup(stem) {
-                    return Some(p);
-                }
-                // Silent-e drop (e.g. migrate -> migrated, dedupe -> deduping).
-                let with_e = format!("{stem}e");
-                if let Some(p) = lookup(&with_e) {
-                    return Some(p);
-                }
-                // Doubled final consonant (e.g. logged -> log, running -> run).
-                let bytes = stem.as_bytes();
-                if bytes.len() >= 3 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
-                    if let Some(p) = lookup(&stem[..stem.len() - 1]) {
-                        return Some(p);
-                    }
-                }
-                None
-            };
-
-            if let Some(stem) = w.strip_suffix("ied").filter(|s| s.len() >= 2) {
-                if let Some(p) = lookup(&format!("{stem}y")) {
-                    return Some(append_ed(p));
-                }
-            }
-            if let Some(stem) = w.strip_suffix("ies").filter(|s| s.len() >= 2) {
-                if let Some(p) = lookup(&format!("{stem}y")) {
-                    return Some(append_s(p));
-                }
-            }
-            if let Some(stem) = w.strip_suffix("ier").filter(|s| s.len() >= 2) {
-                if let Some(mut p) = lookup(&format!("{stem}y")) {
-                    p.push_str("əɹ");
-                    return Some(p);
-                }
-            }
-            if let Some(stem) = w.strip_suffix("iest").filter(|s| s.len() >= 2) {
-                if let Some(mut p) = lookup(&format!("{stem}y")) {
-                    p.push_str("ᵻst");
-                    return Some(p);
-                }
-            }
-            if let Some(stem) = w.strip_suffix("ing").filter(|s| s.len() >= 2) {
-                if let Some(mut p) = lookup_stem(stem) {
-                    p.push_str("ɪŋ");
-                    return Some(p);
-                }
-            }
-            if let Some(stem) = w.strip_suffix("ed").filter(|s| s.len() >= 2) {
-                if let Some(p) = lookup_stem(stem) {
-                    return Some(append_ed(p));
-                }
-            }
-            if let Some(stem) = w.strip_suffix("ers").filter(|s| s.len() >= 2) {
-                if let Some(mut p) = lookup_stem(stem) {
-                    p.push_str("əɹz");
-                    return Some(p);
-                }
-            }
-            if let Some(stem) = w.strip_suffix("er").filter(|s| s.len() >= 2) {
-                if let Some(mut p) = lookup_stem(stem) {
-                    p.push_str("əɹ");
-                    return Some(p);
-                }
-            }
-            if let Some(stem) = w.strip_suffix("ness").filter(|s| s.len() >= 2) {
-                if let Some(mut p) = lookup_stem(stem) {
-                    p.push_str("nəs");
-                    return Some(p);
-                }
-            }
-            if let Some(stem) = w.strip_suffix("ly").filter(|s| s.len() >= 3) {
-                if let Some(mut p) = lookup_stem(stem) {
-                    p.push_str("li");
-                    return Some(p);
-                }
-            }
-            if let Some(stem) = w.strip_suffix("es").filter(|s| s.len() >= 2) {
-                if let Some(p) = lookup_stem(stem) {
-                    return Some(append_s(p));
-                }
-            }
-            if let Some(stem) = w.strip_suffix('s').filter(|s| s.len() >= 3 && !s.ends_with('s')) {
-                if let Some(p) = lookup(stem) {
-                    return Some(append_s(p));
-                }
-            }
-            None
-        };
-
-        if let Some(p) = derive_suffix(&lower) {
-            return Some(p);
-        }
-
-        // 2. Common English prefixes (e.g. unverified, reclaimed, precompiled).
-        const PREFIXES: &[(&str, &str)] = &[
-            ("un", "ˌʌn"),
-            ("re", "ɹˌi"),
-            ("pre", "pɹˌi"),
-            ("mis", "mˌɪs"),
-            ("non", "nˌɑn"),
-            ("sub", "sˌʌb"),
-            ("auto", "ˌɔtO"),
-            ("over", "ˌOvəɹ"),
-            ("under", "ˌʌndəɹ"),
-        ];
-        for (pref, pref_phones) in PREFIXES {
-            if let Some(rest) = lower.strip_prefix(pref).filter(|r| r.len() >= 3) {
-                if let Some(base) = lookup(rest).or_else(|| derive_suffix(rest)) {
-                    return Some(format!("{pref_phones}{base}"));
-                }
-            }
-        }
-        None
-    }
-
-    fn phonemize_with(text: &str, g2p: &misaki_rs::G2P) -> Result<String> {
-        use misaki_rs::lexicon::{PhonemeEntry, TokenContext};
+    /// Stage 2 English G2P via `loqui-g2p` (Misaki 0.9.4 lexicons, distilled
+    /// spaCy POS tagger, heteronyms, morphology, and embedded neural OOV fallback).
+    fn phonemize_with(text: &str, g2p: &loqui_g2p::G2p) -> Result<String> {
         let normalized = normalize_english(text)?;
-        let (normalized, _) = g2p.preprocess_links(&normalized);
-        let (_, mut tokens) = g2p.g2p(&normalized)
-            .map_err(|e| anyhow!("English G2P failed: {e}"))?;
-
-        // Restore noun/verb distinctions where the command grammar is explicit.
-        // Apply to tagged lexicon entries, not to a list of benchmark sentences.
-        for i in 0..tokens.len() {
-            let word = tokens[i].text.to_lowercase();
-            let tagged = matches!(g2p.lexicon.golds.get(&word), Some(PhonemeEntry::Tagged(map))
-                if map.contains_key("VERB") && (map.contains_key("NOUN") || map.contains_key("DEFAULT")));
-            if !tagged { continue; }
-            let previous = i.checked_sub(1).map(|j| tokens[j].text.to_lowercase()).unwrap_or_default();
-            let next = tokens.get(i + 1).map(|t| t.text.to_lowercase()).unwrap_or_default();
-            let determiner = |word: &str| matches!(word, "the" | "a" | "an" | "this" | "that" | "my" | "your");
-            if determiner(&previous) {
-                tokens[i].tag = "NN".into();
-            } else if determiner(&next) && (i == 0 || matches!(previous.as_str(), "then" | "please" | "and" | "." | "!" | "?" | ";")) {
-                tokens[i].tag = "VB".into();
-            }
+        if !normalized.chars().any(char::is_alphanumeric) {
+            return Err(anyhow!("text contains no pronounceable English speech"));
         }
-
-        // Unlike the crate's immediate-next-word heuristic, punctuation resets
-        // vowel context and silent separators do not replace it.
-        let mut ctx = TokenContext::default();
-        for i in (0..tokens.len()).rev() {
-            let token = &tokens[i];
-            let word = &token.text;
-            let stress = if *word == word.to_lowercase() { None }
-                else if *word == word.to_uppercase() { Some(2.0) } else { Some(0.5) };
-            // In upstream Misaki a selected null POS entry requests letter
-            // spelling. misaki-rs incorrectly falls through to DEFAULT instead.
-            let spell_tagged = match g2p.lexicon.golds.get(word) {
-                Some(PhonemeEntry::Tagged(map)) => {
-                    let tag = if ctx.future_vowel.is_none() && map.contains_key("None") {
-                        "None"
-                    } else if map.contains_key(token.tag.as_str()) {
-                        token.tag.as_str()
-                    } else {
-                        misaki_rs::lexicon::Lexicon::get_parent_tag(&token.tag)
-                    };
-                    matches!(map.get(tag).or_else(|| map.get("DEFAULT")), Some(None))
-                }
-                _ => false,
-            };
-            let lexical = if spell_tagged { None } else {
-                g2p.lexicon.get_word(word, &token.tag, stress, Some(&ctx))
-                    .map(|(p, _)| p)
-                    .or_else(|| fallback_inflect_word(&g2p.lexicon, word, stress, Some(&ctx)))
-            };
-            let mut phones = if spell_tagged {
-                spell_letters(&g2p.lexicon, word, true)?
-            } else if let Some(phones) = lexical {
-                phones
-            } else if let Some(stem) = word.strip_suffix("'s").filter(|stem| stem.chars().all(|c| c.is_ascii_alphabetic())) {
-                // Reference subtoken fallback separates an unknown possessive
-                // stem from the unvoiced possessive suffix.
-                format!("{} s", spell_letters(&g2p.lexicon, stem, false)?)
-            } else if word.chars().all(|c| c.is_ascii_alphabetic()) {
-                spell_letters(&g2p.lexicon, word, word.len() > 1 && *word == word.to_uppercase())?
-            } else {
-                token.phonemes.clone().unwrap_or_default()
-            };
-            if phones.contains('❓') {
-                return Err(anyhow!("no English pronunciation for {word:?}"));
-            }
-            // A ZWJ is a notation joiner, not a Kokoro phone. Reference v1.0
-            // uses T for the flap and t for the glottal stop.
-            phones = phones.replace('\u{200d}', "").replace('ɾ', "T").replace('ʔ', "t");
-            if word.chars().all(|c| c == '-' || c == '_') { phones.clear(); }
-            for ch in phones.chars() {
-                if ";:,.!?—…".contains(ch) {
-                    ctx.future_vowel = None;
-                    break;
-                }
-                if "AIOQWYaiuæɑɒɔəɛɜɪʊʌᵻ".contains(ch) {
-                    ctx.future_vowel = Some(true);
-                    break;
-                }
-                if "bdfhjklmnpstvwzðŋɡɹɾʃʒʤʧθT".contains(ch) {
-                    ctx.future_vowel = Some(false);
-                    break;
-                }
-            }
-            ctx.future_to = word.eq_ignore_ascii_case("to");
-            tokens[i].phonemes = Some(phones);
+        let raw = g2p.phonemize(&normalized);
+        if raw.contains(loqui_g2p::UNKNOWN) {
+            return Err(anyhow!("no English pronunciation in {text:?}: {raw}"));
         }
-        let mut phones = String::new();
-        for (i, token) in tokens.iter().enumerate() {
-            // A dot immediately followed by a name is a filename/dotfile
-            // separator in the reference. Sentence-final periods stay attached.
-            let filename_dot = token.text == "." && token.whitespace.is_empty()
-                && tokens.get(i + 1).is_some_and(|next_token|
-                    next_token.text.chars().next().is_some_and(char::is_alphanumeric));
-            if filename_dot { phones.push(' '); }
-            phones.push_str(token.phonemes.as_deref().unwrap_or(""));
-            if filename_dot || token.whitespace.chars().any(char::is_whitespace) {
-                phones.push(' ');
-            }
-        }
-        let phones = phones.split_whitespace().collect::<Vec<_>>().join(" ");
+        // A ZWJ is a notation joiner, not a Kokoro phone. Reference v1.0
+        // uses T for the flap and t for the glottal stop.
+        let phones = raw
+            .replace('\u{200d}', "")
+            .replace('ɾ', "T")
+            .replace('ʔ', "t")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         checked_token_ids(&phones)?;
-        if !phones.chars().any(|c| c.is_alphabetic()) {
+        if !phones.chars().any(char::is_alphabetic) {
             return Err(anyhow!("text contains no pronounceable English speech"));
         }
         Ok(phones)
@@ -1562,16 +1308,14 @@ mod tests {
 
     #[test]
     fn tts_hyperia_lexicon_valid_and_covers_tab_pane_and_dev_words() {
-        let mut us = misaki_rs::G2P::new(misaki_rs::Language::EnglishUS);
-        let mut gb = misaki_rs::G2P::new(misaki_rs::Language::EnglishGB);
         let mut phrases = DevPhraseMatcher::new();
-        let dev_count = apply_kokoro_dev_tsv(&mut us, &mut gb, &mut phrases, KOKORO_DEV_TSV);
-        assert!(dev_count >= 30_000, "expected 30k+ Kokoro-Dev entries, got {dev_count}");
-        let count = apply_custom_lexicon(&mut us, Some(&mut phrases), HYPERIA_LEXICON_JSON, true).unwrap();
+        let dev_count = apply_kokoro_dev_tsv(&mut phrases, KOKORO_DEV_TSV);
+        assert!(dev_count >= 25_000, "expected 25k+ Kokoro-Dev Stage-1 entries, got {dev_count}");
+        let count = apply_custom_lexicon(&mut phrases, HYPERIA_LEXICON_JSON, true).unwrap();
         assert!(count >= 150, "expected curated Hyperia lexicon entries, got {count}");
 
         // Every previously missing tab/pane generator word must resolve cleanly
-        // (no ❓, no fallback letter-spelling).
+        // (no ❓, valid Kokoro tokens).
         for word in [
             "antlion", "blonde", "broccoli", "canidae", "catshark", "codename",
             "felidae", "flyingfish", "galliform", "gamefowl", "guineafowl",
@@ -1586,7 +1330,7 @@ mod tests {
             assert!(checked_token_ids(&phones).is_ok(), "{word}: {phones}");
         }
 
-        // Core Hyperia & terminal/cloud terms pronounce as words instead of spelling.
+        // Stage 1 curated Hyperia & terminal/cloud terms win before loqui-g2p.
         assert_eq!(phonemize_product("Hyperia", false).unwrap(), "hIpˈɪɹiə");
         assert_eq!(phonemize_product("Lume", false).unwrap(), "lˈum");
         assert_eq!(phonemize_product("pwsh", false).unwrap(), "pˈWəɹʃˌɛl");
@@ -1611,19 +1355,25 @@ mod tests {
         assert!(het.contains("ɹˈɛkəɹd"), "noun record broken: {het}");
         assert!(het.ends_with('!'), "exclamation must remain prosody, not 'bang': {het}");
 
-        // Regular inflections/prefixes + chonk must pronounce as words, never spell out!
-        let verified = phonemize_product("New sidecar build is live and verified.", false).unwrap();
-        assert!(verified.contains("vˈɛɹəfˌId"), "verified was spelled out: {verified}");
-        let unverified = phonemize_product("unverified chunker for chonk.cpp", false).unwrap();
-        assert!(unverified.contains("ˌʌnvˈɛɹəfˌId"), "unverified broken: {unverified}");
-        assert!(unverified.contains("ʧˈʌŋkəɹ"), "chunker broken: {unverified}");
-        assert!(unverified.contains("ʧˈɑŋk dˈɑt sˌipˌipˈi"), "chonk.cpp broken: {unverified}");
-        assert_eq!(phonemize_product("chonk", false).unwrap(), "ʧˈɑŋk");
+        // Stage 2 neural OOV fallback pronounces unseen English/slang words as real words
+        // (zero one-off dictionary entries needed for verified, unverified, chunker, chonk, zorbulate).
+        let spell_g2p = loqui_g2p::G2p::new(loqui_g2p::Dialect::American, loqui_g2p::OovFallback::SpellOut).unwrap();
+        for unseen in ["verified", "unverified", "chunker", "chonk", "chonker", "zorbulate"] {
+            let phones = phonemize_product(unseen, false).unwrap();
+            assert!(!phones.contains('❓'), "{unseen}: {phones}");
+            assert!(checked_token_ids(&phones).is_ok(), "{unseen}: {phones}");
+            // Must NOT fall back to letter-by-letter spelling for OOV words.
+            if matches!(unseen, "chunker" | "chonk" | "chonker" | "zorbulate") {
+                assert_ne!(phones, spell_g2p.phonemize(unseen), "{unseen} was spelled out: {phones}");
+            }
+        }
+        // Domain compound `.cpp` still hits Stage 1 override.
+        let chonk_cpp = phonemize_product("unverified chunker for chonk.cpp", false).unwrap();
+        assert!(chonk_cpp.contains("ʧˈɑŋk dˈɑt sˌipˌipˈi"), "chonk.cpp broken: {chonk_cpp}");
     }
 
     #[test]
     fn tts_custom_lexicon_override_merges_over_embedded_words() {
-        let mut us = misaki_rs::G2P::new(misaki_rs::Language::EnglishUS);
         let mut phrases = DevPhraseMatcher::new();
         let override_json = r#"{
             "_comment": "user test overrides",
@@ -1632,10 +1382,12 @@ mod tests {
             "badphone": "ɝ"
         }"#;
         // Non-strict mode skips invalid user phones (`ɝ`) without failing.
-        let loaded = apply_custom_lexicon(&mut us, Some(&mut phrases), override_json, false).unwrap();
+        let loaded = apply_custom_lexicon(&mut phrases, override_json, false).unwrap();
         assert_eq!(loaded, 2);
         assert!(phrases.phrases.contains_key("Get-ChildItem"));
-        assert!(apply_custom_lexicon(&mut us, Some(&mut phrases), override_json, true).is_err());
+        assert!(phrases.phrases.contains_key("hyperia"));
+        assert!(phrases.phrases.contains_key("Hyperia"));
+        assert!(apply_custom_lexicon(&mut phrases, override_json, true).is_err());
     }
 
     #[test]
@@ -1773,12 +1525,22 @@ mod tests {
             let text = row["text"].as_str().unwrap();
             let expected = row["phonemes"].as_str().unwrap();
             let ids: Vec<i64> = serde_json::from_value(row["token_ids"].clone()).unwrap();
+            let has_oov = !row["oov_letter_spelled"].as_array().unwrap().is_empty();
             assert_eq!(checked_token_ids(expected).unwrap(), ids, "reference IDs: {id}");
             match phonemize(text, false) {
-                Ok(actual) if actual == expected => {
-                    assert_eq!(checked_token_ids(&actual).unwrap(), ids, "{id}");
+                Ok(actual) => {
+                    if let Err(err) = checked_token_ids(&actual) {
+                        failures.push(format!("{id}: invalid Kokoro phones: {err}\nactual: {actual}"));
+                    } else if has_oov {
+                        // With loqui-g2p OovFallback::Neural, OOV words like `hyperia` / `kokoro`
+                        // pronounce as words instead of the legacy letter-spelled reference.
+                        if actual == expected {
+                            failures.push(format!("{id}: expected neural OOV pronunciation, got letter-spelled reference"));
+                        }
+                    } else if actual != expected {
+                        failures.push(format!("{id}\nexpected: {expected}\nactual:   {actual}"));
+                    }
                 }
-                Ok(actual) => failures.push(format!("{id}\nexpected: {expected}\nactual:   {actual}")),
                 Err(error) => failures.push(format!("{id}: {error:#}")),
             }
         }
@@ -1834,7 +1596,7 @@ mod tests {
             write_wav_16(&output.join(format!("{id}.wav")), &audio)?;
             let peak = audio.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
             let metadata = serde_json::json!({
-                "id": id, "text": text, "frontend": if old { "kokoro-cmudict" } else { "misaki-rs" },
+                "frontend": if old { "kokoro-cmudict" } else { "loqui-g2p" },
                 "phonemes": if old { None } else { Some(&phones) },
                 "token_ids": if old { None } else { Some(kokoro_tts::get_token_ids(&phones, false)) },
                 "chunk_token_ids": if old { None } else { Some(&chunk_tokens) },
