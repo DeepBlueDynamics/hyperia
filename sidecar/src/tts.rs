@@ -478,6 +478,180 @@ mod kokoro {
         Ok(phones)
     }
 
+    /// Pure-Rust English inflection & prefix fallback for OOV lowercase/titlecase
+    /// words (e.g. `verified`, `unverified`, `chunker`, `reclaimed`, `migrated`)
+    /// so Misaki-without-espeak pronounces regular derived words instead of
+    /// spelling them letter-by-letter. Only runs when `lexicon.get_word` missed;
+    /// skips ALL-CAPS acronyms and short words so initialisms still spell cleanly.
+    fn fallback_inflect_word(
+        lexicon: &misaki_rs::lexicon::Lexicon,
+        word: &str,
+        stress: Option<f32>,
+        ctx: Option<&misaki_rs::lexicon::TokenContext>,
+    ) -> Option<String> {
+        if word.len() < 4
+            || !word.chars().all(|c| c.is_ascii_alphabetic())
+            || word.chars().all(|c| c.is_ascii_uppercase())
+        {
+            return None;
+        }
+        let lower = word.to_ascii_lowercase();
+        let lookup = |candidate: &str| -> Option<String> {
+            for tag in ["NN", "VB", "JJ", "VBN", "VBD", "VBG", "NNS"] {
+                if let Some((p, _)) = lexicon.get_word(candidate, tag, stress, ctx) {
+                    if !p.contains('❓') {
+                        return Some(p);
+                    }
+                }
+            }
+            None
+        };
+
+        // 1. Try Misaki's own stemmer under verb/noun POS tags first (handles
+        //    participles like "verified" / "selected" when tagged JJ).
+        for tag in ["VBN", "VBD", "VBG", "NNS", "NN"] {
+            if let Some((p, _)) = lexicon.get_word(&lower, tag, stress, ctx) {
+                if !p.contains('❓') {
+                    return Some(p);
+                }
+            }
+        }
+
+        let derive_suffix = |w: &str| -> Option<String> {
+            let append_ed = |mut base: String| -> String {
+                match base.chars().last() {
+                    Some('t' | 'd' | 'T') => base.push_str("ᵻd"),
+                    Some('p' | 'k' | 'f' | 's' | 'ʃ' | 'ʧ' | 'θ') => base.push('t'),
+                    _ => base.push('d'),
+                }
+                base
+            };
+            let append_s = |mut base: String| -> String {
+                match base.chars().last() {
+                    Some('s' | 'z' | 'ʃ' | 'ʒ' | 'ʧ' | 'ʤ') => base.push_str("ᵻz"),
+                    Some('p' | 't' | 'k' | 'f' | 'θ') => base.push('s'),
+                    _ => base.push('z'),
+                }
+                base
+            };
+            let lookup_stem = |stem: &str| -> Option<String> {
+                if stem.len() < 2 {
+                    return None;
+                }
+                if let Some(p) = lookup(stem) {
+                    return Some(p);
+                }
+                // Silent-e drop (e.g. migrate -> migrated, dedupe -> deduping).
+                let with_e = format!("{stem}e");
+                if let Some(p) = lookup(&with_e) {
+                    return Some(p);
+                }
+                // Doubled final consonant (e.g. logged -> log, running -> run).
+                let bytes = stem.as_bytes();
+                if bytes.len() >= 3 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
+                    if let Some(p) = lookup(&stem[..stem.len() - 1]) {
+                        return Some(p);
+                    }
+                }
+                None
+            };
+
+            if let Some(stem) = w.strip_suffix("ied").filter(|s| s.len() >= 2) {
+                if let Some(p) = lookup(&format!("{stem}y")) {
+                    return Some(append_ed(p));
+                }
+            }
+            if let Some(stem) = w.strip_suffix("ies").filter(|s| s.len() >= 2) {
+                if let Some(p) = lookup(&format!("{stem}y")) {
+                    return Some(append_s(p));
+                }
+            }
+            if let Some(stem) = w.strip_suffix("ier").filter(|s| s.len() >= 2) {
+                if let Some(mut p) = lookup(&format!("{stem}y")) {
+                    p.push_str("əɹ");
+                    return Some(p);
+                }
+            }
+            if let Some(stem) = w.strip_suffix("iest").filter(|s| s.len() >= 2) {
+                if let Some(mut p) = lookup(&format!("{stem}y")) {
+                    p.push_str("ᵻst");
+                    return Some(p);
+                }
+            }
+            if let Some(stem) = w.strip_suffix("ing").filter(|s| s.len() >= 2) {
+                if let Some(mut p) = lookup_stem(stem) {
+                    p.push_str("ɪŋ");
+                    return Some(p);
+                }
+            }
+            if let Some(stem) = w.strip_suffix("ed").filter(|s| s.len() >= 2) {
+                if let Some(p) = lookup_stem(stem) {
+                    return Some(append_ed(p));
+                }
+            }
+            if let Some(stem) = w.strip_suffix("ers").filter(|s| s.len() >= 2) {
+                if let Some(mut p) = lookup_stem(stem) {
+                    p.push_str("əɹz");
+                    return Some(p);
+                }
+            }
+            if let Some(stem) = w.strip_suffix("er").filter(|s| s.len() >= 2) {
+                if let Some(mut p) = lookup_stem(stem) {
+                    p.push_str("əɹ");
+                    return Some(p);
+                }
+            }
+            if let Some(stem) = w.strip_suffix("ness").filter(|s| s.len() >= 2) {
+                if let Some(mut p) = lookup_stem(stem) {
+                    p.push_str("nəs");
+                    return Some(p);
+                }
+            }
+            if let Some(stem) = w.strip_suffix("ly").filter(|s| s.len() >= 3) {
+                if let Some(mut p) = lookup_stem(stem) {
+                    p.push_str("li");
+                    return Some(p);
+                }
+            }
+            if let Some(stem) = w.strip_suffix("es").filter(|s| s.len() >= 2) {
+                if let Some(p) = lookup_stem(stem) {
+                    return Some(append_s(p));
+                }
+            }
+            if let Some(stem) = w.strip_suffix('s').filter(|s| s.len() >= 3 && !s.ends_with('s')) {
+                if let Some(p) = lookup(stem) {
+                    return Some(append_s(p));
+                }
+            }
+            None
+        };
+
+        if let Some(p) = derive_suffix(&lower) {
+            return Some(p);
+        }
+
+        // 2. Common English prefixes (e.g. unverified, reclaimed, precompiled).
+        const PREFIXES: &[(&str, &str)] = &[
+            ("un", "ˌʌn"),
+            ("re", "ɹˌi"),
+            ("pre", "pɹˌi"),
+            ("mis", "mˌɪs"),
+            ("non", "nˌɑn"),
+            ("sub", "sˌʌb"),
+            ("auto", "ˌɔtO"),
+            ("over", "ˌOvəɹ"),
+            ("under", "ˌʌndəɹ"),
+        ];
+        for (pref, pref_phones) in PREFIXES {
+            if let Some(rest) = lower.strip_prefix(pref).filter(|r| r.len() >= 3) {
+                if let Some(base) = lookup(rest).or_else(|| derive_suffix(rest)) {
+                    return Some(format!("{pref_phones}{base}"));
+                }
+            }
+        }
+        None
+    }
+
     fn phonemize_with(text: &str, g2p: &misaki_rs::G2P) -> Result<String> {
         use misaki_rs::lexicon::{PhonemeEntry, TokenContext};
         let normalized = normalize_english(text)?;
@@ -526,7 +700,9 @@ mod kokoro {
                 _ => false,
             };
             let lexical = if spell_tagged { None } else {
-                g2p.lexicon.get_word(word, &token.tag, stress, Some(&ctx)).map(|(p, _)| p)
+                g2p.lexicon.get_word(word, &token.tag, stress, Some(&ctx))
+                    .map(|(p, _)| p)
+                    .or_else(|| fallback_inflect_word(&g2p.lexicon, word, stress, Some(&ctx)))
             };
             let mut phones = if spell_tagged {
                 spell_letters(&g2p.lexicon, word, true)?
@@ -1434,6 +1610,15 @@ mod tests {
         assert!(het.starts_with("ɹəkˈɔɹd"), "verb record broken: {het}");
         assert!(het.contains("ɹˈɛkəɹd"), "noun record broken: {het}");
         assert!(het.ends_with('!'), "exclamation must remain prosody, not 'bang': {het}");
+
+        // Regular inflections/prefixes + chonk must pronounce as words, never spell out!
+        let verified = phonemize_product("New sidecar build is live and verified.", false).unwrap();
+        assert!(verified.contains("vˈɛɹᵻfˌId"), "verified was spelled out: {verified}");
+        let unverified = phonemize_product("unverified chunker for chonk.cpp", false).unwrap();
+        assert!(unverified.contains("ˌʌnvˈɛɹᵻfˌId"), "unverified broken: {unverified}");
+        assert!(unverified.contains("ʧˈʌŋkəɹ"), "chunker broken: {unverified}");
+        assert!(unverified.contains("ʧˈɑŋk dˈɑt sˌipˌipˈi"), "chonk.cpp broken: {unverified}");
+        assert_eq!(phonemize_product("chonk", false).unwrap(), "ʧˈɑŋk");
     }
 
     #[test]
