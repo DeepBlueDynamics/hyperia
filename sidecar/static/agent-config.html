@@ -255,9 +255,28 @@ function renderModels() {
     m.value = cheap || prov.default || ids[0] || '';
     $('customModel').value = '';
   }
-  $('modelNote').textContent = p.id === 'ollama'
-    ? 'Installed local Ollama models appear first, followed by recommended small tool-capable models (Qwen3, Gemma 4, Ministral, Llama 3.1). You can also type any tag below.'
-    : 'All models available to your API key are merged in — pick one or type any cloud model ID directly below.';
+  updateModelNote();
+}
+
+function updateModelNote() {
+  const p = PROVIDERS.find(x => x.id === sel);
+  if (!p) { $('modelNote').textContent = ''; return; }
+  if (p.id === 'ollama') {
+    const custom = ($('customModel').value || '').trim();
+    const chosen = custom || $('model').value || '';
+    const opt = $('model').selectedOptions && $('model').selectedOptions[0];
+    const isInstalled = !custom && opt && /\(installed\)$/.test(opt.textContent || '');
+    if (chosen && !isInstalled) {
+      $('modelNote').innerHTML =
+        `<b>Not installed locally yet</b> — run <code>ollama pull ${chosen.replace(/[<>&"]/g, '')}</code> in a shell first, or pick an <code>(installed)</code> model above.`;
+      return;
+    }
+    $('modelNote').textContent =
+      'Installed local Ollama models appear first, followed by recommended small tool-capable models (Qwen3, Gemma 4, Ministral, Llama 3.1). You can also type any tag above.';
+    return;
+  }
+  $('modelNote').textContent =
+    'All models available to your API key are merged in — pick one or type any cloud model ID directly above.';
 }
 
 // ── Hertz / Radio (Pi Setup) ───────────────────────────────────────────────
@@ -497,7 +516,8 @@ async function openConfigSticky() {
   await fetch('/api/agent/config/edit', {method:'POST'});
 }
 
-$('model').addEventListener('change', () => { $('customModel').value = ''; });
+$('model').addEventListener('change', () => { $('customModel').value = ''; updateModelNote(); });
+$('customModel').addEventListener('input', () => updateModelNote());
 
 $('save').onclick = async () => {
   const p = PROVIDERS.find(x => x.id === sel);

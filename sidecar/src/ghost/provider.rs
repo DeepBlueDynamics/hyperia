@@ -1329,13 +1329,67 @@ impl OpenAIProvider {
         if !self.api_key.is_empty() {
             req = req.header("Authorization", format!("Bearer {}", self.api_key));
         }
-        let resp = req.body(body.to_string()).send().await?;
+        let resp = match req.body(body.to_string()).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if self.provider_label == "ollama" {
+                    let msg = format!(
+                        "Cannot reach Ollama at {}. Start Ollama ('ollama serve') or press C (Configure) to pick a cloud provider.",
+                        self.endpoint
+                    );
+                    let _ = tx.send(ProviderEvent::Error(msg)).await;
+                    return Ok(rx);
+                }
+                return Err(e.into());
+            }
+        };
         if !resp.status().is_success() {
             let status = resp.status();
             let raw = resp.text().await.unwrap_or_default();
             let api_message = serde_json::from_str::<serde_json::Value>(&raw)
                 .ok()
-                .and_then(|j| j["error"]["message"].as_str().map(|s| s.to_string()));
+                .and_then(|j| j["error"]["message"].as_str().or_else(|| j["error"].as_str()).map(|s| s.to_string()));
+            // Actionable guidance when a configured local Ollama model isn't pulled yet.
+            if self.provider_label == "ollama"
+                && (status == reqwest::StatusCode::NOT_FOUND
+                    || raw.to_ascii_lowercase().contains("not found"))
+            {
+                let installed = self
+                    .client
+                    .get(format!("{}/api/tags", self.endpoint.trim_end_matches('/')))
+                    .timeout(std::time::Duration::from_millis(1200))
+                    .send()
+                    .await
+                    .ok()
+                    .and_then(|r| if r.status().is_success() { Some(r) } else { None });
+                let installed_names: Vec<String> = match installed {
+                    Some(r) => r
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|j| {
+                            j["models"].as_array().map(|arr| {
+                                arr.iter()
+                                    .filter_map(|m| m["name"].as_str().map(String::from))
+                                    .take(6)
+                                    .collect()
+                            })
+                        })
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let avail = if installed_names.is_empty() {
+                    "No local Ollama models are pulled yet.".to_string()
+                } else {
+                    format!("Installed locally: {}.", installed_names.join(", "))
+                };
+                let label = format!(
+                    "Ollama model '{}' is not installed locally. Fix: run `ollama pull {}` (or `ollama pull qwen3:8b`), or press C (Configure) to pick another model. {}",
+                    self.model, self.model, avail
+                );
+                let _ = tx.send(ProviderEvent::Error(label)).await;
+                return Ok(rx);
+            }
             // Name the ACTUAL provider, not "OpenAI" — llama.cpp/vLLM/etc. ride
             // this same code path, and labeling every failure "OpenAI error"
             // makes a local model look like a cloud one. Include the host so
@@ -1346,7 +1400,7 @@ impl OpenAIProvider {
                 .trim_start_matches("http://");
             let who = format!("{} ({})", self.provider_label, host);
             let label = if let Some(msg) = api_message {
-                format!("{} error {} — {}\nFull response: {}", who, status, msg, raw)
+                format!("{} error {} — {}", who, status, msg)
             } else {
                 format!("{} error {} — {}", who, status, raw)
             };

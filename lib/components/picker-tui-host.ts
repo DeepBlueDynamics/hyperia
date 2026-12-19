@@ -125,6 +125,67 @@ export class PickerTuiHost {
   private prevMs = performance.now();
   private savedWorkspaces: Array<{name: string; updatedAt?: string}> = [];
   private onWsList: (payload: {rows?: Array<{name: string; updatedAt?: string}>}) => void;
+  private downPos: {x: number; y: number} | null = null;
+  private boundEl: HTMLElement | null = null;
+  private onDomMouseDown = (e: MouseEvent) => {
+    if (e.button !== 0) return;
+    this.downPos = {x: e.clientX, y: e.clientY};
+  };
+  private onDomClick = (e: MouseEvent) => {
+    if (this.disposed || e.button !== 0) return;
+    if (this.term.hasSelection()) return;
+    if (this.downPos) {
+      const dx = Math.abs(e.clientX - this.downPos.x);
+      const dy = Math.abs(e.clientY - this.downPos.y);
+      if (dx > 4 || dy > 4) return;
+    }
+    const cell = this.cellFromClient(e.clientX, e.clientY);
+    if (!cell) return;
+    const hit = hitTest(this.app.state, cell.cols, cell.rows, cell.col, cell.row);
+    if (hit) {
+      const prevMotion = this.app.state.motion;
+      void this.app.activate(hit);
+      if (this.app.state.motion !== prevMotion) {
+        writeStore(LS_GHOST_MOTION, this.app.state.motion ? '1' : '0');
+      }
+      this.dirty = true;
+      this.paint();
+    }
+    this.term.focus();
+  };
+  private onDomMouseMove = (e: MouseEvent) => {
+    if (this.disposed || !this.boundEl) return;
+    const cell = this.cellFromClient(e.clientX, e.clientY);
+    const hit = cell ? hitTest(this.app.state, cell.cols, cell.rows, cell.col, cell.row) : null;
+    this.boundEl.style.cursor = hit ? 'pointer' : '';
+  };
+  private onDomWheel = (e: WheelEvent) => {
+    if (this.disposed || this.app.state.mode !== 'chat') return;
+    if (e.deltaY === 0) return;
+    e.preventDefault();
+    void this.app.key('', {name: e.deltaY < 0 ? 'pageup' : 'pagedown'}, 3);
+    this.dirty = true;
+    this.paint();
+  };
+
+  private cellFromClient(
+    clientX: number,
+    clientY: number
+  ): {col: number; row: number; cols: number; rows: number} | null {
+    const root = this.term.element;
+    if (!root) return null;
+    const screen = root.querySelector('.xterm-screen') || root;
+    const rect = screen.getBoundingClientRect();
+    const cols = Math.max(1, this.term.cols || 80);
+    const rows = Math.max(1, this.term.rows || 24);
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const rx = clientX - rect.left;
+    const ry = clientY - rect.top;
+    if (rx < 0 || ry < 0 || rx >= rect.width || ry >= rect.height) return null;
+    const col = Math.min(cols - 1, Math.max(0, Math.floor((rx / rect.width) * cols)));
+    const row = Math.min(rows - 1, Math.max(0, Math.floor((ry / rect.height) * rows)));
+    return {col, row, cols, rows};
+  }
 
   constructor(term: Terminal, cb: PickerTuiHostCallbacks) {
     this.term = term;
@@ -162,8 +223,18 @@ export class PickerTuiHost {
       /* rpc not ready yet */
     }
 
-    // Initialize clean xterm canvas: hide hardware cursor, enable bracketed paste & SGR mouse.
-    this.term.write('\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[0m\x1b[2J\x1b[H');
+    // Hide hardware cursor and enable bracketed paste, but keep VT mouse
+    // reporting OFF so native xterm.js drag-to-select & copy always work.
+    // Clicks, hover pointer, and wheel scroll are handled directly via DOM.
+    this.term.write('\x1b[?25l\x1b[?2004h\x1b[0m\x1b[2J\x1b[H');
+    const el = this.term.element;
+    if (el) {
+      this.boundEl = el;
+      el.addEventListener('mousedown', this.onDomMouseDown, true);
+      el.addEventListener('click', this.onDomClick);
+      el.addEventListener('mousemove', this.onDomMouseMove);
+      el.addEventListener('wheel', this.onDomWheel, {passive: false});
+    }
     this.paint();
     this.tick = setInterval(() => this.paint(), 55);
     void this.app.connect();
@@ -382,10 +453,18 @@ export class PickerTuiHost {
       clearInterval(this.tick);
       this.tick = null;
     }
+    if (this.boundEl) {
+      this.boundEl.removeEventListener('mousedown', this.onDomMouseDown, true);
+      this.boundEl.removeEventListener('click', this.onDomClick);
+      this.boundEl.removeEventListener('mousemove', this.onDomMouseMove);
+      this.boundEl.removeEventListener('wheel', this.onDomWheel);
+      this.boundEl.style.cursor = '';
+      this.boundEl = null;
+    }
     rpc.removeListener('tab workspaces list', this.onWsList);
     void this.app.stop();
     try {
-      this.term.write('\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[0m\x1b[2J\x1b[H');
+      this.term.write('\x1b[?2004l\x1b[?25h\x1b[0m\x1b[2J\x1b[H');
     } catch {
       /* terminal already disposed */
     }

@@ -146,7 +146,8 @@ export function controller({
 	})
 	async function check(signal) {
 		const id = ++probe
-		const {state: status, provider, model} = await (await fetchGhost('debug', {signal})).json()
+		const dbg = await (await fetchGhost('debug', {signal})).json()
+		const {state: status, provider, model} = dbg
 		const prov = typeof provider === 'string' ? provider.trim().toLowerCase() : ''
 		if (!prov || prov === 'none' || typeof model !== 'string' || !model.trim()) {
 			if (id === probe) {
@@ -155,10 +156,25 @@ export function controller({
 			}
 			throw new PublicError('Configure a Hyperia provider and model first (press C for Configure).')
 		}
+		const cleanModel = single(model).slice(0, 100)
 		if (id === probe) {
 			state.provider = single(prov).slice(0, 40)
-			state.model = single(model).slice(0, 100)
+			state.model = cleanModel
 			readyNotice = warning
+		}
+		if (prov === 'ollama' && dbg.ollama_reachable === false) {
+			const msg = 'Ollama isn’t reachable. Start Ollama (`ollama serve`) or press C (Configure) to pick a cloud provider.'
+			if (id === probe) readyNotice = msg
+			throw new PublicError(msg)
+		}
+		if (prov === 'ollama' && dbg.model_installed === false) {
+			const installed = Array.isArray(dbg.installed_models) ? dbg.installed_models.map(single).filter(Boolean) : []
+			const avail = installed.length
+				? ' Installed: ' + installed.slice(0, 5).join(', ') + '.'
+				: ''
+			const msg = `Model '${cleanModel}' isn’t pulled in Ollama. Fix: run \`ollama pull ${cleanModel}\` (or \`ollama pull qwen3:8b\`), or press C to pick one.${avail}`
+			if (id === probe) readyNotice = msg
+			throw new PublicError(msg)
 		}
 		return status
 	}
@@ -365,7 +381,10 @@ export function controller({
 			if (mode === 'submit') return choose()
 			if (mode.startsWith('option:')) {
 				const n = Number(mode.slice(7))
-				if (state.choices[n]) { set(state.choices[n]); state.choiceIndex = n }
+				if (state.choices[n]) {
+					if (state.choiceIndex === n && state.input === state.choices[n]) return choose()
+					set(state.choices[n]); state.choiceIndex = n
+				}
 				return
 			}
 		}

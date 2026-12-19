@@ -135,24 +135,75 @@ pub async fn ghost_status(State(state): State<GhostState>) -> Json<serde_json::V
 /// context budget, tools called, stop reason, panes opened).
 pub async fn ghost_debug(State(state): State<GhostState>) -> Json<serde_json::Value> {
     let cfg = super::load_config();
-    let session = state.session.lock().await;
-    let state_str = match session.state() {
-        SessionState::Idle => "idle",
-        SessionState::Running => "running",
-        SessionState::Completed(_) => "completed",
-        SessionState::Error(_) => "error",
+    let (state_str, turn, msg_count, stop_req) = {
+        let session = state.session.lock().await;
+        let s = match session.state() {
+            SessionState::Idle => "idle",
+            SessionState::Running => "running",
+            SessionState::Completed(_) => "completed",
+            SessionState::Error(_) => "error",
+        };
+        (s, session.turn(), session.message_count(), session.stop_requested())
     };
+    // When configured for Ollama, quickly check /api/tags so the UI can warn
+    // immediately if Ollama isn't running or the chosen model isn't pulled yet.
+    let mut ollama_reachable: Option<bool> = None;
+    let mut model_installed: Option<bool> = None;
+    let mut installed_models: Vec<String> = Vec::new();
+    if let Some(ref c) = cfg {
+        if c.provider == "ollama" {
+            let base = c.endpoint.trim_end_matches('/');
+            let resp = reqwest::Client::new()
+                .get(format!("{}/api/tags", base))
+                .timeout(std::time::Duration::from_millis(900))
+                .send()
+                .await;
+            match resp {
+                Ok(r) if r.status().is_success() => {
+                    ollama_reachable = Some(true);
+                    if let Ok(j) = r.json::<serde_json::Value>().await {
+                        installed_models = j["models"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|m| m["name"].as_str().map(String::from))
+                                    .take(12)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let want = c.model.strip_prefix("ollama:").unwrap_or(&c.model);
+                        let want_latest = if want.contains(':') {
+                            want.to_string()
+                        } else {
+                            format!("{}:latest", want)
+                        };
+                        model_installed = Some(
+                            installed_models
+                                .iter()
+                                .any(|m| m.eq_ignore_ascii_case(want) || m.eq_ignore_ascii_case(&want_latest)),
+                        );
+                    }
+                }
+                _ => {
+                    ollama_reachable = Some(false);
+                }
+            }
+        }
+    }
     Json(serde_json::json!({
         "state": state_str,
-        "turn": session.turn(),
-        "messages": session.message_count(),
-        "stop_requested": session.stop_requested(),
+        "turn": turn,
+        "messages": msg_count,
+        "stop_requested": stop_req,
         "provider": cfg.as_ref().map(|c| c.provider.clone()),
         "model": cfg.as_ref().map(|c| c.model.clone()),
         "endpoint": cfg.as_ref().map(|c| c.endpoint.clone()),
         "context_tokens_cfg": cfg.as_ref().map(|c| c.context_tokens),
         "doors_enabled": cfg.as_ref().map(|c| c.doors.enabled),
         "doors_small": cfg.as_ref().map(|c| c.doors.small),
+        "ollama_reachable": ollama_reachable,
+        "model_installed": model_installed,
+        "installed_models": installed_models,
         "turns": super::agent::ghost_debug_snapshot(),
     }))
 }
