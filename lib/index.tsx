@@ -56,7 +56,13 @@ const store_ = configureStore();
 
 // Mirror web-pane URLs to the main process for layout capture (#84) — the
 // sync dedupes on content, so this is a no-op for unrelated state changes.
-store_.subscribe(() => syncWebUrls(store_.getState()));
+let lastWebUrlTermGroups: unknown = null;
+store_.subscribe(() => {
+  const state = store_.getState();
+  if (state.termGroups.termGroups === lastWebUrlTermGroups) return;
+  lastWebUrlTermGroups = state.termGroups.termGroups;
+  syncWebUrls(state);
+});
 
 Object.defineProperty(window, 'store', {get: () => store_});
 Object.defineProperty(window, 'rpc', {get: () => rpc});
@@ -75,8 +81,11 @@ Object.defineProperty(window, 'plugins', {get: () => plugins});
 // + ghosts off a stale snapshot). `hadTabsOnce` gates it so it never fires
 // before the first tab exists (root count is 0 at startup / during restore).
 let hadTabsOnce = false;
+let lastHadTabsTermGroups: unknown = null;
 store_.subscribe(() => {
   const tg = store_.getState().termGroups.termGroups;
+  if (tg === lastHadTabsTermGroups) return;
+  lastHadTabsTermGroups = tg;
   const rootCount = Object.keys(tg).filter((uid) => !tg[uid].parentUid).length;
   if (rootCount > 0) {
     hadTabsOnce = true;
@@ -277,6 +286,15 @@ rpc.on(
 // over other apps (Chrome / terminal / Docker stay foreground), and a later user
 // click on any other pane or tab just takes over normally.
 rpc.on('session set active', ({uid}: {uid: string}) => {
+  const tg = store_.getState().termGroups.termGroups[uid];
+  if (tg && !tg.sessionUid) {
+    // Web pane / non-session term group: activate its owning tab and group
+    // directly (SESSION_SET_ACTIVE only matches sessionUid, which is null on
+    // web panes — bug_1a08cb5c8cf), and echo back so the sidecar marks it active.
+    store_.dispatch({type: 'TERM_GROUP_SET_ACTIVE', uid} as any);
+    rpc.emit('session set active', {uid});
+    return;
+  }
   store_.dispatch(sessionActions.setActiveSession(uid) as any);
   // Focus explicitly too, covering the case where the pane was already the
   // active session but the window had lost DOM focus to another app.
@@ -784,9 +802,13 @@ function calcBspLayout(
 }
 
 let lastLayoutSignature = '';
-store_.subscribe(() => {
-  const state = store_.getState();
+let lastLayoutTermGroups: unknown = null;
+let lastLayoutSessions: unknown = null;
+let layoutSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
+const flushLayoutSync = () => {
+  layoutSyncTimer = null;
+  const state = store_.getState();
   const rootGroups = getRootGroups(state as any);
   const tabs = rootGroups.map((rootGroup: any, order: number) => {
     const bspResults: Array<{uid: string; x: number; y: number; width: number; height: number}> = [];
@@ -811,6 +833,18 @@ store_.subscribe(() => {
   if (signature === lastLayoutSignature) return;
   lastLayoutSignature = signature;
   rpc.emit('session layout sync', tabs);
+};
+
+store_.subscribe(() => {
+  const state = store_.getState();
+  if (state.termGroups === lastLayoutTermGroups && state.sessions.sessions === lastLayoutSessions) {
+    return;
+  }
+  lastLayoutTermGroups = state.termGroups;
+  lastLayoutSessions = state.sessions.sessions;
+  if (layoutSyncTimer === null) {
+    layoutSyncTimer = setTimeout(flushLayoutSync, 50);
+  }
 });
 
 installLayoutScrollPin();

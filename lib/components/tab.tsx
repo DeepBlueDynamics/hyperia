@@ -209,7 +209,7 @@ const Tab = forwardRef<HTMLLIElement, TabProps>((props, ref) => {
       const r = el.getBoundingClientRect();
       if (r.width < 1 || r.height < 1) return;
       /* eslint-disable @typescript-eslint/no-var-requires */
-      const {ipcRenderer, clipboard, nativeImage, webFrame} = require('electron');
+      const {ipcRenderer, webFrame} = require('electron');
       // getBoundingClientRect is CSS px; capturePage + native web-pane bounds are
       // window DIPs — scale by the page zoom (Linux boots at 1.2).
       const zoom = webFrame.getZoomFactor() || 1;
@@ -284,28 +284,22 @@ const Tab = forwardRef<HTMLLIElement, TabProps>((props, ref) => {
         }
       }
 
-      const img = nativeImage.createFromDataURL(finalURL);
-      if (!img || img.isEmpty()) return;
-      clipboard.writeImage(img);
+      const rawName = (pendingName ?? (tabName || description || props.text) ?? 'tab').trim();
+      const name =
+        String(rawName)
+          .replace(/[^\w.-]+/g, '_')
+          .slice(0, 40) || 'tab';
+      const res = await ipcRenderer.invoke('snapshot:save', {
+        dataURL: finalURL,
+        filename: `tabshot-${name}-${Date.now()}.png`
+      });
+      if (!res?.ok) return;
+      if (res.saved === false) {
+        console.error('[tab] screenshot save failed:', res.error);
+      }
       // Confirm the capture: flash "Screenshot copied ✓" in place of the tab name.
       setShotDone(true);
       setTimeout(() => setShotDone(false), 1600);
-      try {
-        const fs = require('fs');
-        const os = require('os');
-        const path = require('path');
-        const dir = path.join(os.homedir(), '.hyperia', 'snapshots');
-        fs.mkdirSync(dir, {recursive: true});
-        const rawName = (pendingName ?? (tabName || description || props.text) ?? 'tab').trim();
-        const name =
-          String(rawName)
-            .replace(/[^\w.-]+/g, '_')
-            .slice(0, 40) || 'tab';
-        fs.writeFileSync(path.join(dir, `tabshot-${name}-${Date.now()}.png`), img.toPNG());
-      } catch (saveErr) {
-        // clipboard copy already succeeded; disk save is best-effort
-        console.error('[tab] screenshot save failed:', saveErr);
-      }
       /* eslint-enable @typescript-eslint/no-var-requires */
     } catch (err) {
       console.error('[tab] screenshot failed:', err);

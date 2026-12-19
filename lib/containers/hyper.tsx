@@ -9,6 +9,7 @@ import type {HyperState, HyperProps, HyperDispatch} from '../../typings/hyper';
 import * as uiActions from '../actions/ui';
 import {getRegisteredKeys, getCommandHandler, shouldPreventDefault} from '../command-registry';
 import type Terms from '../components/terms';
+import {canAutoFocusTermNow} from '../utils/focus-guard';
 import {connect} from '../utils/plugins';
 
 import {HeaderContainer} from './header';
@@ -62,7 +63,9 @@ const Hyper = forwardRef<HTMLDivElement, HyperProps>((props, ref) => {
     void attachKeyListeners();
   }, [props.lastConfigUpdate]);
   useEffect(() => {
-    handleFocusActive(props.activeSession);
+    if (canAutoFocusTermNow(props.activeSession)) {
+      handleFocusActive(props.activeSession);
+    }
   }, [props.activeSession]);
 
   const handleFocusActive = (uid?: string | null) => {

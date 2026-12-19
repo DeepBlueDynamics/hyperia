@@ -1,4 +1,4 @@
-import {clipboard, shell, ipcRenderer, webUtils, nativeImage, webFrame} from 'electron';
+import {clipboard, shell, ipcRenderer, webUtils, webFrame} from 'electron';
 import React from 'react';
 
 import {CanvasAddon} from '@xterm/addon-canvas';
@@ -24,6 +24,7 @@ import {altArrowSequence} from '../utils/alt-arrow-sequence';
 import {ctrlCaretSequence} from '../utils/ctrl-caret';
 import {isSafeExternalUrl} from '../utils/external-url';
 import {fileBrowserLabel, isLocalDir} from '../utils/file-browser';
+import {canAutoFocusTermNow} from '../utils/focus-guard';
 import {hideForCapture} from '../utils/hide-for-capture';
 import {acceleratorFor} from '../utils/keymaps';
 import {isPlainShell, pickNativeShell} from '../utils/native-shell';
@@ -475,24 +476,17 @@ export default class Term extends React.PureComponent<
         });
       }
       if (!dataURL) return;
-      const img = nativeImage.createFromDataURL(dataURL);
-      if (!img || img.isEmpty()) return;
-      clipboard.writeImage(img);
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const fs = require('fs');
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const os = require('os');
-        const dir = path.join(os.homedir(), '.hyperia', 'snapshots');
-        fs.mkdirSync(dir, {recursive: true});
-        const rawName = (this.props as any).sessionShellName || this.props.uid || 'pane';
-        const name = String(rawName)
-          .replace(/[^\w.-]+/g, '_')
-          .slice(0, 40);
-        fs.writeFileSync(path.join(dir, `termshot-${name}${fullBuffer ? '-full' : ''}-${Date.now()}.png`), img.toPNG());
-      } catch (saveErr) {
-        // clipboard copy already succeeded; disk save is best-effort
-        console.error('[term] screenshot save failed:', saveErr);
+      const rawName = (this.props as any).sessionShellName || this.props.uid || 'pane';
+      const name = String(rawName)
+        .replace(/[^\w.-]+/g, '_')
+        .slice(0, 40);
+      const res = await ipcRenderer.invoke('snapshot:save', {
+        dataURL,
+        filename: `termshot-${name}${fullBuffer ? '-full' : ''}-${Date.now()}.png`
+      });
+      if (!res?.ok) return;
+      if (res.saved === false) {
+        console.error('[term] screenshot save failed:', res.error);
       }
       if (iconEl) {
         const prev = iconEl.className;
@@ -1120,7 +1114,11 @@ export default class Term extends React.PureComponent<
     // field" and ignores — that's the bug where the shortcut letters do nothing
     // until you click the pane. Let the picker own focus itself (NewPanePicker
     // focuses its own root on mount).
-    if (this.props.isTermActive && (this.props as any).sessionProfile !== 'picker') {
+    if (
+      this.props.isTermActive &&
+      (this.props as any).sessionProfile !== 'picker' &&
+      canAutoFocusTermNow(this.props.uid)
+    ) {
       this.term.focus();
     }
 
@@ -2964,7 +2962,7 @@ export default class Term extends React.PureComponent<
       }
     }
 
-    if (this.props.isTermActive && !prevProps.isTermActive) {
+    if (this.props.isTermActive && !prevProps.isTermActive && canAutoFocusTermNow(this.props.uid)) {
       this.focus();
     }
 

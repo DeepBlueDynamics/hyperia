@@ -447,8 +447,8 @@ const reducer: IUiReducer = (state = initial, action) => {
       break;
 
     case SESSION_PTY_DATA:
-      // ignore activity markers for current tab
-      if (action.uid === state.activeUid) {
+      // ignore activity markers for current tab or when already marked active
+      if (action.uid === state.activeUid || state.activityMarkers[action.uid]) {
         break;
       }
 

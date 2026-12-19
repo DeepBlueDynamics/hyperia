@@ -29,6 +29,12 @@ import {resolve} from 'path';
 // Packages
 import {app, BrowserWindow, Menu, screen, ipcMain} from 'electron';
 
+// Ensure packaged builds run React/ReactDOM (externalized in webpack) in
+// production mode rather than loading react-dom.development.js at runtime.
+if (app.isPackaged && !process.env.NODE_ENV) {
+  process.env.NODE_ENV = 'production';
+}
+
 // Windows app identity — set FIRST (before app.name/setName, the userData pin, or
 // any window/tray), but ONLY in a packaged build. Critical: in dev, `yarn start`
 // runs node_modules\electron\dist\electron.exe; if THAT process claimed the same

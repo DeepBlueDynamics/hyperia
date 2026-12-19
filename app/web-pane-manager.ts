@@ -1023,7 +1023,10 @@ export function initWebPaneManager(deps: {configureSession: ConfigureSession}) {
           entry.visible = true;
           const token = (entry.swapToken = (entry.swapToken ?? 0) + 1);
           entry.view.setVisible(nativeVisible(entry));
-          // Keep the still up a couple frames while the native view re-composites,
+          // Re-apply bounds AFTER becoming visible so Linux/Electron
+          // WebContentsView never keeps a stale pre-hover rect (bug_1a03435c72f).
+          positionViews(entry);
+          // Keep the frozen still visible while the native view re-composites,
           // THEN clear it. Clearing in the same tick as showing removed the <img>
           // a frame before the view painted, so the pane bg flashed through when
           // mousing header → page. Bail if a newer transition superseded this one.

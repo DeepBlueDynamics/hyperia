@@ -1670,16 +1670,18 @@ class WebPane_ extends React.PureComponent<WebPaneProps, WebPaneState> {
       this._io = null;
     }
 
-    // Return keyboard focus to the active terminal after the web pane is removed.
-    // The native view captures focus while mounted; without this the xterm
-    // textarea stays unfocused (hollow cursor, input goes nowhere).
-    requestAnimationFrame(() => {
-      if (typeof window.focusActiveTerm === 'function') {
-        window.focusActiveTerm();
-      } else {
-        document.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')?.focus();
-      }
-    });
+    // Return keyboard focus to the active terminal ONLY if this web pane was
+    // actually visible on screen (an agent closing a background web pane must
+    // never steal focus from whatever the human is currently typing in).
+    if (this.state.onScreen !== false) {
+      requestAnimationFrame(() => {
+        if (typeof window.focusActiveTerm === 'function') {
+          window.focusActiveTerm();
+        } else {
+          document.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')?.focus();
+        }
+      });
+    }
   }
 
   onWindowResize = () => {
@@ -1925,30 +1927,19 @@ class WebPane_ extends React.PureComponent<WebPaneProps, WebPaneState> {
         fullPage
       });
       if (!dataURL) return;
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const {clipboard, nativeImage} = require('electron');
-      const img = nativeImage.createFromDataURL(dataURL);
-      if (!img || img.isEmpty()) return;
-      clipboard.writeImage(img);
+      let host = 'page';
       try {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const fs = require('fs');
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const os = require('os');
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const path = require('path');
-        const dir = path.join(os.homedir(), '.hyperia', 'snapshots');
-        fs.mkdirSync(dir, {recursive: true});
-        let host = 'page';
-        try {
-          host = new URL(this.state.activeUrl || this.props.url || '').hostname || 'page';
-        } catch {
-          /* keep 'page' */
-        }
-        fs.writeFileSync(path.join(dir, `webshot-${host}${fullPage ? '-full' : ''}-${Date.now()}.png`), img.toPNG());
-      } catch (saveErr) {
-        // clipboard copy already succeeded; disk save is best-effort
-        console.error('[web-pane] screenshot save failed:', saveErr);
+        host = new URL(this.state.activeUrl || this.props.url || '').hostname || 'page';
+      } catch {
+        /* keep 'page' */
+      }
+      const res = await ipcRenderer.invoke('snapshot:save', {
+        dataURL,
+        filename: `webshot-${host}${fullPage ? '-full' : ''}-${Date.now()}.png`
+      });
+      if (!res?.ok) return;
+      if (res.saved === false) {
+        console.error('[web-pane] screenshot save failed:', res.error);
       }
       // Transient confirmation: swap the camera glyph to a check for ~1.4s.
       if (iconEl) {

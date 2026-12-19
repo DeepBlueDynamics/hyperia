@@ -125,9 +125,30 @@ const regions = new Map<string, PaneRegion>();
 const regionWindows = new WeakSet<BrowserWindow>();
 export const normalizeToastLayerAnchor = (a: unknown): ToastLayerAnchor =>
   a === 'bottom-right' || a === 'center' || a === 'top-right' ? a : 'top';
-// Set once creating a layer throws (e.g. an Electron build where transparent
-// child views don't exist) — the renderer then keeps its DOM toasts.
-let broken = false;
+// Track per-(window, anchor) failures instead of globally disabling every
+// toast layer across all windows when one anchor fails (#24 / #34).
+const failedLayers = new Set<string>();
+const failedWindows = new WeakSet<BrowserWindow>();
+
+function markLayerFailed(win: BrowserWindow, key: string): void {
+  failedLayers.add(key);
+  if (!failedWindows.has(win)) {
+    failedWindows.add(win);
+    win.once('closed', () => {
+      for (const k of Array.from(failedLayers)) {
+        if (k.startsWith(`${win.id}:`)) failedLayers.delete(k);
+      }
+    });
+  }
+}
+
+export function shouldRefocusHostAfterToast(opts: {
+  winDestroyed: boolean;
+  winFocused: boolean;
+  entryStillActive: boolean;
+}): boolean {
+  return !opts.winDestroyed && opts.winFocused && opts.entryStillActive;
+}
 
 // Delay before handing focus back to the host after the layer was clicked —
 // long enough for a click's mousedown/mouseup pair to land on the same view.
@@ -158,7 +179,19 @@ function position(entry: LayerEntry): void {
 
 function applyVisible(entry: LayerEntry): void {
   const show = entry.hasItems && entry.loaded && entry.cssW > 0 && entry.cssH > 0;
+  const wasShown = entry.shown;
+  if (wasShown === show) {
+    reportBounds(entry);
+    return;
+  }
   entry.shown = show;
+  if (show && !entry.win.isDestroyed()) {
+    try {
+      entry.win.contentView.addChildView(entry.view);
+    } catch {
+      /* ignore */
+    }
+  }
   entry.view.setVisible(show);
   reportBounds(entry);
 }
@@ -215,7 +248,7 @@ function ensureLayer(win: BrowserWindow, anchor: ToastLayerAnchor): LayerEntry |
   const key = layerKey(win, anchor);
   const existing = layers.get(key);
   if (existing) return existing;
-  if (broken || win.isDestroyed()) return null;
+  if (failedLayers.has(key) || win.isDestroyed()) return null;
   try {
     const view = new WebContentsView({
       webPreferences: {
@@ -264,11 +297,19 @@ function ensureLayer(win: BrowserWindow, anchor: ToastLayerAnchor): LayerEntry |
       }
       if (entry.pending) wc.send('toast-layer:render', entry.pending);
     });
-    // A click on the layer focuses it natively; give focus back to the host so
-    // the terminal keeps the keyboard (focus-never-steal).
+    // A click on the layer focuses it natively; give focus back to the host
+    // ONLY if this window still owns OS focus (never steal focus from another app).
     wc.on('focus', () => {
       setTimeout(() => {
-        if (!win.isDestroyed() && layers.get(key) === entry) win.webContents.focus();
+        if (
+          shouldRefocusHostAfterToast({
+            winDestroyed: win.isDestroyed(),
+            winFocused: !win.isDestroyed() && win.isFocused(),
+            entryStillActive: layers.get(key) === entry
+          })
+        ) {
+          win.webContents.focus();
+        }
       }, REFOCUS_MS);
     });
     wc.on('render-process-gone', (_e, details) => {
@@ -286,7 +327,7 @@ function ensureLayer(win: BrowserWindow, anchor: ToastLayerAnchor): LayerEntry |
     return entry;
   } catch (err) {
     logFailure(`${anchor} view could not be created: ${err}`);
-    broken = true;
+    markLayerFailed(win, key);
     dropLayer(key);
     return null;
   }
@@ -300,7 +341,7 @@ function ensureLayer(win: BrowserWindow, anchor: ToastLayerAnchor): LayerEntry |
 export function raiseToastLayer(win: BrowserWindow): void {
   if (win.isDestroyed()) return;
   for (const entry of layers.values()) {
-    if (entry.win !== win) continue;
+    if (entry.win !== win || !entry.shown) continue;
     try {
       win.contentView.addChildView(entry.view);
     } catch {
@@ -315,9 +356,9 @@ export function destroyToastLayerForWindow(win: BrowserWindow): void {
   }
 }
 
-/** True when the layer can be used (never tried, or tried and worked). */
+/** True when toast layers can be used (per-anchor failures fall back via IPC). */
 export function toastLayerAvailable(): boolean {
-  return !broken;
+  return true;
 }
 
 let inited = false;
@@ -345,9 +386,10 @@ export function initToastLayer(): void {
     const anchor = normalizeToastLayerAnchor(payload?.anchor);
     // Don't build a view just to tell it there's nothing to show.
     if (items.length === 0 && !layers.has(layerKey(win, anchor))) return;
+    const key = layerKey(win, anchor);
     const entry = ensureLayer(win, anchor);
     if (!entry) {
-      if (items.length) fallBack(win, anchor, broken ? 'layers unavailable' : 'no view');
+      if (items.length) fallBack(win, anchor, failedLayers.has(key) ? 'anchor unavailable' : 'no view');
       return;
     }
     pushRender(entry, {items, theme: payload?.theme, zoom: payload?.zoom, anchor});
@@ -399,6 +441,14 @@ export function initToastLayer(): void {
       toastId: String(action?.toastId ?? ''),
       buttonId: String(action?.buttonId ?? '')
     });
-    entry.win.webContents.focus();
+    if (
+      shouldRefocusHostAfterToast({
+        winDestroyed: entry.win.isDestroyed(),
+        winFocused: entry.win.isFocused(),
+        entryStillActive: true
+      })
+    ) {
+      entry.win.webContents.focus();
+    }
   });
 }

@@ -5,10 +5,11 @@
 // reset. No window is created here.
 
 import {spawn} from 'child_process';
-import {readFileSync, writeFileSync, rmSync} from 'fs';
-import {join} from 'path';
+import {mkdirSync, readFileSync, writeFileSync, rmSync} from 'fs';
+import {homedir} from 'os';
+import {basename, join} from 'path';
 
-import {ipcMain, shell, dialog, BrowserWindow} from 'electron';
+import {clipboard, ipcMain, nativeImage, shell, dialog, BrowserWindow} from 'electron';
 
 import {cfgPath, defaultCfg} from './config/paths';
 
@@ -149,6 +150,33 @@ export function initSettings() {
       }
     }
   );
+
+  // Copy a captured PNG data URL to the clipboard and save it under
+  // ~/.hyperia/snapshots/<filename> in the main process (avoids Electron 41's
+  // deprecated renderer clipboard.writeImage API and surfaces save results).
+  ipcMain.handle('snapshot:save', (_event, {dataURL, filename}: {dataURL: string; filename: string}) => {
+    try {
+      if (!dataURL || typeof dataURL !== 'string') return {ok: false, error: 'empty dataURL'};
+      const img = nativeImage.createFromDataURL(dataURL);
+      if (!img || img.isEmpty()) return {ok: false, error: 'empty image'};
+      clipboard.writeImage(img);
+      const safeName = basename(String(filename || `snapshot-${Date.now()}.png`)).replace(/[^\w.-]+/g, '_');
+      const finalName = safeName.toLowerCase().endsWith('.png') ? safeName : `${safeName}.png`;
+      try {
+        const dir = join(homedir(), '.hyperia', 'snapshots');
+        mkdirSync(dir, {recursive: true});
+        const fullPath = join(dir, finalName);
+        writeFileSync(fullPath, img.toPNG());
+        return {ok: true, saved: true, path: fullPath};
+      } catch (saveErr) {
+        console.error('[snapshot:save] disk write failed:', saveErr);
+        return {ok: true, saved: false, error: String(saveErr)};
+      }
+    } catch (err) {
+      console.error('[snapshot:save] failed:', err);
+      return {ok: false, error: String(err)};
+    }
+  });
 
   ipcMain.handle('pick-shell-executable', async (event) => {
     const win = BrowserWindow.fromWebContents(event.sender) ?? undefined;
