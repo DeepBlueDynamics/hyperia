@@ -15,6 +15,7 @@ const CSI_MAP = {
 	'5~': 'pageup',
 	'6~': 'pagedown',
 	'12~': 'f2',
+	'13~': 'f3',
 	'200~': 'paste-start',
 	'201~': 'paste-end'
 }
@@ -26,7 +27,8 @@ const SS3_MAP = {
 	D: 'left',
 	H: 'home',
 	F: 'end',
-	Q: 'f2'
+	Q: 'f2',
+	R: 'f3'
 }
 
 export function decodeVtInput(chunk) {

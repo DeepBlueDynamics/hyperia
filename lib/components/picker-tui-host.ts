@@ -35,6 +35,7 @@ const AGENT_NAMES = new Set([
 const LS_DEFAULT_AGENT = 'hyperia.picker.defaultAgent';
 const LS_DEFAULT_SESSION = 'hyperia.picker.defaultSession';
 const LS_GHOST_MOTION = 'hyperia.picker.ghostMotion';
+const LS_MENU_ALIGN = 'hyperia.picker.menuAlign';
 const PUBLISHED_VERSION_URL = 'https://deepbluedynamics.com/api/hyperia/version';
 
 const ADD_SHELL_LABEL = '+ add a shell';
@@ -144,9 +145,13 @@ export class PickerTuiHost {
     const hit = hitTest(this.app.state, cell.cols, cell.rows, cell.col, cell.row);
     if (hit) {
       const prevMotion = this.app.state.motion;
+      const prevAlign = this.app.state.menuAlign;
       void this.app.activate(hit);
       if (this.app.state.motion !== prevMotion) {
         writeStore(LS_GHOST_MOTION, this.app.state.motion ? '1' : '0');
+      }
+      if (this.app.state.menuAlign !== prevAlign) {
+        writeStore(LS_MENU_ALIGN, this.app.state.menuAlign);
       }
       this.dirty = true;
       this.paint();
@@ -204,7 +209,8 @@ export class PickerTuiHost {
         shell: defaults.shell,
         agent: defaults.agent,
         restore: defaults.restore,
-        restoreTitle: 'Saved Tabs'
+        restoreTitle: 'Saved Tabs',
+        menuAlign: readStore(LS_MENU_ALIGN) === 'center' ? 'center' : 'left'
       },
       options: (mode: string) => this.loadOptions(mode),
       open: (mode: string, value: string) => this.handleOpen(mode, value),
@@ -400,6 +406,7 @@ export class PickerTuiHost {
     const rows = Math.max(1, this.term.rows || 24);
     const page = Math.max(1, rows - 9);
     const prevMotion = this.app.state.motion;
+    const prevAlign = this.app.state.menuAlign;
 
     for (const ev of events) {
       if (ev.type === 'mouse') {
@@ -421,6 +428,9 @@ export class PickerTuiHost {
 
     if (this.app.state.motion !== prevMotion) {
       writeStore(LS_GHOST_MOTION, this.app.state.motion ? '1' : '0');
+    }
+    if (this.app.state.menuAlign !== prevAlign) {
+      writeStore(LS_MENU_ALIGN, this.app.state.menuAlign);
     }
     this.dirty = true;
     this.paint();

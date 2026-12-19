@@ -3254,14 +3254,13 @@ export default class Term extends React.PureComponent<
     const hideResetShell = w < LADDER.resetShell;
     const hideSplitRightLeft = w < LADDER.splitRightLeft;
     const hideSplitUpDown = w < LADDER.splitUpDown;
-    // A picker pane has no terminal: nothing to navigate, clear or screenshot,
-    // and on the picker these rendered past the pane's left border. So the nav
-    // cluster (nav arrows, clear, screenshot) is hidden there; splits, quick
-    // layout and pulse stay on pickers, subject to the width ladder.
+    // Picker panes host the shared Hyperia Ghost TUI in xterm.js (no PTY), so
+    // cwd history and buffer clear stay off while screenshot and real pane
+    // naming stay enabled up front.
     const onPicker = (this.props as any).sessionProfile === 'picker';
     const hideNavArrows = onPicker || w < LADDER.navArrows;
     const hideClearBuffer = onPicker || w < LADDER.clearBuffer;
-    const hideScreenshot = onPicker || w < LADDER.screenshot;
+    const hideScreenshot = w < LADDER.screenshot;
     const dirIconOnly = w < LADDER.dirIconOnly;
     // Find-bar match counts (xterm reports a 0-based resultIndex).
     const sr = this.state.searchResults as {resultIndex: number; resultCount: number} | undefined;
@@ -3275,14 +3274,11 @@ export default class Term extends React.PureComponent<
     const sessionProfile = (this.props as any).sessionProfile;
     const sessionShellName = (this.props as any).sessionShellName;
     const isPicker = sessionProfile === 'picker';
-    const shellType = isPicker ? 'Chooser' : sessionProfile || 'Shell';
+    const shellType = isPicker ? 'Hyperia' : sessionProfile || 'Shell';
     // Priority:
-    //   1. Picker → "Chooser" (with codename if present).
-    //   2. A real OSC title from the process (claude, etc.) — wins over the
-    //      auto-generated codename so `claude` showing up as "claude (opus
-    //      4.7)" overrides "Shell (Whispering Capybara)".
-    //   3. The cute auto-generated codename → "Shell (Whispering Capybara)".
-    //   4. Bare fallback → "Pane a".
+    //   1. A real OSC title or manual rename from the user/process.
+    //   2. The auto-generated codename → "<Codename> | Hyperia" (picker) or "<Codename> | <Shell>".
+    //   3. Bare fallback → "Pane a".
     const JUNK_TITLE_TOKENS = ['zsh', 'bash', 'sh', 'cmd', 'powershell', 'pwsh', 'wsl', 'node', 'tmux', 'Untitled'];
     const isRealOscTitle =
       sessionManualTitle ||
@@ -3290,28 +3286,22 @@ export default class Term extends React.PureComponent<
         !JUNK_TITLE_TOKENS.some((t) => customTitle.toLowerCase().includes(t)) &&
         !customTitle.includes('/') &&
         !customTitle.includes('\\'));
-    const labelText = isPicker
-      ? 'new pane'
-      : sessionTabName
-        ? sessionTabName
-        : isRealOscTitle
-          ? customTitle
-          : sessionShellName
-            ? `${shellType} (${sessionShellName})`
+    const labelText = sessionTabName
+      ? sessionTabName
+      : isRealOscTitle
+        ? customTitle
+        : sessionShellName
+          ? `${shellType} (${sessionShellName})`
+          : isPicker
+            ? 'Hyperia'
             : `Pane ${splitLabel}`;
 
-    const labelFull = isPicker
-      ? 'new pane'
-      : !isPicker && sessionShellName
-        ? `${sessionShellName} | ${shellType}`
-        : labelText;
-    const labelShort = isPicker ? 'new pane' : sessionShellName ? sessionShellName : labelText;
+    const labelFull = sessionShellName ? `${sessionShellName} | ${shellType}` : labelText;
+    const labelShort = sessionShellName ? sessionShellName : labelText;
 
     const nameLower = (sessionProfile || '').toLowerCase();
-    // Terminal panes show the classic ">_" shell-prompt glyph (rendered mono in
-    // the band) instead of per-shell emojis. Agents (claude) keep a distinct
-    // marker; the new-pane picker keeps its gear.
-    let icon = isPicker ? '⚙️' : '>_';
+    // Terminal panes show ">_"; Hyperia Ghost picker panes show "◆"; Claude keeps "🤖".
+    let icon = isPicker ? '◆' : '>_';
     if (nameLower.includes('claude')) icon = '🤖';
 
     const getStartIdx = (termGroups: Record<string, any>, groupUid: string): number => {
@@ -3339,7 +3329,7 @@ export default class Term extends React.PureComponent<
     const groupUid = this.props.groupUid || '';
     const startIdx = getStartIdx(allTermGroups, groupUid);
 
-    const tint = isPicker ? 'picker' : getPaneTint(startIdx, splitLabel);
+    const tint = getPaneTint(startIdx, splitLabel);
     const showLabelStrip = !!splitLabel || isPicker;
 
     return (
@@ -3423,8 +3413,8 @@ export default class Term extends React.PureComponent<
             ref={this.labelRef}
             paneType="shell"
             paneId={this.props.uid}
-            tint={isPicker ? 'neutral' : (tint as any)}
-            isPlaceholder={isPicker}
+            tint={tint as any}
+            isPlaceholder={false}
             onSwitchShell={
               isPicker
                 ? undefined

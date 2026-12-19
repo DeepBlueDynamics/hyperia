@@ -191,6 +191,13 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 	const start = floor((w - bodyWidth) / 2)
 	let y = large ? 2 : 0
 	const working = s.busy && !s.waiting
+	const centeredText = s.menuAlign === 'center'
+	const putCol = (rowY, str, fg = C.ink, bg, em = false) => {
+		const clipped = clip(str, bodyWidth)
+		const tx = centeredText ? start + max(0, floor((bodyWidth - cells(clipped).length) / 2)) : start
+		if (bg) put(start, rowY, ' '.repeat(bodyWidth), fg, bg, em)
+		put(tx, rowY, clipped, fg, bg, em)
+	}
 	if (picker) {
 		const hasSpace = w >= 46
 		const labelWidth = hasSpace ? 14 : 0
@@ -227,18 +234,23 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		}
 		y += large ? 2 : 1
 	} else if (edit) {
+		if (h >= 14) {
+			put(inset, 0, '‹ Esc  Picker', C.dim)
+			link(inset, 0, 13, 'pick')
+		}
 		const i = actions.indexOf(s.mode)
-		const title = ['Open webpane', 'Shell profile', 'Agent profile', s.live ? 'Restore in new windows' : 'Restore a saved tab'][i]
-		put(inset, y++, clip(title, w - inset * 2), C.mint, undefined, true)
+		const title = ['Open webpane', 'Shell profile', 'Agent profile', s.live && !s.restoreTitle ? 'Restore in new windows' : 'Saved Tabs'][i]
+		putCol(y++, title, C.mint, undefined, true)
+		if (large && y < base - 2) y++
 		const options = s.choices || []
 		const count = max(0, min(options.length, base - y - (s.notice ? 3 : 1), 8))
 		const offset = max(0, min(options.length - count, (s.choiceIndex ?? 0) - count + 1))
 		for (let n = offset; n < offset + count; n++) {
 			const curr = s.choiceIndex === n
-			link(inset, y, w - inset * 2, 'option:' + n)
-			put(inset, y++, clip((curr ? '› ' : '  ') + options[n], w - inset * 2), curr ? C.mint : C.dim)
+			link(start, y, bodyWidth, 'option:' + n)
+			putCol(y++, (curr ? '› ' : '  ') + options[n], curr ? C.mint : C.dim, curr ? '12332f' : undefined, curr)
 		}
-		if (y < base - 1) put(inset, y++, clip(s.mode === 'restore' ? 'Enter a name to restore' : s.live ? 'Open beside the focused pane' : 'Preview beside the focused pane', w - inset * 2), C.low)
+		if (y < base - 1) putCol(y++, s.mode === 'restore' ? 'Enter a name to restore' : s.live ? 'Open beside the focused pane' : 'Preview beside the focused pane', C.low)
 	} else if (cfgMode) {
 		const c = s.config || {}
 		const backLabel = s.mode === 'config' ? '‹ Esc  Picker' : (c.returnMode === 'config' ? '‹ Esc  Config' : '‹ Esc  Back')
@@ -246,70 +258,63 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			: s.mode === 'provider' ? 'Hyperia  /  Provider'
 				: s.mode === 'hertz' ? 'Hyperia  /  Hertz Pi'
 					: 'Hyperia  /  Services'
-		put(inset, 0, backLabel, C.dim)
-		link(inset, 0, backLabel.length, 'back')
-		if (w >= 44) right(0, rightTitle, C.dim)
-		y = 2
-		const availW = w - inset * 2
+		if (h >= 14) {
+			put(inset, 0, backLabel, C.dim)
+			link(inset, 0, backLabel.length, 'back')
+			if (w >= 44) right(0, rightTitle, C.dim)
+		}
+		y = large ? 2 : 1
 		if (s.mode === 'config') {
 			const items = c.items || []
 			const provSummary = (c.savedProvider || s.provider) ? providerLabel(c.savedProvider || s.provider) + ' / ' + (c.savedModel || s.model || '') : 'Unconfigured'
 			const hzSummary = c.hertz ? ((c.hertz.has_token ? 'token set' : 'no token') + ' · ' + (c.hertz.bind_active || '127.0.0.1')) : 'Pi radio pairing'
 			const svcSummary = c.services ? (c.services.ollama?.running ? 'Ollama ●' : 'Ollama ○') + (c.services.nemesis8?.running ? ' · n8 ●' : '') : 'Local daemons'
 			const details = {provider: provSummary, hertz: hzSummary, services: svcSummary, webconfig: '/agent/config'}
-			const boxW = min(availW, 61)
-			const sx = floor((w - boxW) / 2)
+			putCol(y++, 'Hyperia Config', C.mint, undefined, true)
+			if (large && y < base - 2) y++
 			for (let i = 0; i < items.length && y < base - 1; i++) {
 				const it = items[i], active = (c.selected ?? 0) === i
-				const bg = active ? '12332f' : C.field
-				put(sx, y, ' '.repeat(boxW), C.ink, bg)
-				if (active) put(sx, y, '▎', C.mint, bg)
-				put(sx + 2, y, '[' + it.key + ']', active ? C.mint : C.blue, bg)
-				put(sx + 6, y, clip(it.label, max(8, boxW - 22)), active ? C.mint : C.ink, bg, active)
-				const detail = details[it.id] || ''
-				if (boxW >= 42 && detail) {
-					const d = clip(detail, max(8, floor(boxW / 2) - 4))
-					put(sx + boxW - cells(d).length - 1, y, d, C.dim, bg)
-				}
-				link(sx, y, boxW, 'cfg:' + it.id)
-				y += large ? 2 : 1
+				const detail = details[it.id] ? ' · ' + details[it.id] : ''
+				const line = (active ? '› ' : '  ') + '[' + it.key + '] ' + it.label + detail
+				putCol(y, line, active ? C.mint : C.dim, active ? '12332f' : undefined, active)
+				link(start, y, bodyWidth, 'cfg:' + it.id)
+				y++
 			}
 		} else if (s.mode === 'provider') {
-			// Provider tabs strip
-			let px = inset
-			for (const p of CFG_PROVS) {
+			// Provider tabs strip inside centered column
+			const tabWidths = CFG_PROVS.map(p => ('[' + p.key + '] ' + p.label + ' ●').length)
+			const totalTabW = tabWidths.reduce((a, b) => a + b, 0) + (CFG_PROVS.length - 1) * 2
+			let px = centeredText && totalTabW <= bodyWidth ? start + floor((bodyWidth - totalTabW) / 2) : start
+			for (let idxP = 0; idxP < CFG_PROVS.length; idxP++) {
+				const p = CFG_PROVS[idxP]
 				const active = c.provider === p.id
 				const st = c.keyStatus?.[p.id]
 				const dotColor = st === 'ok' ? C.green : (st === 'payment' || st === 'error') ? C.gold : (p.needKey ? (c.keys?.[p.id] ? C.green : C.red) : (st === 'none' ? C.red : C.dim))
 				const text = '[' + p.key + '] ' + p.label + ' '
-				const width = text.length + 2
-				if (px + width > w - inset && px > inset) { px = inset; y++ }
+				const width = text.length + 1
+				if (px + width > start + bodyWidth && px > start) { px = start; y++ }
 				if (y >= base - 2) break
 				const bg = active ? '12332f' : undefined
 				put(px, y, text, active ? C.mint : C.dim, bg, active)
 				put(px + text.length, y, '●', dotColor, bg)
 				link(px, y, width, 'prov:' + p.id)
-				px += width + 1
+				px += width + 2
 			}
 			y += 2
 			// Action bar for active provider
 			const def = CFG_PROVS.find(p => p.id === c.provider) || CFG_PROVS[4]
 			if (y < base - 1) {
-				let ax = inset
-				if (def.needKey) {
-					const has = !!(c.keys?.[def.id] || c.keyStatus?.[def.id] === 'ok')
-					const lbl = has ? '[Ctrl+K] Update API key (set)' : '[Ctrl+K] Set API key'
-					put(ax, y, lbl, has ? C.mint : C.gold)
-					link(ax, y, lbl.length, 'apikey')
-					ax += lbl.length + 3
-				} else {
-					const lbl = '[Ctrl+P] Port: ' + (c.ollamaPort || 11434)
-					put(ax, y, lbl, C.blue)
-					link(ax, y, lbl.length, 'port')
-					ax += lbl.length + 3
-				}
+				const leftLbl = def.needKey
+					? ((c.keys?.[def.id] || c.keyStatus?.[def.id] === 'ok') ? '[Ctrl+K] Update API key (set)' : '[Ctrl+K] Set API key')
+					: ('[Ctrl+P] Port: ' + (c.ollamaPort || 11434))
+				const leftColor = def.needKey ? ((c.keys?.[def.id] || c.keyStatus?.[def.id] === 'ok') ? C.mint : C.gold) : C.blue
 				const saveLbl = '[Enter] Save'
-				if (ax + saveLbl.length <= w - inset) {
+				const pairW = leftLbl.length + 3 + saveLbl.length
+				let ax = centeredText && pairW <= bodyWidth ? start + floor((bodyWidth - pairW) / 2) : start
+				put(ax, y, leftLbl, leftColor)
+				link(ax, y, min(leftLbl.length, w - ax), def.needKey ? 'apikey' : 'port')
+				ax += leftLbl.length + 3
+				if (ax + saveLbl.length <= start + bodyWidth) {
 					put(ax, y, saveLbl, C.mint)
 					link(ax, y, saveLbl.length, 'save_provider')
 				}
@@ -319,9 +324,9 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			const list = c.models || []
 			const room = max(0, base - y - (s.notice ? 3 : 1))
 			if (c.loading && !list.length && y < base - 1) {
-				put(inset, y++, 'Loading models…', C.dim)
+				putCol(y++, 'Loading models…', C.dim)
 			} else if (!list.length && y < base - 1) {
-				put(inset, y++, clip('No matching models — type any model ID below and press Enter to save.', availW), C.dim)
+				putCol(y++, 'No matching models — type any model ID below and press Enter.', C.dim)
 			} else if (room > 0) {
 				const count = min(list.length, room, 10)
 				const selIdx = clampIdx(c.modelIndex ?? 0, list.length)
@@ -329,17 +334,17 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				for (let i = offset; i < offset + count; i++) {
 					const item = list[i], curr = i === selIdx
 					const installed = /\(installed\)$/.test(item.label)
-					const prefix = curr ? '› ' : '  '
-					const line = clip(prefix + item.label, availW)
-					put(inset, y, line, curr ? C.mint : (installed ? C.ink : C.dim), curr ? '12332f' : undefined, curr)
-					link(inset, y, availW, 'model:' + i)
+					putCol(y, (curr ? '› ' : '  ') + item.label, curr ? C.mint : (installed ? C.ink : C.dim), curr ? '12332f' : undefined, curr)
+					link(start, y, bodyWidth, 'model:' + i)
 					y++
 				}
 			}
 		} else if (s.mode === 'hertz') {
 			const hData = c.hertz
+			putCol(y++, 'Hertz / Radio (Pi Setup)', C.mint, undefined, true)
+			if (large && y < base - 2) y++
 			if (c.loading && !hData) {
-				put(inset, y++, 'Loading Hertz / Radio Pi setup…', C.dim)
+				putCol(y++, 'Loading Hertz / Radio Pi setup…', C.dim)
 			} else {
 				const rowsData = [
 					['Radio token', hData?.has_token ? ('set (' + (hData.token_scope || 'radio') + ' scope)') : 'not minted', hData?.has_token ? C.green : C.gold],
@@ -350,17 +355,16 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				]
 				for (const [k, v, col] of rowsData) {
 					if (y >= base - 2) break
-					put(inset, y, k.padEnd(13), C.dim)
-					put(inset + 13, y, clip(v, max(4, availW - 13)), col)
-					y++
+					putCol(y++, k + ': ' + v, col)
 				}
 				y++
 				if (y < base - 1) {
 					const acts = [['M', 'Mint token', 'hertz_mint'], ['R', 'Rotate', 'hertz_rotate'], ['B', 'Toggle bind', 'hertz_bind'], ['U', 'Hertz URL', 'hertz_url']]
-					let ax = inset
+					const totalA = acts.reduce((acc, [k, lbl]) => acc + k.length + lbl.length + 3, 0) + (acts.length - 1) * 2
+					let ax = centeredText && totalA <= bodyWidth ? start + floor((bodyWidth - totalA) / 2) : start
 					for (const [k, lbl, id] of acts) {
 						const len = k.length + lbl.length + 3
-						if (ax + len > w - inset) break
+						if (ax + len > start + bodyWidth) break
 						tip(ax, y, k, lbl, false)
 						link(ax, y, len, id)
 						ax += len + 2
@@ -368,18 +372,20 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					y += 2
 				}
 				if (c.hertzSnippet && y < base - 1) {
-					put(inset, y++, 'Pi .env snippet (drag to select & copy):', C.mint)
+					putCol(y++, 'Pi .env snippet (drag to select & copy):', C.mint)
 					for (const line of String(c.hertzSnippet).split(/\r?\n/)) {
 						if (y >= base - 1) break
-						if (line.trim()) put(inset, y++, clip(line, availW), C.ink)
+						if (line.trim()) putCol(y++, line, C.ink)
 					}
 				}
 				if (c.hertzSsh && y < base - 1) {
-					put(inset, y++, 'SSH tunnel:', C.dim)
-					if (y < base - 1) put(inset, y++, clip(c.hertzSsh, availW), C.blue)
+					putCol(y++, 'SSH tunnel:', C.dim)
+					if (y < base - 1) putCol(y++, c.hertzSsh, C.blue)
 				}
 			}
 		} else if (s.mode === 'services') {
+			putCol(y++, 'Local Services', C.mint, undefined, true)
+			if (large && y < base - 2) y++
 			const sv = c.services || {}
 			const list = [
 				['Ollama', sv.ollama?.running, sv.ollama?.container || 'daemon', 'ollama serve'],
@@ -388,15 +394,17 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			]
 			for (const [name, up, detail, hintTxt] of list) {
 				if (y >= base - 2) break
-				put(inset, y, up ? '●' : '○', up ? C.green : C.low)
-				put(inset + 2, y, name.padEnd(15), C.ink, undefined, true)
-				put(inset + 17, y, clip(up ? ('running' + (detail ? ' · ' + detail : '')) : ('not detected · ' + hintTxt), max(6, availW - 17)), up ? C.mint : C.dim)
-				y += 2
+				const line = (up ? '● ' : '○ ') + name + ' — ' + (up ? ('running' + (detail ? ' · ' + detail : '')) : ('not detected · ' + hintTxt))
+				putCol(y++, line, up ? C.mint : C.dim)
 			}
 			if (y < base - 1) {
-				tip(inset, y, 'R', 'Refresh', false)
-				link(inset, y, 11, 'services_refresh')
 				y++
+				const rx = centeredText ? start + max(0, floor((bodyWidth - 11) / 2)) : start
+				if (y < base - 1) {
+					tip(rx, y, 'R', 'Refresh', false)
+					link(rx, y, 11, 'services_refresh')
+					y++
+				}
 			}
 		}
 	} else {
@@ -491,11 +499,19 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 								: working ? 'Esc interrupt'
 									: 'Enter send   /provider   /config   Esc picker'
 	const side = s.motion === false ? 'F2 effects off' : 'F2 effects on'
+	const alignLabel = (edit || cfgMode) ? (centeredText ? 'F3 align: center' : 'F3 align: left') : ''
+	let rightEdge = w - inset
 	if (w >= foot.length + side.length + 2 * inset + 2) {
-		right(help, side, C.low)
-		link(w - inset - side.length, help, side.length, 'motion')
+		rightEdge -= side.length
+		put(rightEdge, help, side, C.low)
+		link(rightEdge, help, side.length, 'motion')
 	}
-	put(inset, help, clip(foot, w - inset * 2), C.dim)
+	if (alignLabel && rightEdge - alignLabel.length - 3 >= inset + foot.length) {
+		rightEdge -= alignLabel.length + 3
+		put(rightEdge, help, alignLabel, C.blue)
+		link(rightEdge, help, alignLabel.length, 'align')
+	}
+	put(inset, help, clip(foot, max(0, rightEdge - inset - 1)), C.dim)
 	return {grid, hits}
 }
 export function hitTest(state, w, h, x, y) {

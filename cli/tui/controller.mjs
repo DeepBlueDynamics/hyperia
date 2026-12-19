@@ -125,6 +125,7 @@ export function controller({
 		waiting: false,
 		notice: live ? warning : '',
 		motion,
+		menuAlign: 'left',
 		scroll: 0,
 		// In-TUI /config, /provider, /hertz, /services state
 		config: {
@@ -862,6 +863,7 @@ export function controller({
 		if (!mode || state.busy || widget || paste) return
 		if (mode === 'pick') return switchTo('pick')
 		if (mode === 'motion') { state.motion = !state.motion; return }
+		if (mode === 'align') { state.menuAlign = state.menuAlign === 'center' ? 'left' : 'center'; return }
 		if (mode === 'back') {
 			const ret = state.config.returnMode || 'pick'
 			if (ret === 'config') return openConfigHub('pick')
@@ -1023,6 +1025,7 @@ export function controller({
 			return
 		}
 		if (name === 'f2') { state.motion = !state.motion; return }
+		if (name === 'f3') { state.menuAlign = state.menuAlign === 'center' ? 'left' : 'center'; return }
 		if (state.mode === 'chat' && (name === 'pageup' || name === 'pagedown')) {
 			state.scroll = Math.max(0, state.scroll + (name === 'pageup' ? page : -page))
 			return
