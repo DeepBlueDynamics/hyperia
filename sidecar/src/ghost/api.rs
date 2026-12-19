@@ -1220,33 +1220,38 @@ pub async fn get_agent_models() -> Json<serde_json::Value> {
         let (ollama_tags, anthropic_live, openai_live, grok_live, gemini_live) =
             tokio::join!(f_ollama, f_anthropic, f_openai, f_grok, f_gemini);
 
-        // Ollama: put ALL locally installed tags first, followed by curated recommendations.
+        // Ollama: when local Ollama has installed models, show ONLY models
+        // actually installed in `/api/tags` so every pickable option works
+        // immediately (no surprise 404s from unpulled recommendations).
+        // Fall back to OLLAMA_CURATED only when nothing is installed yet.
         if let Some(installed) = ollama_tags {
-            let curated = val["providers"]["ollama"]["models"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            let mut merged: Vec<serde_json::Value> = Vec::new();
-            for id in installed {
-                if !merged.iter().any(|m| m["id"].as_str() == Some(id.as_str())) {
-                    merged.push(serde_json::json!({
-                        "id": id,
-                        "label": format!("{} (installed)", id),
-                    }));
-                }
-            }
-            for item in curated {
-                if let Some(id) = item["id"].as_str() {
-                    if !merged.iter().any(|m| m["id"].as_str() == Some(id)) {
-                        merged.push(item);
+            if !installed.is_empty() {
+                let mut ready: Vec<serde_json::Value> = Vec::new();
+                for id in installed {
+                    if !ready.iter().any(|m| m["id"].as_str() == Some(id.as_str())) {
+                        ready.push(serde_json::json!({
+                            "id": id,
+                            "label": format!("{} (installed)", id),
+                        }));
                     }
                 }
+                val["providers"]["ollama"]["models"] = serde_json::json!(ready);
+            } else {
+                let fallback: Vec<serde_json::Value> = val["providers"]["ollama"]["models"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mut item| {
+                        if let Some(id) = item["id"].as_str() {
+                            item["label"] = serde_json::json!(format!("{} (not pulled)", id));
+                        }
+                        item
+                    })
+                    .collect();
+                val["providers"]["ollama"]["models"] = serde_json::json!(fallback);
             }
-            val["providers"]["ollama"]["models"] = serde_json::json!(merged);
         }
-
-        // Cloud providers: merge every live model from the user's account into the catalog
-        // so all cloud models are selectable without waiting on a static list.
         let merge_cloud = |val: &mut serde_json::Value, cat: &str, live: Option<Vec<(String, String)>>| {
             let Some(live_models) = live else { return };
             if live_models.is_empty() { return; }

@@ -77,7 +77,7 @@ test('/config opens top-level hub, /provider switches model, masks API key, and 
 	const {origin, posts, getSaved} = await mockSidecar(t)
 	const app = controller({live: true, inlineConfig: true, sidecarOrigin: origin})
 	await app.connect()
-	assert.match(app.state.notice, /ollama pull glm-5\.3-flash/)
+	assert.match(app.state.notice, /glm-5\.3-flash.*not pulled/)
 
 	// Clicking [C] opens /config hub when inlineConfig is enabled
 	await app.key('c')

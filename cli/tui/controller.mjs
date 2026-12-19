@@ -213,18 +213,16 @@ export function controller({
 			readyNotice = warning
 		}
 		if (prov === 'ollama' && dbg.ollama_reachable === false) {
-			const msg = 'Ollama isn’t reachable. Start Ollama (`ollama serve`) or run /provider to pick a cloud provider.'
-			if (id === probe) readyNotice = msg
-			throw new PublicError(msg)
+			if (id === probe) readyNotice = 'Ollama offline · start ollama serve or run /provider'
+			throw new PublicError('Ollama isn’t reachable. Start Ollama (`ollama serve`) or run /provider to pick a cloud provider.')
 		}
 		if (prov === 'ollama' && dbg.model_installed === false) {
 			const installed = Array.isArray(dbg.installed_models) ? dbg.installed_models.map(single).filter(Boolean) : []
 			const avail = installed.length
 				? ' Installed: ' + installed.slice(0, 5).join(', ') + '.'
 				: ''
-			const msg = `Model '${cleanModel}' isn’t pulled in Ollama. Fix: run \`ollama pull ${cleanModel}\` (or \`ollama pull qwen3:8b\`), or run /provider to pick one.${avail}`
-			if (id === probe) readyNotice = msg
-			throw new PublicError(msg)
+			if (id === probe) readyNotice = `Model '${cleanModel}' not pulled · run /provider to pick an installed model`
+			throw new PublicError(`Model '${cleanModel}' isn’t pulled in Ollama. Fix: run \`ollama pull ${cleanModel}\` (or \`ollama pull qwen3:8b\`), or run /provider to pick one.${avail}`)
 		}
 		return status
 	}
@@ -235,7 +233,9 @@ export function controller({
 		} catch (error) {
 			if (probe > 1) return
 			if (state.model === 'Checking…') state.model = 'Offline'
-			readyNotice = error instanceof PublicError ? error.message : 'Cannot reach the Hyperia sidecar.'
+			if (readyNotice === warning) {
+				readyNotice = error instanceof PublicError ? error.message : 'Cannot reach the Hyperia sidecar.'
+			}
 			if (!state.busy && ['pick', 'chat'].includes(state.mode)) state.notice = readyNotice
 		}
 		onChange()
