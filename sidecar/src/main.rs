@@ -1454,8 +1454,11 @@ async fn post_identity_agent(State(state): State<AppState>, headers: HeaderMap, 
     let binding = if let identity::CallerIdentity::Pane { pane, .. } = &caller {
         match messaging::context().and_then(|store| store.bindings.verify_and_bind(
             &rec.name, pane, msgbus::mailbox::ProofOfResidency::System, |_, _| false
-        ).map_err(messaging::mailbox_error)) {
-            Ok(binding) => Some(binding),
+        ).map(|b| (store, b)).map_err(messaging::mailbox_error)) {
+            Ok((store, binding)) => {
+                let _ = messaging::reclaim_on_bind(&state.bridge, store, &rec.name, pane, true).await;
+                Some(binding)
+            }
             Err((status, Json(error))) => return (status, error.to_string()),
         }
     } else { None };

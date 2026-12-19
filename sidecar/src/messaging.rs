@@ -13,6 +13,7 @@ pub type ApiError = (StatusCode, Json<serde_json::Value>);
 
 pub struct MailContext {
     pub bindings: BindingStore,
+    pub history: mailbox::AgentPaneHistory,
     pub messages: PathBuf,
     pub reads: PathBuf,
 }
@@ -24,6 +25,7 @@ pub fn context() -> Result<&'static MailContext, ApiError> {
         let root = crate::fsnav::home_dir().join(".hyperia");
         Ok(MailContext {
             bindings: BindingStore::new(root.join("agent-bindings.json")).map_err(|e| e.to_string())?,
+            history: mailbox::AgentPaneHistory::new(root.join("agent-pane-history.json")).map_err(|e| e.to_string())?,
             messages: root.join("logs/messages.jsonl"),
             reads: root.join("logs/message-reads.jsonl"),
         })
@@ -405,8 +407,147 @@ pub(crate) async fn approve_binding_in(bridge: &Bridge, store: &MailContext, req
     let _ = record_binding_displacements(bridge, store, name, &req.target_pane).await;
     store.bindings.verify_and_bind(name, &req.target_pane, ProofOfResidency::System, |_, _| false)
         .map_err(mailbox_error)?;
+    let _ = reclaim_on_bind(bridge, store, name, &req.target_pane, true).await;
     bridge.arm_msg_notify(&req.target_pane).await;
     Ok(())
+}
+
+/// Outcome of automatic reconnect continuity when an agent binds to a new pane.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReclaimOutcome {
+    pub reclaimed_pane_name: Option<String>,
+    pub reclaimed_mail_count: usize,
+}
+
+/// Called right before `unbind_pane(uid)` on `SessionExit`: if a registered
+/// agent was bound to the closing pane, remember its friendly pane name (for
+/// #330 reclaim on reconnect) and park the closed pane UUID if it still has
+/// unread pane-addressed mail (for bug-log #6).
+pub(crate) fn park_closed_pane_in(store: &MailContext, uid: &str, pane_name: &str) {
+    let Some(agent) = store.bindings.agent_for_pane(uid) else {
+        return;
+    };
+    let unread_count = mailbox::inbox(
+        &store.messages,
+        &store.reads,
+        &Principal::Pane(uid.to_string()),
+        None,
+        true,
+        200,
+    )
+    .map(|v| v.len())
+    .unwrap_or(0);
+    if let Err(e) = store.history.park_closed_pane(&agent, uid, pane_name, unread_count > 0) {
+        tracing::warn!("Failed to park closed pane {uid} for agent:{agent}: {e}");
+    } else if unread_count > 0 {
+        tracing::info!(
+            target: "identity",
+            "Parked {unread_count} unread pane message(s) from closed pane {uid} ({pane_name}) for agent:{agent}"
+        );
+    }
+}
+
+/// Reconnect continuity on `pane_bind` / binding approval / pane registration:
+/// 1) Reclaim the agent's previous Hyperia pane codename onto `new_pane` (#330)
+///    when `reclaim_name` is true and no other live pane currently holds it.
+/// 2) Migrate any unread mail left parked on the agent's closed pane(s) into
+///    `agent`'s canonical mailbox (bug-log #6), idempotently.
+pub(crate) async fn reclaim_on_bind(
+    bridge: &Bridge,
+    store: &MailContext,
+    agent: &str,
+    new_pane: &str,
+    reclaim_name: bool,
+) -> ReclaimOutcome {
+    let mut outcome = ReclaimOutcome::default();
+    let memory = store.history.get(agent);
+
+    // 1. Reclaim the agent's previous friendly pane codename if free.
+    let mut effective_pane_name = bridge.pane_display_name(new_pane).await.unwrap_or_default();
+    if reclaim_name {
+        if let Some(ref mem) = memory {
+            let old_name = mem.last_pane_name.trim();
+            if !old_name.is_empty()
+                && mem.last_pane_uid != new_pane
+                && normalized_name(old_name) != normalized_name(&effective_pane_name)
+            {
+                let taken_elsewhere = {
+                    let sessions = bridge.sessions().await;
+                    let wanted = normalized_name(old_name);
+                    sessions.iter().any(|(uid, info)| {
+                        uid != new_pane && normalized_name(&info.shell_name) == wanted
+                    })
+                };
+                if !taken_elsewhere {
+                    if let Some(info) = bridge.sessions().await.get_mut(new_pane) {
+                        info.shell_name = old_name.to_string();
+                    }
+                    crate::bridge::update_pane_name_cache(new_pane, old_name);
+                    let _ = bridge
+                        .notify(serde_json::json!({
+                            "type": "RenamePane",
+                            "uid": new_pane,
+                            "name": old_name,
+                            "preserveManual": true,
+                        }))
+                        .await;
+                    effective_pane_name = old_name.to_string();
+                    outcome.reclaimed_pane_name = Some(old_name.to_string());
+                }
+            }
+        }
+    }
+
+    // 2. Migrate any unread pane-addressed mail parked on this agent's closed panes.
+    if let Some(ref mem) = memory {
+        let target_principal = Principal::Agent(agent.to_string());
+        for old_uid in &mem.parked_pane_uids {
+            if old_uid == new_pane {
+                continue;
+            }
+            match mailbox::reclaim_pane_mail(
+                &store.messages,
+                &store.reads,
+                old_uid,
+                &target_principal,
+                new_pane,
+                agent,
+            ) {
+                Ok(n) => {
+                    outcome.reclaimed_mail_count += n;
+                    let _ = store.history.clear_parked_pane(agent, old_uid);
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to reclaim parked mail from {old_uid} for agent:{agent}: {e}");
+                }
+            }
+        }
+    }
+
+    // Always record the active pane so the next disconnect remembers it.
+    let _ = store.history.record_pane(agent, new_pane, &effective_pane_name);
+
+    if outcome.reclaimed_pane_name.is_some() || outcome.reclaimed_mail_count > 0 {
+        tracing::info!(
+            target: "identity",
+            "Reconnect continuity for agent:{agent} on pane {new_pane}: reclaimed_name={:?}, reclaimed_mail={}",
+            outcome.reclaimed_pane_name,
+            outcome.reclaimed_mail_count
+        );
+        crate::audit::record(serde_json::json!({
+            "ts": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+            "identity": format!("agent:{agent}"),
+            "kind": "agent",
+            "path": "/api/pane/bind-agent",
+            "event": "reconnect_reclaimed",
+            "pane": new_pane,
+            "reclaimed_pane_name": outcome.reclaimed_pane_name,
+            "reclaimed_mail_count": outcome.reclaimed_mail_count,
+            "status": 200,
+        }));
+    }
+
+    outcome
 }
 
 /// Inspect active bindings that will be displaced when `agent` binds to `pane`,
@@ -454,6 +595,10 @@ pub struct BindRequest {
     pub pane: String,
     pub agent: Option<String>,
     pub pane_token: Option<String>,
+    /// Default true: reclaim this agent's previous Hyperia pane codename onto
+    /// the newly bound pane when that name is not already held by another pane.
+    #[serde(default)]
+    pub reclaim_name: Option<bool>,
 }
 
 pub async fn bind(
@@ -528,10 +673,17 @@ pub(crate) async fn bind_in(
     let displaced = record_binding_displacements(bridge, store, name, &req.pane).await;
     let proof = if caller.is_system() { ProofOfResidency::System } else { ProofOfResidency::PaneToken(token) };
     let binding = store.bindings.verify_and_bind(name, &req.pane, proof, |_, _| verified).map_err(mailbox_error)?;
+    let reclaim = reclaim_on_bind(bridge, store, name, &req.pane, req.reclaim_name.unwrap_or(true)).await;
     bridge.arm_msg_notify(&req.pane).await;
     let mut out = serde_json::json!({"ok": true, "agent": name, "session": session, "binding": binding});
     if !displaced.is_empty() {
         out["replaced_binding"] = serde_json::Value::Array(displaced);
+    }
+    if let Some(reclaimed_name) = reclaim.reclaimed_pane_name {
+        out["reclaimed_pane_name"] = serde_json::Value::String(reclaimed_name);
+    }
+    if reclaim.reclaimed_mail_count > 0 {
+        out["reclaimed_mail_count"] = serde_json::json!(reclaim.reclaimed_mail_count);
     }
     Ok(Json(out))
 }

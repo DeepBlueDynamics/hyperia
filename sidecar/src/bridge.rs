@@ -2406,6 +2406,13 @@ impl Bridge {
                 if changed {
                     pane_names::set(uid, &name);
                 }
+                if !name.is_empty() {
+                    if let Ok(mail) = crate::messaging::context() {
+                        if let Some(agent) = mail.bindings.agent_for_pane(uid) {
+                            let _ = mail.history.record_pane(&agent, uid, &name);
+                        }
+                    }
+                }
             }
 
             "SessionLayout" => {
@@ -2505,7 +2512,9 @@ impl Bridge {
             "SessionExit" => {
                 let uid = msg["uid"].as_str().unwrap_or("");
                 tracing::info!("Session exited: {uid}");
-                self.inner.sessions.lock().await.remove(uid);
+                let closed_name = self.inner.sessions.lock().await.remove(uid)
+                    .map(|s| s.shell_name)
+                    .unwrap_or_default();
                 // Revoke any cross-pane grants/prompts tied to the closed pane,
                 // and close their prompts in the UI right away. The source OR
                 // destination pane is gone, so there is nothing left to decide.
@@ -2526,6 +2535,7 @@ impl Bridge {
                     tracing::warn!("Failed to revoke MCP sessions for closed pane {uid}: {e}");
                 }
                 if let Ok(mail) = crate::messaging::context() {
+                    crate::messaging::park_closed_pane_in(mail, uid, &closed_name);
                     if let Err(e) = mail.bindings.unbind_pane(uid) {
                         tracing::warn!("Failed to unbind closed pane {uid}: {e}");
                     }
@@ -2756,6 +2766,12 @@ where
             w.touch(std::time::Instant::now());
         }
     }
+}
+
+/// Update the on-disk pane-name cache (e.g. when reconnect continuity reclaims
+/// a previous codename onto a newly bound pane).
+pub(crate) fn update_pane_name_cache(uid: &str, name: &str) {
+    pane_names::set(uid, name);
 }
 
 /// Pane names on disk (~/.hyperia/pane-names.json), so a sidecar restart

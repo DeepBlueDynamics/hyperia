@@ -20,7 +20,7 @@ pub mod mailbox;
 
 pub use mailbox::{
     acknowledge_message, check_inbox, generate_message_id, matches_recipient, matches_sender,
-    send_message, BindingRecord, BindingStore, MailboxError, MessageEnvelope, Principal,
+    reclaim_pane_mail, send_message, AgentPaneHistory, AgentPaneMemory, BindingRecord, BindingStore, MailboxError, MessageEnvelope, Principal,
     ProofOfResidency, ReadReceipt, SearchScope, SendParams,
 };
 

@@ -1093,6 +1093,10 @@ function handleCommand(msg: Record<string, unknown>) {
       const name = msg.name as string;
       const tracked = trackedSessions.get(uid);
       if (tracked && name) {
+        if (msg.preserveManual && tracked.manualTitle) {
+          sendResult(seq, JSON.stringify({ok: true, pane: uid, preservedManual: true}));
+          break;
+        }
         const win = getHyperiaWindowById(tracked.windowId);
         if (win) win.rpc.emit('session rename pane', {uid, name});
         send({type: 'SessionName', uid, name});

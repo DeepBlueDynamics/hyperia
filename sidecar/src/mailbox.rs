@@ -234,6 +234,93 @@ impl<'a> Reader<'a> {
 }
 
 /// How a message reached a reader.
+/// Migrate any unread mail addressed to a closed pane (`pane:<old_pane_uid>`)
+/// into `target_agent`'s canonical mailbox on reconnect, acknowledging the
+/// closed-pane copy so it is never migrated twice. Idempotent across crashes.
+pub fn reclaim_pane_mail(
+    messages_path: &Path,
+    reads_path: &Path,
+    old_pane_uid: &str,
+    target_agent: &Principal,
+    new_pane_uid: &str,
+    target_label: &str,
+) -> Result<usize, MailboxError> {
+    let old_pane_uid = old_pane_uid.trim();
+    if old_pane_uid.is_empty() {
+        return Ok(0);
+    }
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old_principal = Principal::Pane(old_pane_uid.to_string());
+    let mut unread = inbox_locked(
+        messages_path,
+        reads_path,
+        &Reader::new(&old_principal, None),
+        true,
+        200,
+    )?;
+    if unread.is_empty() {
+        return Ok(0);
+    }
+    // Preserve chronological order (inbox_locked returns newest-first).
+    unread.reverse();
+
+    let existing_msgs = if messages_path.exists() {
+        std::fs::read_to_string(messages_path)?
+    } else {
+        String::new()
+    };
+    let mut existing_keys: HashSet<String> = HashSet::new();
+    for line in existing_msgs.lines() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Some(k) = v["idempotencyKey"].as_str().filter(|s| !s.is_empty()) {
+                existing_keys.insert(k.to_string());
+            }
+        }
+    }
+
+    let to_key = target_agent.to_key();
+    let old_key = old_principal.to_key();
+    let mut migrated = 0usize;
+
+    for env in unread {
+        let reclaim_key = format!("reclaim:{old_pane_uid}:{}", env.id);
+        if !existing_keys.contains(&reclaim_key) {
+            let ts = now_ms();
+            let new_id = generate_message_id(ts)?;
+            let forwarded = MessageEnvelope {
+                id: new_id,
+                ts,
+                to_principal: to_key.clone(),
+                from_principal: env.from_principal.clone(),
+                idempotency_key: Some(reclaim_key.clone()),
+                to_pane: new_pane_uid.to_string(),
+                from_pane: env.from_pane.clone(),
+                to_label: target_label.to_string(),
+                from_label: env.from_label.clone(),
+                from_kind: env.from_kind.clone(),
+                subject: env.subject.clone(),
+                body: env.body.clone(),
+                delivery_state: "stored".to_string(),
+                read: false,
+            };
+            append_line(messages_path, &serde_json::to_string(&forwarded)?)?;
+            existing_keys.insert(reclaim_key);
+            migrated += 1;
+        }
+        // Mark the closed-pane copy read so it won't be migrated again.
+        let receipt = ReadReceipt {
+            msg_id: env.id,
+            reader_principal: old_key.clone(),
+            reader_label: to_key.clone(),
+            ts: now_ms(),
+            on_behalf_of: None,
+        };
+        append_line(reads_path, &serde_json::to_string(&receipt)?)?;
+    }
+
+    Ok(migrated)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Via {
     /// Addressed to the reader, its delegated pane, or a legacy label.
@@ -454,6 +541,186 @@ impl BindingStore {
 
     pub fn list(&self) -> Vec<BindingRecord> {
         self.records.lock().unwrap().clone()
+    }
+}
+
+/// Persistent per-agent pane continuity record: remembers an agent's last
+/// Hyperia pane codename (for #330 reclaim on reconnect) and any closed pane
+/// UUIDs that still have parked unread pane-addressed mail (for bug-log #6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPaneMemory {
+    pub agent: String,
+    #[serde(default)]
+    pub last_pane_uid: String,
+    #[serde(default)]
+    pub last_pane_name: String,
+    #[serde(default)]
+    pub parked_pane_uids: Vec<String>,
+    pub updated_ms: u64,
+}
+
+const MAX_PARKED_PANES_PER_AGENT: usize = 8;
+
+/// Atomic, file-backed store for [`AgentPaneMemory`] (`~/.hyperia/agent-pane-history.json`).
+pub struct AgentPaneHistory {
+    path: PathBuf,
+    records: Mutex<Vec<AgentPaneMemory>>,
+}
+
+impl AgentPaneHistory {
+    pub fn new(path: PathBuf) -> Result<Self, MailboxError> {
+        let records = Self::load_file(&path)?;
+        Ok(Self {
+            path,
+            records: Mutex::new(records),
+        })
+    }
+
+    fn load_file(path: &Path) -> Result<Vec<AgentPaneMemory>, MailboxError> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let data = std::fs::read_to_string(path)?;
+        if data.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        match serde_json::from_str::<Vec<AgentPaneMemory>>(&data) {
+            Ok(records) => Ok(records),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    fn save_file(&self, records: &[AgentPaneMemory]) -> Result<(), MailboxError> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temp_path = self.path.with_extension(format!("tmp.{}", now_ms()));
+        let json = serde_json::to_string_pretty(records)?;
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&temp_path)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_data()?;
+        }
+        std::fs::rename(&temp_path, &self.path)?;
+        Ok(())
+    }
+
+    pub fn get(&self, agent: &str) -> Option<AgentPaneMemory> {
+        let recs = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        recs.iter().find(|r| r.agent == agent).cloned()
+    }
+
+    /// Record the agent's current live pane UID and friendly codename.
+    /// Skips disk writes when unchanged.
+    pub fn record_pane(&self, agent: &str, pane_uid: &str, pane_name: &str) -> Result<(), MailboxError> {
+        let agent = agent.trim();
+        let pane_uid = pane_uid.trim();
+        let pane_name = pane_name.trim();
+        if agent.is_empty() || pane_uid.is_empty() {
+            return Ok(());
+        }
+        let mut recs = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut staged = recs.clone();
+        let changed = if let Some(entry) = staged.iter_mut().find(|r| r.agent == agent) {
+            let mut c = false;
+            if entry.last_pane_uid != pane_uid {
+                entry.last_pane_uid = pane_uid.to_string();
+                c = true;
+            }
+            if !pane_name.is_empty() && entry.last_pane_name != pane_name {
+                entry.last_pane_name = pane_name.to_string();
+                c = true;
+            }
+            if c {
+                entry.updated_ms = now_ms();
+            }
+            c
+        } else {
+            staged.push(AgentPaneMemory {
+                agent: agent.to_string(),
+                last_pane_uid: pane_uid.to_string(),
+                last_pane_name: pane_name.to_string(),
+                parked_pane_uids: Vec::new(),
+                updated_ms: now_ms(),
+            });
+            true
+        };
+        if changed {
+            self.save_file(&staged)?;
+            *recs = staged;
+        }
+        Ok(())
+    }
+
+    /// Remember a closing pane's name and optionally park its UUID when it
+    /// closes with unread pane-addressed mail waiting to be reclaimed.
+    pub fn park_closed_pane(
+        &self,
+        agent: &str,
+        pane_uid: &str,
+        pane_name: &str,
+        has_unread_mail: bool,
+    ) -> Result<(), MailboxError> {
+        let agent = agent.trim();
+        let pane_uid = pane_uid.trim();
+        let pane_name = pane_name.trim();
+        if agent.is_empty() || pane_uid.is_empty() {
+            return Ok(());
+        }
+        let mut recs = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut staged = recs.clone();
+        let entry = if let Some(e) = staged.iter_mut().find(|r| r.agent == agent) {
+            e
+        } else {
+            staged.push(AgentPaneMemory {
+                agent: agent.to_string(),
+                last_pane_uid: pane_uid.to_string(),
+                last_pane_name: pane_name.to_string(),
+                parked_pane_uids: Vec::new(),
+                updated_ms: now_ms(),
+            });
+            staged.last_mut().unwrap()
+        };
+        entry.last_pane_uid = pane_uid.to_string();
+        if !pane_name.is_empty() {
+            entry.last_pane_name = pane_name.to_string();
+        }
+        if has_unread_mail && !entry.parked_pane_uids.iter().any(|u| u == pane_uid) {
+            entry.parked_pane_uids.push(pane_uid.to_string());
+            if entry.parked_pane_uids.len() > MAX_PARKED_PANES_PER_AGENT {
+                let excess = entry.parked_pane_uids.len() - MAX_PARKED_PANES_PER_AGENT;
+                entry.parked_pane_uids.drain(0..excess);
+            }
+        }
+        entry.updated_ms = now_ms();
+        self.save_file(&staged)?;
+        *recs = staged;
+        Ok(())
+    }
+
+    /// Clear a closed pane UID from `agent`'s parked list once its unread mail
+    /// has been reclaimed.
+    pub fn clear_parked_pane(&self, agent: &str, old_pane_uid: &str) -> Result<bool, MailboxError> {
+        let mut recs = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut staged = recs.clone();
+        let mut changed = false;
+        if let Some(entry) = staged.iter_mut().find(|r| r.agent == agent) {
+            let before = entry.parked_pane_uids.len();
+            entry.parked_pane_uids.retain(|u| u != old_pane_uid);
+            if entry.parked_pane_uids.len() != before {
+                entry.updated_ms = now_ms();
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_file(&staged)?;
+            *recs = staged;
+        }
+        Ok(changed)
     }
 }
 
@@ -1767,5 +2034,48 @@ mod tests {
 
         let res = BindingStore::new(bindings_p);
         assert!(res.is_err(), "BindingStore::new must return Error on malformed data, not silently reset");
+    }
+
+    #[test]
+    fn reclaim_pane_mail_migrates_unread_only_and_is_idempotent() {
+        let (msgs, reads, _) = temp_test_paths("reclaim_mail");
+        let old_pane = Principal::Pane("pane-old-1".into());
+        let agent = Principal::Agent("nemesis8/n8-merry-eel".into());
+
+        // One read message + two unread messages addressed to the old pane.
+        let read_id = send_test_mail(&msgs, &old_pane, "pane-old-1");
+        acknowledge_message(&reads, &msgs, &read_id, &old_pane, None).unwrap();
+        let _u1 = send_test_mail(&msgs, &old_pane, "pane-old-1");
+        let _u2 = send_test_mail(&msgs, &old_pane, "pane-old-1");
+
+        let count = reclaim_pane_mail(
+            &msgs,
+            &reads,
+            "pane-old-1",
+            &agent,
+            "pane-new-2",
+            "nemesis8/n8-merry-eel",
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+
+        // Agent mailbox now holds both migrated unread messages; old pane has 0 unread.
+        let agent_unread = inbox(&msgs, &reads, &agent, Some("pane-new-2"), true, 20).unwrap();
+        assert_eq!(agent_unread.len(), 2);
+        let old_unread = inbox(&msgs, &reads, &old_pane, None, true, 20).unwrap();
+        assert!(old_unread.is_empty());
+
+        // Re-running reclaim is a clean no-op (zero duplicates).
+        let again = reclaim_pane_mail(
+            &msgs,
+            &reads,
+            "pane-old-1",
+            &agent,
+            "pane-new-2",
+            "nemesis8/n8-merry-eel",
+        )
+        .unwrap();
+        assert_eq!(again, 0);
+        assert_eq!(inbox(&msgs, &reads, &agent, Some("pane-new-2"), true, 20).unwrap().len(), 2);
     }
 }

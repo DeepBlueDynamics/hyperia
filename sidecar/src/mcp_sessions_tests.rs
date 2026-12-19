@@ -25,6 +25,7 @@ impl Fixture {
     fn mail(&self) -> crate::messaging::MailContext {
         crate::messaging::MailContext {
             bindings: mailbox::BindingStore::new(self.dir.join("bindings.json")).unwrap(),
+            history: mailbox::AgentPaneHistory::new(self.dir.join("pane-history.json")).unwrap(),
             messages: self.dir.join("messages.jsonl"),
             reads: self.dir.join("reads.jsonl"),
         }
@@ -514,7 +515,7 @@ async fn pane_bind_from_a_child_binds_its_registered_parent() {
     add_pane(&bridge, &pane).await;
     let token = bridge.perms().token_for(&pane).await;
     let request = |agent: Option<&str>| crate::messaging::BindRequest {
-        pane: pane.clone(), agent: agent.map(String::from), pane_token: Some(token.clone()),
+        pane: pane.clone(), agent: agent.map(String::from), pane_token: Some(token.clone()), reclaim_name: None,
     };
 
     let bound = crate::messaging::bind_in(&bridge, &mail, &agent(&child.name), request(None)).await.unwrap().0;
@@ -726,4 +727,67 @@ async fn whoami_returns_pane_name_and_flags_physical_pane_mismatch() {
     assert_eq!(mismatched["pane_match"], false);
     assert!(mismatched["pane_mismatch_warning"].as_str().unwrap().contains("pane-b-2222"));
     assert!(mismatched["pane_mismatch_warning"].as_str().unwrap().contains("Joint Angelfish"));
+}
+
+#[tokio::test]
+async fn reconnecting_agent_reclaims_old_pane_name_and_parked_unread_mail() {
+    let fixture = Fixture::new();
+    let bridge = fixture.bridge();
+    let mail = fixture.mail();
+    let agent_name = "nemesis8/n8-test-urchin";
+
+    // 1. Agent sits in pane-old named "Swift Otter" and receives unread pane mail.
+    add_pane(&bridge, "pane-old").await;
+    bridge.sessions().await.get_mut("pane-old").unwrap().shell_name = "Swift Otter".into();
+    let tok_old = bridge.perms().token_for("pane-old").await;
+    let first = crate::messaging::bind_in(&bridge, &mail, &agent(agent_name), crate::messaging::BindRequest {
+        pane: "pane-old".into(), agent: None, pane_token: Some(tok_old), reclaim_name: None,
+    }).await.unwrap().0;
+    assert!(first.get("reclaimed_pane_name").is_none());
+
+    send(&mail, &Principal::Agent("parent".into()), &Principal::Pane("pane-old".into()), "radio call while away");
+
+    // 2. Old pane closes: park pane name + unread pane mail, then unbind & remove.
+    crate::messaging::park_closed_pane_in(&mail, "pane-old", "Swift Otter");
+    mail.bindings.unbind_pane("pane-old").unwrap();
+    bridge.sessions().await.remove("pane-old");
+
+    // 3. Agent reconnects in pane-new (initially named "Random Clam").
+    add_pane(&bridge, "pane-new").await;
+    bridge.sessions().await.get_mut("pane-new").unwrap().shell_name = "Random Clam".into();
+    let tok_new = bridge.perms().token_for("pane-new").await;
+    let rebound = crate::messaging::bind_in(&bridge, &mail, &agent(agent_name), crate::messaging::BindRequest {
+        pane: "pane-new".into(), agent: None, pane_token: Some(tok_new), reclaim_name: None,
+    }).await.unwrap().0;
+
+    assert_eq!(rebound["reclaimed_pane_name"], "Swift Otter");
+    assert_eq!(rebound["reclaimed_mail_count"], 1);
+    assert_eq!(bridge.pane_display_name("pane-new").await.as_deref(), Some("Swift Otter"));
+
+    // Unread pane mail from pane-old is now unread in agent's mailbox!
+    let unread = mailbox::inbox(
+        &mail.messages,
+        &mail.reads,
+        &Principal::Agent(agent_name.into()),
+        Some("pane-new"),
+        true,
+        10,
+    ).unwrap();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].body, "radio call while away");
+
+    // 4. If another live pane already holds "Swift Otter", reclaim skips rename safely.
+    crate::messaging::park_closed_pane_in(&mail, "pane-new", "Swift Otter");
+    mail.bindings.unbind_pane("pane-new").unwrap();
+    bridge.sessions().await.remove("pane-new");
+    add_pane(&bridge, "pane-other").await;
+    bridge.sessions().await.get_mut("pane-other").unwrap().shell_name = "Swift Otter".into();
+    add_pane(&bridge, "pane-third").await;
+    bridge.sessions().await.get_mut("pane-third").unwrap().shell_name = "Fresh Finch".into();
+    let tok_third = bridge.perms().token_for("pane-third").await;
+    let collision = crate::messaging::bind_in(&bridge, &mail, &agent(agent_name), crate::messaging::BindRequest {
+        pane: "pane-third".into(), agent: None, pane_token: Some(tok_third), reclaim_name: None,
+    }).await.unwrap().0;
+    assert!(collision.get("reclaimed_pane_name").is_none());
+    assert_eq!(bridge.pane_display_name("pane-third").await.as_deref(), Some("Fresh Finch"));
 }
