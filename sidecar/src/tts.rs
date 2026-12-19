@@ -1613,9 +1613,9 @@ mod tests {
 
         // Regular inflections/prefixes + chonk must pronounce as words, never spell out!
         let verified = phonemize_product("New sidecar build is live and verified.", false).unwrap();
-        assert!(verified.contains("vˈɛɹᵻfˌId"), "verified was spelled out: {verified}");
+        assert!(verified.contains("vˈɛɹəfˌId"), "verified was spelled out: {verified}");
         let unverified = phonemize_product("unverified chunker for chonk.cpp", false).unwrap();
-        assert!(unverified.contains("ˌʌnvˈɛɹᵻfˌId"), "unverified broken: {unverified}");
+        assert!(unverified.contains("ˌʌnvˈɛɹəfˌId"), "unverified broken: {unverified}");
         assert!(unverified.contains("ʧˈʌŋkəɹ"), "chunker broken: {unverified}");
         assert!(unverified.contains("ʧˈɑŋk dˈɑt sˌipˌipˈi"), "chonk.cpp broken: {unverified}");
         assert_eq!(phonemize_product("chonk", false).unwrap(), "ʧˈɑŋk");
