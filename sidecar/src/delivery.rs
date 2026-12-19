@@ -151,13 +151,43 @@ fn generate_op_id(ts_ms: u64) -> Result<String, DeliveryError> {
     Ok(format!("op_{ts_ms:x}_{hex_rand}"))
 }
 
-fn write_snapshot_atomic(path: &Path, ops: &HashMap<String, Operation>) -> Result<(), DeliveryError> {
+/// Retention window for terminal operations in `delivery-operations.json` (24 hours).
+pub const TERMINAL_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Maximum number of terminal operations kept on disk after pruning.
+pub const MAX_TERMINAL_OPERATIONS: usize = 500;
+
+fn prune_terminal_operations(ops: &mut HashMap<String, Operation>, now: u64) -> usize {
+    let before = ops.len();
+    // Drop terminal records older than the retention window; active operations
+    // are never pruned here.
+    ops.retain(|_, op| !op.state.is_terminal() || now.saturating_sub(op.created_ms) <= TERMINAL_RETENTION_MS);
+
+    let mut terminal: Vec<(u64, String)> = ops
+        .iter()
+        .filter(|(_, op)| op.state.is_terminal())
+        .map(|(id, op)| (op.created_ms, id.clone()))
+        .collect();
+    if terminal.len() > MAX_TERMINAL_OPERATIONS {
+        terminal.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let drop_count = terminal.len() - MAX_TERMINAL_OPERATIONS;
+        for (_, id) in terminal.into_iter().take(drop_count) {
+            ops.remove(&id);
+        }
+    }
+    before.saturating_sub(ops.len())
+}
+
+fn maybe_prune_terminal(ops: &mut HashMap<String, Operation>, now: u64) {
+    if ops.len() > MAX_TERMINAL_OPERATIONS + 64 {
+        let _ = prune_terminal_operations(ops, now);
+    }
+}
+
+fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), DeliveryError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| DeliveryError::Io(e.to_string()))?;
     }
-    let data = serde_json::to_vec_pretty(ops)
-        .map_err(|e| DeliveryError::Io(format!("Serialization error: {e}")))?;
-
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -170,7 +200,7 @@ fn write_snapshot_atomic(path: &Path, ops: &HashMap<String, Operation>) -> Resul
     ));
 
     let mut file = std::fs::File::create(&tmp).map_err(|e| DeliveryError::Io(e.to_string()))?;
-    file.write_all(&data).map_err(|e| DeliveryError::Io(e.to_string()))?;
+    file.write_all(data).map_err(|e| DeliveryError::Io(e.to_string()))?;
     file.flush().map_err(|e| DeliveryError::Io(e.to_string()))?;
     file.sync_data().map_err(|e| DeliveryError::Io(e.to_string()))?;
     drop(file);
@@ -182,6 +212,14 @@ fn write_snapshot_atomic(path: &Path, ops: &HashMap<String, Operation>) -> Resul
     Ok(())
 }
 
+async fn write_snapshot_atomic_async(path: &Path, ops: &HashMap<String, Operation>) -> Result<(), DeliveryError> {
+    let path = path.to_path_buf();
+    let data = serde_json::to_vec(ops)
+        .map_err(|e| DeliveryError::Io(format!("Serialization error: {e}")))?;
+    tokio::task::spawn_blocking(move || write_bytes_atomic(&path, &data))
+        .await
+        .map_err(|e| DeliveryError::Io(format!("Snapshot task failed: {e}")))?
+}
 impl DeliveryStore {
     /// Open the store snapshot at `path`.
     ///
@@ -218,8 +256,12 @@ impl DeliveryStore {
             }
         }
 
+        if prune_terminal_operations(&mut ops, now_ms()) > 0 {
+            dirty = true;
+        }
+
         if dirty {
-            write_snapshot_atomic(&path, &ops)?;
+            write_snapshot_atomic_async(&path, &ops).await?;
         }
 
         Ok(Self {
@@ -321,7 +363,8 @@ impl DeliveryStore {
         // Staged persistence: clone, write, then update live memory
         let mut staged = lock.clone();
         staged.insert(id, op.clone());
-        write_snapshot_atomic(&self.path, &staged)?;
+        maybe_prune_terminal(&mut staged, now);
+        write_snapshot_atomic_async(&self.path, &staged).await?;
         *lock = staged;
 
         Ok(op)
@@ -410,7 +453,7 @@ impl DeliveryStore {
         if let Some(target_op) = staged.get_mut(id) {
             target_op.consent_id = Some(consent_id.to_string());
         }
-        write_snapshot_atomic(&self.path, &staged)?;
+        write_snapshot_atomic_async(&self.path, &staged).await?;
         *lock = staged;
 
         Ok(lock.get(id).cloned().unwrap())
@@ -427,6 +470,15 @@ impl DeliveryStore {
     ) -> Result<Vec<Operation>, DeliveryError> {
         let mut lock = self.operations.lock().await;
         let now = now_ms();
+        let has_match = lock.values().any(|op| {
+            op.consent_id.as_deref() == Some(consent_id)
+                && op.state == DeliveryState::AwaitingApproval
+                && op.requester == requester
+        });
+        if !has_match {
+            return Ok(Vec::new());
+        }
+
         let mut staged = lock.clone();
         let mut resolved = Vec::new();
 
@@ -451,7 +503,8 @@ impl DeliveryStore {
         }
 
         if !resolved.is_empty() {
-            write_snapshot_atomic(&self.path, &staged)?;
+            maybe_prune_terminal(&mut staged, now);
+            write_snapshot_atomic_async(&self.path, &staged).await?;
             *lock = staged;
         }
 
@@ -490,22 +543,25 @@ impl DeliveryStore {
     pub async fn queued(&self) -> Result<Vec<Operation>, DeliveryError> {
         let mut lock = self.operations.lock().await;
         let now = now_ms();
-        let mut dirty = false;
-        let mut staged = lock.clone();
-
-        for op in staged.values_mut() {
-            if (op.state == DeliveryState::Queued || op.state == DeliveryState::AwaitingApproval)
+        let has_expired = lock.values().any(|op| {
+            (op.state == DeliveryState::Queued || op.state == DeliveryState::AwaitingApproval)
                 && op.expires_ms > 0
                 && now >= op.expires_ms
-            {
-                op.state = DeliveryState::Expired;
-                op.outcome = Some(serde_json::json!({"reason": "Operation expired in queue"}));
-                dirty = true;
-            }
-        }
+        });
 
-        if dirty {
-            write_snapshot_atomic(&self.path, &staged)?;
+        if has_expired {
+            let mut staged = lock.clone();
+            for op in staged.values_mut() {
+                if (op.state == DeliveryState::Queued || op.state == DeliveryState::AwaitingApproval)
+                    && op.expires_ms > 0
+                    && now >= op.expires_ms
+                {
+                    op.state = DeliveryState::Expired;
+                    op.outcome = Some(serde_json::json!({"reason": "Operation expired in queue"}));
+                }
+            }
+            maybe_prune_terminal(&mut staged, now);
+            write_snapshot_atomic_async(&self.path, &staged).await?;
             *lock = staged;
         }
 
@@ -537,7 +593,8 @@ impl DeliveryStore {
                 target.state = DeliveryState::Expired;
                 target.outcome = Some(serde_json::json!({"reason": "Expired at claim time"}));
             }
-            write_snapshot_atomic(&self.path, &staged)?;
+            maybe_prune_terminal(&mut staged, now);
+            write_snapshot_atomic_async(&self.path, &staged).await?;
             *lock = staged;
             return Ok(None);
         }
@@ -546,7 +603,7 @@ impl DeliveryStore {
         if let Some(target) = staged.get_mut(id) {
             target.state = DeliveryState::Submitting;
         }
-        write_snapshot_atomic(&self.path, &staged)?;
+        write_snapshot_atomic_async(&self.path, &staged).await?;
         *lock = staged;
 
         Ok(lock.get(id).cloned())
@@ -597,7 +654,8 @@ impl DeliveryStore {
             target.state = state;
             target.outcome = Some(outcome);
         }
-        write_snapshot_atomic(&self.path, &staged)?;
+        maybe_prune_terminal(&mut staged, now_ms());
+        write_snapshot_atomic_async(&self.path, &staged).await?;
         *lock = staged;
 
         Ok(lock.get(id).cloned().unwrap())
@@ -639,7 +697,8 @@ impl DeliveryStore {
                 "cancelled_at": now_ms()
             }));
         }
-        write_snapshot_atomic(&self.path, &staged)?;
+        maybe_prune_terminal(&mut staged, now_ms());
+        write_snapshot_atomic_async(&self.path, &staged).await?;
         *lock = staged;
 
         Ok(lock.get(id).cloned().unwrap())
@@ -1003,5 +1062,83 @@ mod tests {
         assert_eq!(terminal_ops.len(), 1);
         assert_eq!(terminal_ops[0].id, op.id);
         assert_eq!(terminal_ops[0].state, DeliveryState::Denied);
+    }
+    #[tokio::test]
+    async fn queued_fast_path_skips_rewrite_and_pruning_caps_terminal_history() {
+        let dir = test_dir("prune_and_fastpath");
+        let path = dir.join("ops.json");
+        let store = DeliveryStore::open(path.clone()).await.unwrap();
+
+        let op = store.create(NewOperation {
+            requester: "alice".into(),
+            target: "pane-1".into(),
+            kind: "shell".into(),
+            payload: serde_json::json!({"cmd": "echo hi"}),
+            submit: true,
+            idempotency_key: None,
+            expires_ms: now_ms() + 60_000,
+        }, true).await.unwrap();
+
+        let mtime_before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let queued = store.queued().await.unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, op.id);
+        let mtime_after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(mtime_before, mtime_after, "queued() must not rewrite snapshot when nothing expired");
+
+        // Verify terminal pruning drops expired-age and over-cap terminal records while keeping active ops.
+        let now = now_ms();
+        let mut map = HashMap::new();
+        map.insert("active".to_string(), Operation {
+            id: "active".into(),
+            requester: "alice".into(),
+            target: "pane-1".into(),
+            kind: "shell".into(),
+            payload: serde_json::json!({}),
+            submit: true,
+            idempotency_key: None,
+            expires_ms: now + 60_000,
+            created_ms: now.saturating_sub(TERMINAL_RETENTION_MS * 2),
+            state: DeliveryState::Queued,
+            consent_id: None,
+            outcome: None,
+        });
+        for i in 0..(MAX_TERMINAL_OPERATIONS + 25) {
+            let id = format!("term_{i:04}");
+            map.insert(id.clone(), Operation {
+                id,
+                requester: "alice".into(),
+                target: "pane-1".into(),
+                kind: "shell".into(),
+                payload: serde_json::json!({}),
+                submit: true,
+                idempotency_key: None,
+                expires_ms: now,
+                created_ms: now.saturating_sub((MAX_TERMINAL_OPERATIONS + 30 - i) as u64),
+                state: DeliveryState::Submitted,
+                consent_id: None,
+                outcome: None,
+            });
+        }
+        map.insert("ancient".to_string(), Operation {
+            id: "ancient".into(),
+            requester: "alice".into(),
+            target: "pane-1".into(),
+            kind: "shell".into(),
+            payload: serde_json::json!({}),
+            submit: true,
+            idempotency_key: None,
+            expires_ms: now,
+            created_ms: now.saturating_sub(TERMINAL_RETENTION_MS + 10_000),
+            state: DeliveryState::Submitted,
+            consent_id: None,
+            outcome: None,
+        });
+
+        let pruned = prune_terminal_operations(&mut map, now);
+        assert_eq!(pruned, 26);
+        assert!(map.contains_key("active"), "active operations must never be pruned");
+        assert!(!map.contains_key("ancient"), "old terminal operations must be pruned");
+        assert_eq!(map.len(), MAX_TERMINAL_OPERATIONS + 1);
     }
 }

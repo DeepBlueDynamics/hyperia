@@ -1118,7 +1118,7 @@ impl Bridge {
                 info.last_user_activity,
             )
         };
-        let obs = pane_class::observe_process(pid);
+        let obs = pane_class::observe_process_cached(pid).await;
         let evidence = ClassEvidence {
             pid,
             process_alive: obs.alive,
@@ -2311,8 +2311,10 @@ impl Bridge {
                 let uid = msg["uid"].as_str().unwrap_or("");
                 let cwd = msg["cwd"].as_str().unwrap_or("").to_string();
                 if let Some(info) = self.inner.sessions.lock().await.get_mut(uid) {
-                    info.cwd = cwd.clone();
-                    tracing::info!("Session {uid} cwd updated: {cwd}");
+                    if info.cwd != cwd {
+                        info.cwd = cwd.clone();
+                        tracing::info!("Session {uid} cwd updated: {cwd}");
+                    }
                 }
             }
 
@@ -2345,19 +2347,30 @@ impl Bridge {
                 let uid = msg["uid"].as_str().unwrap_or("");
                 let title = msg["title"].as_str().unwrap_or("").to_string();
                 if let Some(info) = self.inner.sessions.lock().await.get_mut(uid) {
-                    info.title = title.clone();
-                    tracing::info!("Session {uid} title updated: {title}");
+                    if info.title != title {
+                        info.title = title.clone();
+                        tracing::info!("Session {uid} title updated: {title}");
+                    }
                 }
             }
 
             "SessionName" => {
                 let uid = msg["uid"].as_str().unwrap_or("");
                 let name = msg["name"].as_str().unwrap_or("").to_string();
-                if let Some(info) = self.inner.sessions.lock().await.get_mut(uid) {
-                    info.shell_name = name.clone();
-                    tracing::info!("Session {uid} name updated: {name}");
+                let changed = if let Some(info) = self.inner.sessions.lock().await.get_mut(uid) {
+                    if info.shell_name != name {
+                        info.shell_name = name.clone();
+                        tracing::info!("Session {uid} name updated: {name}");
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                if changed {
+                    pane_names::set(uid, &name);
                 }
-                pane_names::set(uid, &name);
             }
 
             "SessionLayout" => {

@@ -66,10 +66,15 @@ pub fn record(
 
 /// Search the bug log, newest-first. `q` is a case-insensitive substring match
 /// against the whole serialized line (title, error, tool, reporter — all of it).
-pub fn search(q: Option<&str>, limit: usize) -> Vec<serde_json::Value> {
+/// Entries with `"status": "closed"` are skipped unless `include_closed` is true.
+pub fn search(q: Option<&str>, limit: usize, include_closed: bool) -> Vec<serde_json::Value> {
     let Ok(content) = std::fs::read_to_string(log_path()) else {
         return Vec::new();
     };
+    search_str(&content, q, limit, include_closed)
+}
+
+fn search_str(content: &str, q: Option<&str>, limit: usize, include_closed: bool) -> Vec<serde_json::Value> {
     let q_lc = q.map(|s| s.to_lowercase());
     let mut out = Vec::new();
     for line in content.lines().rev() {
@@ -82,8 +87,32 @@ pub fn search(q: Option<&str>, limit: usize) -> Vec<serde_json::Value> {
             }
         }
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            if !include_closed && v.get("status").and_then(|s| s.as_str()) == Some("closed") {
+                continue;
+            }
             out.push(v);
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_hides_closed_entries_unless_requested() {
+        let log = concat!(
+            "{\"id\":\"bug_1\",\"title\":\"old fixed\",\"status\":\"closed\"}\n",
+            "{\"id\":\"bug_2\",\"title\":\"still open\",\"status\":\"open\"}\n"
+        );
+        let open_only = search_str(log, None, 10, false);
+        assert_eq!(open_only.len(), 1);
+        assert_eq!(open_only[0]["id"], "bug_2");
+
+        let all = search_str(log, None, 10, true);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["id"], "bug_2");
+        assert_eq!(all[1]["id"], "bug_1");
+    }
 }

@@ -270,6 +270,22 @@ function sendSessionRegister(uid: string, tracked: TrackedSession) {
   if (tracked.layoutTitle) send({type: 'SessionTitle', uid, title: tracked.layoutTitle});
   if (tracked.layoutName) send({type: 'SessionName', uid, name: tracked.layoutName});
   if (tracked.layoutUrl) send({type: 'SessionCwd', uid, cwd: tracked.layoutUrl});
+  if (tracked.bspW > 0 && tracked.bspH > 0) {
+    send({
+      type: 'SessionLayout',
+      uid,
+      rootTabUid: tracked.rootTabUid,
+      splitLabel: tracked.splitLabel,
+      tabOrder: tracked.tabOrder,
+      tabActive: tracked.tabActive,
+      bsp: {
+        x: tracked.bspX,
+        y: tracked.bspY,
+        width: tracked.bspW,
+        height: tracked.bspH
+      }
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1745,33 +1761,53 @@ export function updateSessionLayout(
 
       if (!tracked) continue;
 
-      tracked.rootTabUid = tab.rootGroupUid || tracked.rootTabUid;
-      tracked.splitLabel = pane.splitLabel || '';
-      tracked.tabOrder = tab.order;
-      tracked.tabActive = tab.active;
-      tracked.paneActive = pane.active;
-
+      const nextRootTabUid = tab.rootGroupUid || tracked.rootTabUid;
+      const nextSplitLabel = pane.splitLabel || '';
+      const nextTabOrder = tab.order;
+      const nextTabActive = tab.active;
       const bsp = bspMap.get(pane.uid);
-      tracked.bspX = bsp?.x ?? 0;
-      tracked.bspY = bsp?.y ?? 0;
-      tracked.bspW = bsp?.width ?? 100;
-      tracked.bspH = bsp?.height ?? 100;
+      const nextBspX = bsp?.x ?? 0;
+      const nextBspY = bsp?.y ?? 0;
+      const nextBspW = bsp?.width ?? 100;
+      const nextBspH = bsp?.height ?? 100;
+
+      const layoutChanged =
+        tracked.rootTabUid !== nextRootTabUid ||
+        tracked.splitLabel !== nextSplitLabel ||
+        tracked.tabOrder !== nextTabOrder ||
+        tracked.tabActive !== nextTabActive ||
+        tracked.bspX !== nextBspX ||
+        tracked.bspY !== nextBspY ||
+        tracked.bspW !== nextBspW ||
+        tracked.bspH !== nextBspH;
+
+      tracked.rootTabUid = nextRootTabUid;
+      tracked.splitLabel = nextSplitLabel;
+      tracked.tabOrder = nextTabOrder;
+      tracked.tabActive = nextTabActive;
+      tracked.paneActive = pane.active;
+      tracked.bspX = nextBspX;
+      tracked.bspY = nextBspY;
+      tracked.bspW = nextBspW;
+      tracked.bspH = nextBspH;
       seen.add(pane.uid);
 
-      send({
-        type: 'SessionLayout',
-        uid: pane.uid,
-        rootTabUid: tracked.rootTabUid,
-        splitLabel: tracked.splitLabel,
-        tabOrder: tracked.tabOrder,
-        tabActive: tracked.tabActive,
-        bsp: {
-          x: tracked.bspX,
-          y: tracked.bspY,
-          width: tracked.bspW,
-          height: tracked.bspH
-        }
-      });
+      if (layoutChanged) {
+        send({
+          type: 'SessionLayout',
+          uid: pane.uid,
+          rootTabUid: tracked.rootTabUid,
+          splitLabel: tracked.splitLabel,
+          tabOrder: tracked.tabOrder,
+          tabActive: tracked.tabActive,
+          bsp: {
+            x: tracked.bspX,
+            y: tracked.bspY,
+            width: tracked.bspW,
+            height: tracked.bspH
+          }
+        });
+      }
 
       // Only terminal titles and renames name a tab, so a web-only tab kept its
       // uid as its name; name it after its page instead (a rename still wins).
@@ -1787,16 +1823,16 @@ export function updateSessionLayout(
         tracked.tabNameFromWeb = true;
         send({type: 'SessionTabName', uid: pane.uid, tabName: pane.title});
       }
-      tracked.layoutTitle = pane.title || tracked.layoutTitle;
-      tracked.layoutName = pane.shellName || tracked.layoutName;
-      tracked.layoutUrl = pane.url || tracked.layoutUrl;
-      if (pane.title) {
+      if (pane.title && pane.title !== tracked.layoutTitle) {
+        tracked.layoutTitle = pane.title;
         send({type: 'SessionTitle', uid: pane.uid, title: pane.title});
       }
-      if (pane.shellName) {
+      if (pane.shellName && pane.shellName !== tracked.layoutName) {
+        tracked.layoutName = pane.shellName;
         send({type: 'SessionName', uid: pane.uid, name: pane.shellName});
       }
-      if (pane.url) {
+      if (pane.url && pane.url !== tracked.layoutUrl) {
+        tracked.layoutUrl = pane.url;
         send({type: 'SessionCwd', uid: pane.uid, cwd: pane.url});
       }
     }

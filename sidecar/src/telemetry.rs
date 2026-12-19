@@ -187,6 +187,70 @@ pub struct WindowMetrics {
     pub recent_files: std::collections::VecDeque<RecordedEvent>,
 }
 
+struct JournalWriter {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    line_count: usize,
+}
+
+impl JournalWriter {
+    fn open(path: std::path::PathBuf, line_count: usize) -> Self {
+        Self {
+            path,
+            file: None,
+            line_count,
+        }
+    }
+
+    fn append_line(&mut self, line: &str) {
+        use std::io::Write;
+        if self.file.is_none() {
+            if let Some(dir) = self.path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            self.file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .ok();
+        }
+        if let Some(f) = &mut self.file {
+            if writeln!(f, "{line}").is_ok() {
+                self.line_count += 1;
+            } else {
+                // Reopen on next write if handle failed.
+                self.file = None;
+            }
+        }
+        if self.line_count >= JOURNAL_MAX * 2 {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        self.file = None;
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            self.line_count = 0;
+            return;
+        };
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let keep_count = JOURNAL_MAX / 2;
+        if lines.len() <= keep_count {
+            self.line_count = lines.len();
+            return;
+        }
+        let kept = &lines[lines.len() - keep_count..];
+        let body = kept.join("\n") + "\n";
+        let tmp = self.path.with_extension("jsonl.tmp");
+        if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &self.path).is_ok() {
+            self.line_count = kept.len();
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            self.line_count = lines.len();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TelemetryStore {
     inner: Arc<Mutex<WindowMetrics>>,
@@ -194,8 +258,9 @@ pub struct TelemetryStore {
     /// rings so the dashboard editor can open what agents worked on.
     touched: Arc<Mutex<HashMap<String, String>>>,
     /// File events journal (jsonl), so a sidecar restart doesn't empty the
-    /// dashboard's file view. None in tests.
-    journal: Option<std::path::PathBuf>,
+    /// dashboard's file view. None in tests. Separate mutex so disk I/O never
+    /// blocks `inner` lock holders.
+    journal: Option<Arc<Mutex<JournalWriter>>>,
 }
 
 const MAX_TOUCHED: usize = 5000;
@@ -221,13 +286,13 @@ impl TelemetryStore {
     /// A store that journals file events to `path` and reloads them now.
     pub fn persistent(path: std::path::PathBuf) -> Self {
         let mut s = Self::new();
-        s.load_journal(&path);
-        s.journal = Some(path);
+        let line_count = s.load_journal(&path);
+        s.journal = Some(Arc::new(Mutex::new(JournalWriter::open(path, line_count))));
         s
     }
 
-    fn load_journal(&mut self, path: &std::path::Path) {
-        let Ok(text) = std::fs::read_to_string(path) else { return };
+    fn load_journal(&mut self, path: &std::path::Path) -> usize {
+        let Ok(text) = std::fs::read_to_string(path) else { return 0 };
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         let mut store = self.inner.lock().unwrap();
         let mut touched = self.touched.lock().unwrap();
@@ -247,19 +312,19 @@ impl TelemetryStore {
             touched.clear();
         }
         if lines.len() > JOURNAL_MAX {
-            let keep = lines[lines.len() - JOURNAL_MAX / 2..].join("\n") + "\n";
+            let kept = &lines[lines.len() - JOURNAL_MAX / 2..];
+            let keep = kept.join("\n") + "\n";
             let _ = std::fs::write(path, keep);
+            return kept.len();
         }
+        lines.len()
     }
 
-    fn journal(&self, ts_ms: u64, pane_uid: &str, event: &TelemetryEvent) {
-        let Some(path) = &self.journal else { return };
-        use std::io::Write;
-        let line = serde_json::json!({"ts": ts_ms, "pane_uid": pane_uid, "event": event}).to_string();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    fn journal_line(&self, line: &str) {
+        let Some(writer) = &self.journal else { return };
+        if let Ok(mut w) = writer.lock() {
+            w.append_line(line);
         }
-        let _ = std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| writeln!(f, "{line}"));
     }
 
     /// Record an event for a pane.
@@ -291,7 +356,7 @@ impl TelemetryStore {
             pane_uid: pane_uid.to_string(),
             event: event.clone(),
         });
-        if matches!(event, TelemetryEvent::FileOp { .. } | TelemetryEvent::Edit { .. }) {
+        let journal_payload = if matches!(event, TelemetryEvent::FileOp { .. } | TelemetryEvent::Edit { .. }) {
             if store.recent_files.len() >= FILE_RING {
                 store.recent_files.pop_front();
             }
@@ -300,15 +365,22 @@ impl TelemetryStore {
                 pane_uid: pane_uid.to_string(),
                 event: event.clone(),
             });
-            self.journal(ts_ms, pane_uid, &event);
-        }
+            self.journal.as_ref().map(|_| {
+                serde_json::json!({"ts": ts_ms, "pane_uid": pane_uid, "event": &event}).to_string()
+            })
+        } else {
+            None
+        };
         store
             .panes
             .entry(pane_uid.to_string())
             .or_default()
             .record(event);
+        drop(store);
+        if let Some(line) = journal_payload {
+            self.journal_line(&line);
+        }
     }
-
     /// Toggle collection on/off. Returns new state.
     pub fn set_enabled(&self, enabled: bool) -> bool {
         let mut store = self.inner.lock().unwrap();

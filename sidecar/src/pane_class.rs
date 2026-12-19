@@ -10,7 +10,10 @@
 //! honored only when the caller already knows it (`Some`); `None` means the
 //! renderer has not reported it yet.
 
-use sysinfo::{ProcessesToUpdate, System};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 /// Executable tokens that may receive direct `pane_send` input.
 /// Matched on the launcher executable only (process image name, or argv0
@@ -206,18 +209,25 @@ enum ForegroundWalk {
     Ambiguous(Option<u32>),
 }
 
-pub fn observe_process(shell_pid: u32) -> ProcessObs {
-    if shell_pid == 0 {
-        return process_obs_dead();
-    }
-    let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    observe_process_with(&sys, shell_pid)
+/// Short TTL for the shared process-table snapshot used by periodic background
+/// scanners (`netio`, `watcher`) and `classification_for`. Keeps OS scan cost
+/// at <= 1 scan per 1.5s regardless of pane count.
+const SNAPSHOT_TTL: Duration = Duration::from_millis(1500);
+
+struct ProcSnapshotCache {
+    cached: StdMutex<Option<(Instant, Arc<Vec<ProcNode>>)>>,
+    sys: StdMutex<System>,
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
-pub fn observe_process_with(sys: &System, shell_pid: u32) -> ProcessObs {
-    let nodes: Vec<ProcNode> = sys
-        .processes()
+static PROC_SNAPSHOT_CACHE: LazyLock<ProcSnapshotCache> = LazyLock::new(|| ProcSnapshotCache {
+    cached: StdMutex::new(None),
+    sys: StdMutex::new(System::new()),
+    refresh_lock: tokio::sync::Mutex::new(()),
+});
+
+fn collect_proc_nodes(sys: &System) -> Vec<ProcNode> {
+    sys.processes()
         .iter()
         .map(|(pid, info)| ProcNode {
             pid: pid.as_u32(),
@@ -225,7 +235,78 @@ pub fn observe_process_with(sys: &System, shell_pid: u32) -> ProcessObs {
             name: info.name().to_string_lossy().into_owned(),
             cmdline: cmdline_of(info),
         })
-        .collect();
+        .collect()
+}
+
+fn minimal_refresh_kind() -> ProcessRefreshKind {
+    ProcessRefreshKind::new().with_cmd(UpdateKind::OnlyIfNotSet)
+}
+
+fn refresh_shared_snapshot() -> Arc<Vec<ProcNode>> {
+    let mut sys = PROC_SNAPSHOT_CACHE
+        .sys
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, minimal_refresh_kind());
+    let nodes = Arc::new(collect_proc_nodes(&sys));
+    let mut cached = PROC_SNAPSHOT_CACHE
+        .cached
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *cached = Some((Instant::now(), Arc::clone(&nodes)));
+    nodes
+}
+
+/// Async, TTL-cached process observation run off the Tokio runtime via
+/// `spawn_blocking` with single-flight coalescing.
+pub async fn observe_process_cached(shell_pid: u32) -> ProcessObs {
+    if shell_pid == 0 {
+        return process_obs_dead();
+    }
+    if let Some(nodes) = {
+        let cached = PROC_SNAPSHOT_CACHE
+            .cached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cached
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < SNAPSHOT_TTL)
+            .map(|(_, nodes)| Arc::clone(nodes))
+    } {
+        return observe_nodes(shell_pid, &nodes);
+    }
+
+    let _guard = PROC_SNAPSHOT_CACHE.refresh_lock.lock().await;
+    if let Some(nodes) = {
+        let cached = PROC_SNAPSHOT_CACHE
+            .cached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cached
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < SNAPSHOT_TTL)
+            .map(|(_, nodes)| Arc::clone(nodes))
+    } {
+        return observe_nodes(shell_pid, &nodes);
+    }
+
+    match tokio::task::spawn_blocking(refresh_shared_snapshot).await {
+        Ok(nodes) => observe_nodes(shell_pid, &nodes),
+        Err(_) => observe_process(shell_pid),
+    }
+}
+
+pub fn observe_process(shell_pid: u32) -> ProcessObs {
+    if shell_pid == 0 {
+        return process_obs_dead();
+    }
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, minimal_refresh_kind());
+    observe_process_with(&sys, shell_pid)
+}
+
+pub fn observe_process_with(sys: &System, shell_pid: u32) -> ProcessObs {
+    let nodes = collect_proc_nodes(sys);
     observe_nodes(shell_pid, &nodes)
 }
 
@@ -1101,5 +1182,29 @@ mod tests {
         let echoed = classify(&echo);
         assert!(echoed.agent_token().is_none());
         assert!(matches!(echoed.class, PaneClass::ShellBusy { .. }));
+    }
+    #[tokio::test]
+    async fn observe_process_cached_finds_current_process_and_reuses_snapshot() {
+        let pid = std::process::id();
+        let first = observe_process_cached(pid).await;
+        assert!(first.alive, "current process must be observed alive");
+        let ts1 = PROC_SNAPSHOT_CACHE
+            .cached
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(at, _)| *at)
+            .expect("cache populated");
+        let second = observe_process_cached(pid).await;
+        assert!(second.alive);
+        let ts2 = PROC_SNAPSHOT_CACHE
+            .cached
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(at, _)| *at)
+            .expect("cache still populated");
+        assert_eq!(ts1, ts2, "second call within TTL must reuse cached snapshot");
+        assert!(!observe_process_cached(0).await.alive);
     }
 }

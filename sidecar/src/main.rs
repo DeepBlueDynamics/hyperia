@@ -2701,7 +2701,11 @@ async fn get_bug_log(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(100)
         .min(2000);
-    let results = bugs::search(q, limit);
+    let include_closed = params
+        .get("include_closed")
+        .map(|s| s == "true" || s == "1")
+        .unwrap_or(false);
+    let results = bugs::search(q, limit, include_closed);
     Json(serde_json::json!({ "count": results.len(), "results": results }))
 }
 
