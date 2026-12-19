@@ -189,6 +189,51 @@ pub async fn requester_prompt_name(bridge: &Bridge, requester: &str, label: &str
     };
     format_requester_prompt_name(requester, label, pane_name.as_deref())
 }
+
+/// Pure formatter for a recipient label shown in approval toasts: when a target
+/// pane has a bound agent (e.g. `nemesis8/n8-wily-mole`), clarifies who is
+/// inside the pane (`Scientific Wombat 🥦 (nemesis8 agent n8-wily-mole)`).
+pub fn format_pane_recipient_label(
+    recipient_label: &str,
+    target_pane: Option<&str>,
+    bound_agent: Option<&str>,
+) -> Option<String> {
+    let pane_name = Some(recipient_label.trim())
+        .filter(|l| !l.is_empty() && target_pane != Some(*l));
+    if let Some(agent) = bound_agent.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format_requester_prompt_name(&format!("agent:{agent}"), agent, pane_name));
+    }
+    pane_name.map(str::to_string)
+}
+
+/// Async recipient prompt label for mail approval toasts: resolves any bound
+/// agent on `target_pane` (or direct `Principal::Agent` recipient) so the human
+/// sees both the Hyperia pane name and the nemesis8/external agent inside it.
+pub async fn recipient_prompt_label(
+    bridge: &Bridge,
+    recipient: &Principal,
+    recipient_label: &str,
+    target_pane: Option<&str>,
+) -> Option<String> {
+    match recipient {
+        Principal::Agent(agent) => {
+            let pane_name = match target_pane {
+                Some(p) => bridge.pane_display_name(p).await,
+                None => None,
+            };
+            Some(format_requester_prompt_name(&format!("agent:{agent}"), agent, pane_name.as_deref()))
+        }
+        Principal::Pane(pane) => {
+            let bound = context().ok().and_then(|s| s.bindings.agent_for_pane(pane));
+            let display = match bridge.pane_display_name(pane).await {
+                Some(n) if !n.trim().is_empty() => n,
+                _ => recipient_label.to_string(),
+            };
+            format_pane_recipient_label(&display, target_pane.or(Some(pane.as_str())), bound.as_deref())
+        }
+        Principal::System => Some("Hyperia".into()),
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SendRequest {
     pub window: Option<u32>,
@@ -817,5 +862,14 @@ mod tests {
             format_requester_prompt_name("pane:abc", "Joint Angelfish", None),
             "Joint Angelfish"
         );
+        assert_eq!(
+            format_pane_recipient_label("Scientific Wombat 🥦", Some("3356b515"), Some("nemesis8/n8-wily-mole")),
+            Some("Scientific Wombat 🥦 (nemesis8 agent n8-wily-mole)".into())
+        );
+        assert_eq!(
+            format_pane_recipient_label("Plain Shell", Some("abc"), None),
+            Some("Plain Shell".into())
+        );
+        assert_eq!(format_pane_recipient_label("abc", Some("abc"), None), None);
     }
 }

@@ -205,11 +205,11 @@ pub async fn send_mail(HttpState(state): HttpState<AppState>, headers: HeaderMap
     // A pane recipient with no shell name falls back to its raw uid as the
     // label; leave that out so the renderer can use the pane's own name.
     let details = PromptDetails {
-        recipient_label: Some(msg.recipient_label.clone()).filter(|l| msg.target_pane.as_deref() != Some(l.as_str())),
+        recipient_label: messaging::recipient_prompt_label(&state.bridge, &msg.recipient, &msg.recipient_label, msg.target_pane.as_deref()).await,
         subject: Some(msg.subject.clone()),
     };
     let op = retain(&state.bridge, &msg.sender, &target, "mail", payload, false,
-        msg.idempotency_key.clone(), approved, &action, &format!("Deliver stored mail to {}.", msg.recipient_label),
+        msg.idempotency_key.clone(), approved, &action, &format!("Deliver stored mail to {}.", details.recipient_label.as_deref().unwrap_or(&msg.recipient_label)),
         details).await?;
     let (status, Json(mut body)) = response(op);
     if matches!(msg.recipient, crate::msgbus::mailbox::Principal::Pane(_)) {
