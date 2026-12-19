@@ -3220,11 +3220,11 @@ async fn get_where_pane(
     // Resolve by uid first, then fall back to split_label
     let find = |key: &str| -> Option<(String, _)> {
         if let Some(s) = sessions.get(key) {
-            return Some((key.to_string(), s.clone()));
+            return Some((key.to_string(), s));
         }
         sessions.iter()
             .find(|(_, s)| s.split_label == key)
-            .map(|(uid, s)| (uid.clone(), s.clone()))
+            .map(|(uid, s)| (uid.clone(), s))
     };
     let (uid_a, sa) = match find(a) {
         Some(v) => v,

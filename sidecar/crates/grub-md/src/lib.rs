@@ -93,6 +93,7 @@ static RE_IMAGE: Lazy<Regex> =
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct LinkInfo {
     text: String,
     url: String,
@@ -101,6 +102,7 @@ struct LinkInfo {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct ImageInfo {
     alt: String,
     url: String,
@@ -817,6 +819,7 @@ fn run_pipeline(html: &str, base_url: &str, dedupe_tables: bool) -> PipelineResu
     }
 }
 
+#[allow(dead_code)]
 struct PipelineResult {
     raw_markdown: String,
     clean_markdown: String,
