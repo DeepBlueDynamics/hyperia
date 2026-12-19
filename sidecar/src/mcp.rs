@@ -4460,6 +4460,7 @@ impl HyperiaMcp {
 // `list_tools`. Behavior is byte-identical to the macro; gating comes in Phase 4.
 struct IdentityStampEntry {
     signature: String,
+    scope: String,
     checked_at: std::time::Instant,
 }
 
@@ -4470,6 +4471,24 @@ fn auth_cache_key(auth: &str) -> u64 {
     auth.as_bytes().iter().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     })
+}
+
+/// Least-privilege MCP tool allow-list for `TokenScope::Radio` (off-host Hertz Pi).
+pub(crate) fn radio_scope_allows_mcp_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "whoami"
+            | "radio_callsigns"
+            | "radio_deliver"
+            | "hyperia_spoken_summary"
+            | "msg_send"
+            | "msg_check"
+            | "msg_inbox"
+            | "msg_read"
+            | "msg_search"
+            | "delivery_status"
+            | "terminal_status"
+    )
 }
 
 /// Format a live identity stamp for the first tool call of an MCP session or
@@ -4498,6 +4517,45 @@ pub(crate) fn format_identity_stamp(
 }
 
 impl HyperiaMcp {
+    /// Enforce `TokenScope::Radio` before dispatching an MCP tool (blocks even
+    /// in-process MCP tools like `settings_set` or `skills` for a radio-scoped Pi token).
+    async fn enforce_radio_scope(&self, tool_name: &str, auth: Option<&str>) -> Result<(), rmcp::ErrorData> {
+        if radio_scope_allows_mcp_tool(tool_name) {
+            return Ok(());
+        }
+        let Some(auth) = auth.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let key = auth_cache_key(auth);
+        const SCOPE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        let cached_scope = {
+            let cache = IDENTITY_STAMPS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+            cache
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&key).filter(|e| e.checked_at.elapsed() < SCOPE_TTL).map(|e| e.scope.clone()))
+        };
+        let scope = match cached_scope {
+            Some(s) => s,
+            None => match self.get_as("/api/identity/whoami", Some(auth)).await {
+                Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v["scope"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| "full".into()),
+                Err(_) => "full".into(),
+            },
+        };
+        if scope == "radio" {
+            return Err(rmcp::ErrorData::invalid_params(
+                format!(
+                    "Tool '{tool_name}' is not permitted for a radio-scoped token (allowed: radio_callsigns, radio_deliver, hyperia_spoken_summary, msg_*, delivery_status, terminal_status, whoami)."
+                ),
+                None,
+            ));
+        }
+        Ok(())
+    }
+
     async fn maybe_identity_stamp(&self, tool_name: &str, auth: Option<&str>) -> Option<String> {
         let auth = auth.map(str::trim).filter(|s| !s.is_empty())?;
         if tool_name == "whoami" {
@@ -4525,6 +4583,7 @@ impl HyperiaMcp {
         }
         let pane = v["pane"].as_str().filter(|s| !s.is_empty());
         let pane_name = v["pane_name"].as_str().filter(|s| !s.is_empty());
+        let scope = v["scope"].as_str().unwrap_or("full").to_string();
         let signature = format!(
             "{principal}|{label}|{}|{}",
             pane.unwrap_or(""),
@@ -4539,6 +4598,7 @@ impl HyperiaMcp {
             key,
             IdentityStampEntry {
                 signature: signature.clone(),
+                scope,
                 checked_at: std::time::Instant::now(),
             },
         );
@@ -4560,6 +4620,7 @@ impl ServerHandler for HyperiaMcp {
     ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
         let auth = forwarded_auth(&context);
         let tool_name = request.name.to_string();
+        self.enforce_radio_scope(&tool_name, auth.as_deref()).await?;
         // Doors OFF (default) → direct router dispatch + live identity stamp.
         if !mcp_door_config().enabled {
             let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
@@ -4571,13 +4632,6 @@ impl ServerHandler for HyperiaMcp {
             }
             return result;
         }
-
-        let name = request.name.to_string();
-
-        // Meta-tools live outside the router — intercept them here. open/close
-        // mutate door state, so they fire a tools/list_changed (Phase 5).
-        match name.as_str() {
-            "open_tools" => {
                 let text = self.mcp_open_tools(request.arguments.as_ref());
                 let _ = context.peer.notify_tool_list_changed().await;
                 return Ok(CallToolResult::success(vec![Content::text(text)]));
@@ -4982,6 +5036,41 @@ mod sticky_param_tests {
 
         let unbound = super::format_identity_stamp("nemesis8/n8-merry-eel", None, None, false);
         assert!(unbound.contains("no bound pane") && unbound.contains("pane_bind"), "{unbound}");
+    }
+
+    #[test]
+    fn radio_scope_mcp_tool_allowlist_blocks_execution_and_writes() {
+        for allowed in [
+            "whoami",
+            "radio_callsigns",
+            "radio_deliver",
+            "hyperia_spoken_summary",
+            "msg_send",
+            "msg_check",
+            "msg_inbox",
+            "msg_read",
+            "msg_search",
+            "delivery_status",
+            "terminal_status",
+        ] {
+            assert!(super::radio_scope_allows_mcp_tool(allowed), "should allow {allowed}");
+        }
+        for denied in [
+            "terminal_run",
+            "pane_send",
+            "terminal_keys",
+            "terminal_screen",
+            "terminal_scrollback",
+            "apply_text_edits",
+            "settings_get",
+            "settings_set",
+            "sidecar_logs",
+            "sticky_note_create",
+            "open_web_pane",
+            "request_token",
+        ] {
+            assert!(!super::radio_scope_allows_mcp_tool(denied), "must deny {denied}");
+        }
     }
 }
 

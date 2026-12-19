@@ -16,6 +16,36 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+/// Access scope for a persistent agent token. Defaults to `Full` so existing
+/// `agents.json` records keep working unchanged. `Radio` restricts an external
+/// token (e.g. Hertz running off-host on a Raspberry Pi) to radio/TTS/mail/
+/// identity routes and tools only — blocking terminal execution, screen reads,
+/// file edits, and settings mutations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenScope {
+    #[default]
+    Full,
+    Radio,
+}
+
+impl TokenScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TokenScope::Full => "full",
+            TokenScope::Radio => "radio",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" => Some(TokenScope::Full),
+            "radio" => Some(TokenScope::Radio),
+            _ => None,
+        }
+    }
+}
+
 /// Who is making a request, once the Authorization header is resolved.
 #[derive(Clone)]
 pub enum CallerIdentity {
@@ -23,11 +53,10 @@ pub enum CallerIdentity {
     /// Hyperia's own internal calls (system token) — always trusted.
     System,
     /// A persistent external agent (survives restarts).
-    Agent { name: String, token: String, label: Option<String> },
+    Agent { name: String, token: String, label: Option<String>, scope: TokenScope },
     /// Acting as a specific pane (ephemeral pane token).
     Pane { pane: String, token: String },
 }
-
 impl std::fmt::Debug for CallerIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CallerIdentity")
@@ -64,12 +93,22 @@ impl CallerIdentity {
         matches!(self, CallerIdentity::System)
     }
     pub fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> &'static str {
         match self {
             CallerIdentity::Anonymous => "anonymous",
             CallerIdentity::System => "system",
             CallerIdentity::Agent { .. } => "agent",
             CallerIdentity::Pane { .. } => "pane",
         }
+    }
+    pub fn scope(&self) -> TokenScope {
+        match self {
+            CallerIdentity::Agent { scope, .. } => *scope,
+            _ => TokenScope::Full,
+        }
+    }
+    pub fn is_radio_scoped(&self) -> bool {
+        self.scope() == TokenScope::Radio
     }
 }
 
@@ -84,8 +123,11 @@ pub struct AgentRecord {
     /// Absent in older `agents.json` files, where it defaults to false.
     #[serde(default)]
     pub single_session: bool,
+    /// Least-privilege scope (`full` default, or `radio` for off-host Hertz).
+    /// Absent in older `agents.json` files, where it defaults to `full`.
+    #[serde(default)]
+    pub scope: TokenScope,
 }
-
 /// INTERIM (remove once every nemesis8 build sends `single_session`):
 /// container agents are named `nemesis8/<container>` and each runs exactly one
 /// Hyperia MCP client, so treat them as single-session even without the flag.
@@ -280,6 +322,7 @@ impl IdentityStore {
     }
 
     /// `register_with` plus optional `rotate`: when `rotate` is true for an
+    /// `register_with` plus optional `rotate`: when `rotate` is true for an
     /// existing identity (requires `may_retrieve`), mints a fresh `hyp_agent_`
     /// token in place, persists `agents.json`, and invalidates the old token
     /// while keeping the same agent name and permission grants.
@@ -290,11 +333,26 @@ impl IdentityStore {
         single_session: Option<bool>,
         rotate: bool,
     ) -> Result<AgentRecord, &'static str> {
+        self.register_scoped(name, may_retrieve, single_session, rotate, None).await
+    }
+
+    /// Full registration/rotation entry point including optional `scope`
+    /// (`TokenScope::Radio` for least-privilege off-host Hertz Pi tokens).
+    /// Only authorized callers (`may_retrieve`) may update an existing record's
+    /// scope or rotate its token.
+    pub async fn register_scoped(
+        &self,
+        name: &str,
+        may_retrieve: bool,
+        single_session: Option<bool>,
+        rotate: bool,
+        scope: Option<TokenScope>,
+    ) -> Result<AgentRecord, &'static str> {
         if !valid_agent_name(name) { return Err("Invalid or reserved identity name."); }
         {
             let mut agents = self.agents.lock().await;
             if agents.iter().any(|a| a.name == name) && !rotate {
-                return self.retrieve_existing(&mut agents, name, may_retrieve, single_session);
+                return self.retrieve_existing(&mut agents, name, may_retrieve, single_session, scope);
             }
         }
         let token = format!("hyp_agent_{}", crate::util::random_token(16).await);
@@ -310,34 +368,58 @@ impl IdentityStore {
                 if single_session == Some(true) {
                     rec.single_session = true;
                 }
+                if let Some(sc) = scope {
+                    rec.scope = sc;
+                }
                 let updated = rec.clone();
                 self.persist_agents(&agents);
                 return Ok(updated);
             }
-            return self.retrieve_existing(&mut agents, name, may_retrieve, single_session);
+            return self.retrieve_existing(&mut agents, name, may_retrieve, single_session, scope);
         }
         if self.sessions.reserved(name).map_err(|_| "MCP session storage unavailable.")? {
             return Err("Identity name belongs to an MCP session.");
         }
-        let rec = AgentRecord { token, name: name.to_string(), created_ms, single_session: single_session.unwrap_or(false) };
+        let rec = AgentRecord {
+            token,
+            name: name.to_string(),
+            created_ms,
+            single_session: single_session.unwrap_or(false),
+            scope: scope.unwrap_or(TokenScope::Full),
+        };
         agents.push(rec.clone());
         self.persist_agents(&agents);
         Ok(rec)
     }
 
-    fn retrieve_existing(&self, agents: &mut [AgentRecord], name: &str, may_retrieve: bool, single_session: Option<bool>) -> Result<AgentRecord, &'static str> {
+    fn retrieve_existing(
+        &self,
+        agents: &mut [AgentRecord],
+        name: &str,
+        may_retrieve: bool,
+        single_session: Option<bool>,
+        scope: Option<TokenScope>,
+    ) -> Result<AgentRecord, &'static str> {
         const EXISTS: &str = "Identity already exists; present its credential.";
         if !may_retrieve { return Err(EXISTS); }
         let rec = agents.iter_mut().find(|a| a.name == name).ok_or(EXISTS)?;
+        let mut dirty = false;
         if single_session == Some(true) && !rec.single_session {
             rec.single_session = true;
-            let rec = rec.clone();
-            self.persist_agents(agents);
-            return Ok(rec);
+            dirty = true;
         }
-        Ok(rec.clone())
+        if let Some(sc) = scope {
+            if rec.scope != sc {
+                rec.scope = sc;
+                dirty = true;
+            }
+        }
+        let out = rec.clone();
+        if dirty {
+            self.persist_agents(agents);
+        }
+        Ok(out)
     }
-
     /// Test fixtures stay in memory; production writes `agents.json`.
     fn persist_agents(&self, agents: &[AgentRecord]) {
         if !self.memory_only { Self::persist(agents); }
@@ -369,12 +451,18 @@ impl IdentityStore {
     }
 
     pub async fn resolve_child(&self, token: &str) -> Option<CallerIdentity> {
+    pub async fn resolve_child(&self, token: &str) -> Option<CallerIdentity> {
         let agents = self.agents.lock().await;
         let child = self.sessions.by_token(token)?;
-        if child.parent_is_pane || !agents.iter().any(|a| a.name == child.parent) { return None; }
-        Some(CallerIdentity::Agent { name: child.name, token: child.forward_token, label: Some(child.label) })
+        if child.parent_is_pane { return None; }
+        let parent = agents.iter().find(|a| a.name == child.parent)?;
+        Some(CallerIdentity::Agent {
+            name: child.name,
+            token: child.forward_token,
+            label: Some(child.label),
+            scope: parent.scope,
+        })
     }
-
     /// The registered agent a per-session child (`mcp-session/…`) belongs to.
     /// None for registered agents, pane-owned sessions, and orphaned children.
     pub async fn session_parent(&self, name: &str) -> Option<String> {
@@ -413,9 +501,7 @@ mod tests {
         let pane = CallerIdentity::Pane { pane: "abcdefgh-1".into(), token: String::new() };
         assert_eq!(pane.principal_key(), "pane:abcdefgh-1");
         assert_ne!(pane.principal_key(), pane.label());
-        assert_eq!(CallerIdentity::Agent { name: "codex".into(), token: String::new(), label: None }.principal_key(), "agent:codex");
-        assert_eq!(CallerIdentity::System.principal_key(), "system");
-        let only_codex = vec!["codex".into()];
+        assert_eq!(CallerIdentity::Agent { name: "codex".into(), token: String::new(), label: None, scope: TokenScope::Full }.principal_key(), "agent:codex");
         assert_eq!(cutover_requester("codex", &only_codex), RequesterCutover::Key("agent:codex".into()));
         assert_eq!(cutover_requester("agent:codex", &only_codex), RequesterCutover::Key("agent:codex".into()));
         let literal = vec!["agent:codex".into()];
@@ -436,9 +522,8 @@ mod tests {
     #[tokio::test]
     async fn existing_identity_requires_its_credential() {
         let store = IdentityStore {
-            agents: Mutex::new(vec![AgentRecord { token: "test-secret".into(), name: "owner".into(), created_ms: 1, single_session: false }]),
-            system_token: Some("test-system".into()),
-            memory_only: true,
+        let store = IdentityStore {
+            agents: Mutex::new(vec![AgentRecord { token: "test-secret".into(), name: "owner".into(), created_ms: 1, single_session: false, scope: TokenScope::Full }]),
             sessions: crate::mcp_sessions::SessionStore::open(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-fixtures/identity-unused.json")),
         };
         assert!(store.register("owner", false).await.is_err());
@@ -458,9 +543,8 @@ mod tests {
     }
 
     fn record(name: &str, single_session: bool) -> AgentRecord {
-        AgentRecord { token: format!("t-{name}"), name: name.into(), created_ms: 1, single_session }
+        AgentRecord { token: format!("t-{name}"), name: name.into(), created_ms: 1, single_session, scope: TokenScope::Full }
     }
-
     #[test]
     fn interim_rule_treats_nemesis8_names_as_single_session() {
         assert!(record("nemesis8/n8-test-urchin", false).is_single_session());
@@ -507,6 +591,27 @@ mod tests {
         assert!(rotated.single_session);
         assert!(store.resolve("t-hertz-radio").await.is_none());
         assert_eq!(store.resolve(&rotated.token).await.unwrap().name, "hertz-radio");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn radio_scope_persists_and_survives_rotation() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-fixtures")
+            .join(format!("identity-scope-{}", crate::util::random_token(6).await));
+        let store = IdentityStore::for_tests(dir.join("sessions.json"), vec![]);
+        let rec = store
+            .register_scoped("hertz-radio", true, Some(true), false, Some(TokenScope::Radio))
+            .await
+            .unwrap();
+        assert_eq!(rec.scope, TokenScope::Radio);
+        assert!(rec.single_session);
+        // Rotating without specifying scope preserves TokenScope::Radio.
+        let rotated = store.register_opts("hertz-radio", true, None, true).await.unwrap();
+        assert_eq!(rotated.scope, TokenScope::Radio);
+        assert_ne!(rotated.token, rec.token);
+        // Older JSON without a `scope` field defaults cleanly to Full.
+        let legacy: AgentRecord = serde_json::from_str(r#"{"token":"t","name":"legacy","created_ms":1}"#).unwrap();
+        assert_eq!(legacy.scope, TokenScope::Full);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -65,7 +65,9 @@ fn now_ms() -> u64 {
 }
 
 fn config() -> serde_json::Value {
-    crate::ghost::api::read_shared_config()["config"]["radio"].clone()
+    crate::util::read_shared_config()
+        .unwrap_or_default()["config"]["radio"]
+        .clone()
 }
 
 /// The agent allowed to read and use signs (config.radio.agent).
@@ -469,6 +471,322 @@ pub async fn deliver(State(state): State<AppState>, headers: HeaderMap, Json(req
     }
 }
 
+// ---------------------------------------------------------------------------
+// Off-host Hertz-on-Pi provisioning (Batch 6) — local-only Control Deck API
+// ---------------------------------------------------------------------------
+
+/// Best-effort primary non-loopback LAN IPv4 address using an unconnected UDP
+/// route lookup (no packets leave the host).
+fn detect_primary_lan_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if !ip.is_loopback() && !ip.is_unspecified() {
+        Some(ip.to_string())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn validate_hertz_url(raw: &str) -> Result<String, &'static str> {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() || matches!(s.to_ascii_lowercase().as_str(), "off" | "none" | "disabled") {
+        return Ok(s.to_string());
+    }
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("hertz_url must not contain spaces or control characters");
+    }
+    if !s.starts_with("http://") && !s.starts_with("https://") {
+        return Err("hertz_url must start with http:// or https:// (or be 'off')");
+    }
+    Ok(s.to_string())
+}
+
+pub(crate) fn validate_bind_ip(raw: &str) -> Result<Option<String>, &'static str> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    s.parse::<std::net::IpAddr>()
+        .map(|ip| Some(ip.to_string()))
+        .map_err(|_| "bind must be a valid IP address (e.g. 127.0.0.1, 0.0.0.0, or your LAN/Tailscale IP)")
+}
+
+pub(crate) fn build_pi_env_snippet(agent: &str, token: &str, host: &str, port: u16) -> String {
+    format!(
+        "# Hyperia radio-scoped credentials for Hertz on Raspberry Pi\n\
+         # Agent: {agent} (scope: radio — callsigns, deliver, tts, mail, status, whoami only)\n\
+         HYPERIA_URL=http://{host}:{port}\n\
+         HYPERIA_AGENT_TOKEN={token}\n"
+    )
+}
+
+fn active_bind_and_port() -> (String, u16, bool) {
+    match crate::active_listen_addr() {
+        Some((ip, port)) => (ip.to_string(), port, ip.is_loopback()),
+        None => ("127.0.0.1".into(), 9800, true),
+    }
+}
+
+/// GET /api/radio/setup — local-only: Hertz-on-Pi readiness, active bind IP,
+/// and token metadata (NEVER returns the raw bearer token on GET).
+pub async fn get_setup(
+    State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+) -> Response {
+    if let Some(r) = crate::radio_log::local_only(&peer) {
+        return r;
+    }
+    let agent = radio_agent();
+    let rec = state
+        .bridge
+        .identity()
+        .list()
+        .await
+        .into_iter()
+        .find(|a| a.name == agent);
+    let (bind_active, port, active_is_loopback) = active_bind_and_port();
+    let bind_env = std::env::var("HYPERIA_BIND").ok().filter(|s| !s.trim().is_empty());
+    let bind_configured = bind_env
+        .clone()
+        .or_else(crate::config_bind_ip)
+        .unwrap_or_default();
+    let needs_restart = !bind_configured.is_empty() && bind_configured != bind_active;
+    let lan_ip = detect_primary_lan_ipv4();
+    let cfg = config();
+    let hertz_url_env = std::env::var("HYPERIA_HERTZ_URL").ok().filter(|s| !s.trim().is_empty());
+    let hertz_url_val = hertz_url_env
+        .clone()
+        .or_else(|| cfg["hertz_url"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "http://127.0.0.1:9080".into());
+    let has_hertz_token = cfg["hertz_token"]
+        .as_str()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    Json(json!({
+        "ok": true,
+        "agent": agent,
+        "has_token": rec.is_some(),
+        "token_scope": rec.as_ref().map(|r| r.scope.as_str()),
+        "token_created_ms": rec.as_ref().map(|r| r.created_ms),
+        "hertz_url": hertz_url_val,
+        "hertz_url_env_override": hertz_url_env.is_some(),
+        "has_hertz_token": has_hertz_token,
+        "bind_active": bind_active,
+        "bind_active_is_loopback": active_is_loopback,
+        "bind_configured": bind_configured,
+        "bind_env_override": bind_env.is_some(),
+        "port": port,
+        "lan_ip": lan_ip,
+        "remote_auth_gate": true,
+        "needs_restart": needs_restart,
+        "radio": summary(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct SetupTokenReq {
+    #[serde(default)]
+    rotate: bool,
+    #[serde(default)]
+    host_hint: Option<String>,
+}
+
+/// POST /api/radio/setup/token — local-only: mint or rotate a least-privilege
+/// `TokenScope::Radio` token for `hertz-radio` and return a copy-paste `.env`
+/// snippet + SSH tunnel fallback for the Raspberry Pi.
+pub async fn post_setup_token(
+    State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Json(req): Json<SetupTokenReq>,
+) -> Response {
+    if let Some(r) = crate::radio_log::local_only(&peer) {
+        return r;
+    }
+    let agent = radio_agent();
+    let rec = match state
+        .bridge
+        .identity()
+        .register_scoped(
+            &agent,
+            true,
+            Some(true),
+            req.rotate,
+            Some(crate::identity::TokenScope::Radio),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": e})),
+            )
+                .into_response();
+        }
+    };
+    let (bind_active, port, active_is_loopback) = active_bind_and_port();
+    let lan_ip = detect_primary_lan_ipv4();
+    let explicit_host = req
+        .host_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .map(str::to_string);
+    let host = explicit_host
+        .or_else(|| {
+            if !active_is_loopback && bind_active != "0.0.0.0" && bind_active != "::" {
+                Some(bind_active.clone())
+            } else {
+                None
+            }
+        })
+        .or(lan_ip.clone())
+        .unwrap_or_else(|| "127.0.0.1".into());
+    let env_snippet = build_pi_env_snippet(&rec.name, &rec.token, &host, port);
+    let ssh_host = lan_ip.unwrap_or_else(|| host.clone());
+    let ssh_tunnel_cmd = format!(
+        "ssh -N -L {port}:127.0.0.1:{port} <windows-user>@{ssh_host}"
+    );
+    let bind_configured = std::env::var("HYPERIA_BIND")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(crate::config_bind_ip)
+        .unwrap_or_default();
+    let needs_restart = !bind_configured.is_empty() && bind_configured != bind_active;
+
+    Json(json!({
+        "ok": true,
+        "agent": rec.name,
+        "token": rec.token,
+        "scope": rec.scope.as_str(),
+        "created_ms": rec.created_ms,
+        "rotated": req.rotate,
+        "hyperia_url": format!("http://{host}:{port}"),
+        "env_snippet": env_snippet,
+        "ssh_tunnel_cmd": ssh_tunnel_cmd,
+        "bind_active": bind_active,
+        "bind_active_is_loopback": active_is_loopback,
+        "needs_restart": needs_restart,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct SetupConfigReq {
+    #[serde(default)]
+    hertz_url: Option<String>,
+    #[serde(default)]
+    hertz_token: Option<String>,
+    #[serde(default)]
+    clear_hertz_token: bool,
+    #[serde(default)]
+    bind: Option<String>,
+}
+
+/// POST /api/radio/setup/config — local-only: save `config.radio.hertz_url`,
+/// `config.radio.hertz_token`, and `config.sidecar.bind` atomically to `hyperia.json`.
+pub async fn post_setup_config(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Json(req): Json<SetupConfigReq>,
+) -> Response {
+    if let Some(r) = crate::radio_log::local_only(&peer) {
+        return r;
+    }
+    let validated_url = match req.hertz_url.as_deref() {
+        Some(raw) => match validate_hertz_url(raw) {
+            Ok(v) => Some(v),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+        },
+        None => None,
+    };
+    let validated_bind = match req.bind.as_deref() {
+        Some(raw) => match validate_bind_ip(raw) {
+            Ok(v) => Some(v),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": e}))).into_response(),
+        },
+        None => None,
+    };
+
+    let mut doc = crate::util::read_shared_config().unwrap_or_else(|_| json!({"config": {}}));
+    if !doc.is_object() {
+        doc = json!({"config": {}});
+    }
+    if !doc["config"].is_object() {
+        doc["config"] = json!({});
+    }
+    if validated_url.is_some() || req.hertz_token.is_some() || req.clear_hertz_token {
+        if !doc["config"]["radio"].is_object() {
+            doc["config"]["radio"] = json!({});
+        }
+        if let Some(ref url) = validated_url {
+            if url.is_empty() {
+                if let Some(obj) = doc["config"]["radio"].as_object_mut() {
+                    obj.remove("hertz_url");
+                }
+            } else {
+                doc["config"]["radio"]["hertz_url"] = json!(url);
+            }
+        }
+        if req.clear_hertz_token {
+            if let Some(obj) = doc["config"]["radio"].as_object_mut() {
+                obj.remove("hertz_token");
+            }
+        } else if let Some(ref tok) = req.hertz_token {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                doc["config"]["radio"]["hertz_token"] = json!(trimmed);
+            }
+        }
+    }
+    if let Some(ref bind_opt) = validated_bind {
+        if !doc["config"]["sidecar"].is_object() {
+            doc["config"]["sidecar"] = json!({});
+        }
+        match bind_opt {
+            Some(ip) => {
+                doc["config"]["sidecar"]["bind"] = json!(ip);
+            }
+            None => {
+                if let Some(obj) = doc["config"]["sidecar"].as_object_mut() {
+                    obj.remove("bind");
+                }
+            }
+        }
+    }
+
+    if let Err(e) = crate::util::write_shared_config_atomic(&doc) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("failed to save hyperia.json: {e}")})),
+        )
+            .into_response();
+    }
+
+    let (bind_active, _port, _) = active_bind_and_port();
+    let bind_configured = doc["config"]["sidecar"]["bind"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let needs_restart = !bind_configured.is_empty() && bind_configured != bind_active;
+    let has_hertz_token = doc["config"]["radio"]["hertz_token"]
+        .as_str()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    Json(json!({
+        "ok": true,
+        "hertz_url": doc["config"]["radio"]["hertz_url"].as_str().unwrap_or(""),
+        "has_hertz_token": has_hertz_token,
+        "bind_configured": bind_configured,
+        "bind_active": bind_active,
+        "needs_restart": needs_restart,
+    }))
+    .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,5 +929,26 @@ mod tests {
         assert_eq!(peek_checked("SingleWord", None), Err(ConsumeError::NotFound));
         // Sign must remain unconsumed and unrotated.
         assert_eq!(with(|s| s.signs.get("pane-shell").cloned()), Some("Charlie Foxtrot".into()));
+    }
+
+    #[test]
+    fn pi_setup_validators_and_env_snippet_work() {
+        assert_eq!(validate_hertz_url("http://hertz.local:9080/").unwrap(), "http://hertz.local:9080");
+        assert_eq!(validate_hertz_url("https://100.64.0.5:9080").unwrap(), "https://100.64.0.5:9080");
+        assert_eq!(validate_hertz_url("off").unwrap(), "off");
+        assert_eq!(validate_hertz_url("   ").unwrap(), "");
+        assert!(validate_hertz_url("ftp://bad").is_err());
+        assert!(validate_hertz_url("http://bad host:9080").is_err());
+
+        assert_eq!(validate_bind_ip("").unwrap(), None);
+        assert_eq!(validate_bind_ip("127.0.0.1").unwrap(), Some("127.0.0.1".into()));
+        assert_eq!(validate_bind_ip("0.0.0.0").unwrap(), Some("0.0.0.0".into()));
+        assert_eq!(validate_bind_ip("100.88.12.34").unwrap(), Some("100.88.12.34".into()));
+        assert!(validate_bind_ip("not-an-ip").is_err());
+
+        let env = build_pi_env_snippet("hertz-radio", "hyp_agent_secret", "100.88.12.34", 9800);
+        assert!(env.contains("HYPERIA_URL=http://100.88.12.34:9800"), "{env}");
+        assert!(env.contains("HYPERIA_AGENT_TOKEN=hyp_agent_secret"), "{env}");
+        assert!(env.contains("scope: radio"), "{env}");
     }
 }

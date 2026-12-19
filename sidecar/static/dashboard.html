@@ -404,12 +404,11 @@
     <div class="lc lc-tl" id="lc-ops" style="--lc:#ff9966"><span class="lc-h">OPS</span><span class="lc-n">01</span><div class="lc-b"></div></div>
     <div class="lc lc-tr" id="lc-gpu" style="--lc:#cc99ff"><span class="lc-h">GPU</span><span class="lc-n">02</span><div class="lc-b"></div></div>
     <div class="lc lc-bl" id="lc-host" style="--lc:#9999ff"><span class="lc-h">HOST</span><span class="lc-n">03</span><div class="lc-b"></div></div>
-    <div class="lc lc-br" id="lc-radio" style="--lc:#ffcc66"><span class="lc-h">RADIO</span><span class="lc-n">04</span><div class="lc-b"></div></div>
+    <div class="lc lc-br" id="lc-radio" style="--lc:#ffcc66;cursor:pointer" title="Click to configure Hertz on Raspberry Pi &amp; radio token" onclick="openHertzSetup()"><span class="lc-h">RADIO</span><span class="lc-n">04</span><div class="lc-b"></div></div>
   </div>
   <div class="pv-right">
     <div class="pv-p pv-grow"><div class="pv-t"><span>Top comms | sorted</span><b id="pv-top-n"></b></div><div class="pv-rows" id="pv-top"></div></div>
-    <div class="pv-p pv-grow"><div class="pv-t"><span>Radio | transmissions</span><span id="pv-radio-n"></span></div><div class="pv-rows" id="pv-radio" style="overflow:auto;max-height:100%"></div></div>
-    <div class="pv-p pv-grow"><div class="pv-t"><span>Live stream | comms</span><span id="pv-stream-n"></span></div><div class="pv-rows" id="pv-stream"></div></div>
+    <div class="pv-p pv-grow"><div class="pv-t"><span>Radio | transmissions</span><span style="display:inline-flex;align-items:center;gap:6px"><span id="pv-radio-n"></span><button type="button" id="pv-hertz-btn" onclick="openHertzSetup()" style="background:#1c2330;color:#ffcc66;border:1px solid #ffcc6655;border-radius:4px;padding:1px 6px;font:10px/1.4 ui-monospace,monospace;cursor:pointer" title="Provision radio-scoped token &amp; remote config for Hertz on Raspberry Pi">Pi Setup</button></span></div><div class="pv-rows" id="pv-radio" style="overflow:auto;max-height:100%"></div></div>
     <div class="pv-p"><div class="pv-t"><span>Services</span><span id="pv-svc-n"></span></div><div class="pv-pods" id="pv-pods"></div></div>
     <div class="pv-p"><div class="pv-t"><span>Key | edge bars are real events</span></div>
       <div class="pv-key">
@@ -3575,5 +3574,198 @@ function pvHoverAt(ev){
 })();
 window.addEventListener("resize", () => { if (PV.on) pvRenderAll(); });
 pvSetMode();
+
+// ---- Hertz-on-Pi Remote Setup Modal (Batch 6: local-only provisioning) ----
+(function initHertzSetupModal(){
+  const style = document.createElement("style");
+  style.textContent = `
+    #hz-backdrop{position:fixed;inset:0;background:rgba(4,7,12,.78);z-index:9000;display:none;align-items:center;justify-content:center;padding:16px}
+    #hz-backdrop.open{display:flex}
+    #hz-card{width:min(620px,100%);max-height:90vh;overflow:auto;background:#0e141f;border:1px solid #2b3850;border-radius:10px;padding:18px 20px;color:#e6edf7;font:12.5px/1.5 system-ui,-apple-system,sans-serif;box-shadow:0 20px 60px rgba(0,0,0,.6)}
+    #hz-card h3{margin:0 0 4px;font-size:15px;display:flex;align-items:center;justify-content:space-between;color:#ffcc66}
+    #hz-card .hz-sub{color:#8fa1bc;font-size:11.5px;margin-bottom:12px}
+    #hz-card .hz-pills{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+    #hz-card .hz-pill{background:#161f2e;border:1px solid #28354a;border-radius:5px;padding:3px 8px;font:11px ui-monospace,monospace;color:#b8c7dc}
+    #hz-card .hz-pill.ok{border-color:#2ea04366;color:#56d364}
+    #hz-card .hz-pill.warn{border-color:#d2992266;color:#e3b341}
+    #hz-card label{display:block;font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:#8fa1bc;margin:10px 0 4px}
+    #hz-card input{width:100%;box-sizing:border-box;background:#090e17;color:#e6edf7;border:1px solid #28354a;border-radius:6px;padding:7px 9px;font:12px ui-monospace,monospace}
+    #hz-card .hz-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
+    #hz-card .hz-btn{background:#1e3a6e;color:#fff;border:1px solid #3c6bc4;border-radius:6px;padding:6px 12px;font:12px system-ui,sans-serif;cursor:pointer}
+    #hz-card .hz-btn.warn{background:#4b2c12;border-color:#b87424;color:#ffcf87}
+    #hz-card .hz-btn.ghost{background:#151d2b;border-color:#2a374d;color:#b8c7dc}
+    #hz-card .hz-chip{background:#141c29;border:1px solid #2a374d;color:#9eb2ce;border-radius:4px;padding:2px 7px;font:10.5px ui-monospace,monospace;cursor:pointer}
+    #hz-card pre{background:#070b12;border:1px solid #243045;border-radius:6px;padding:10px;margin:6px 0 0;overflow:auto;font:11.5px/1.45 ui-monospace,monospace;color:#b7f0c7;white-space:pre-wrap;word-break:break-all}
+    #hz-card .hz-msg{margin-top:8px;font-size:11.5px;min-height:16px}
+    #hz-card hr{border:0;border-top:1px solid #1e2a3d;margin:14px 0}
+  `;
+  document.head.appendChild(style);
+  const el = document.createElement("div");
+  el.id = "hz-backdrop";
+  el.innerHTML = `
+    <div id="hz-card" role="dialog" aria-label="Hertz on Raspberry Pi Setup">
+      <h3><span>📡 Hertz on Raspberry Pi</span><button type="button" class="hz-btn ghost" style="padding:2px 8px" onclick="closeHertzSetup()">✕</button></h3>
+      <div class="hz-sub">Mint a least-privilege <code>radio</code>-scoped token for off-host Hertz (callsigns, deliver, TTS, mail &amp; status only — terminal execution, screen reads, file edits &amp; settings stay blocked). Non-loopback requests require Bearer auth.</div>
+      <div class="hz-pills" id="hz-pills"></div>
+
+      <div class="hz-row">
+        <button type="button" class="hz-btn" onclick="hzMintToken(false)">Mint / Show Pi Token</button>
+        <button type="button" class="hz-btn warn" onclick="hzMintToken(true)">Rotate Token</button>
+        <input id="hz-host-hint" placeholder="Host IP/name for Pi .env (optional, auto-detects LAN IP)" style="flex:1;min-width:200px">
+      </div>
+
+      <div id="hz-snippet-box" style="display:none;margin-top:10px">
+        <label>Drop into Pi <code>.env</code></label>
+        <pre id="hz-env"></pre>
+        <div class="hz-row">
+          <button type="button" class="hz-btn ghost" onclick="hzCopy('hz-env','Copied .env snippet')">Copy .env</button>
+          <button type="button" class="hz-btn ghost" onclick="hzCopy('hz-ssh','Copied SSH tunnel command')">Copy SSH Tunnel (loopback-only)</button>
+        </div>
+        <pre id="hz-ssh" style="color:#9ecbff;margin-top:6px"></pre>
+      </div>
+
+      <hr>
+      <label for="hz-url">Pi Hertz URL (Hyperia polls Hertz for live badges)</label>
+      <input id="hz-url" placeholder="http://hertz.local:9080 (or Tailscale IP, or 'off')">
+
+      <label for="hz-tok">Pi Hertz Token (optional bearer sent to Hertz) <span id="hz-tok-set" style="color:#56d364;text-transform:none"></span></label>
+      <div class="hz-row" style="margin-top:0">
+        <input id="hz-tok" type="password" placeholder="leave blank to keep existing" style="flex:1">
+        <button type="button" class="hz-btn ghost" onclick="hzClearHertzToken()">Clear</button>
+      </div>
+
+      <label for="hz-bind">Sidecar Bind IP (restart Hyperia after changing)</label>
+      <input id="hz-bind" placeholder="127.0.0.1 (default), 0.0.0.0 (LAN/Tailscale), or specific IP">
+      <div class="hz-row" id="hz-bind-chips" style="margin-top:5px"></div>
+
+      <div class="hz-row" style="margin-top:12px">
+        <button type="button" class="hz-btn" onclick="hzSaveConfig()">Save Config</button>
+        <span class="hz-msg" id="hz-msg"></span>
+      </div>
+    </div>
+  `;
+  el.addEventListener("click", (ev) => { if (ev.target === el) closeHertzSetup(); });
+  document.body.appendChild(el);
+})();
+
+let HZ_LAST = null;
+function hzMsg(text, isErr){
+  const m = $("hz-msg"); if (!m) return;
+  m.style.color = isErr ? "#f85149" : "#56d364";
+  m.textContent = text || "";
+}
+function hzRenderPills(d){
+  const pills = [];
+  pills.push(`<span class="hz-pill ${d.radio && d.radio.running ? "ok" : ""}">HERTZ: ${d.radio && d.radio.running ? "ONLINE" : "OFFLINE"}</span>`);
+  pills.push(`<span class="hz-pill ${d.has_token ? (d.token_scope === "radio" ? "ok" : "warn") : ""}">TOKEN: ${d.has_token ? (d.token_scope || "full") + " scope" : "not minted"}</span>`);
+  pills.push(`<span class="hz-pill ${d.bind_active_is_loopback ? "" : "ok"}">LISTEN: ${d.bind_active}:${d.port}</span>`);
+  pills.push(`<span class="hz-pill ok">REMOTE AUTH GATE: ON</span>`);
+  if (d.needs_restart) pills.push(`<span class="hz-pill warn">RESTART NEEDED FOR BIND</span>`);
+  $("hz-pills").innerHTML = pills.join("");
+
+  const chips = [
+    ["127.0.0.1", "127.0.0.1 (loopback / SSH)"],
+    ["0.0.0.0", "0.0.0.0 (LAN + Tailscale)"],
+  ];
+  if (d.lan_ip) chips.splice(1, 0, [d.lan_ip, `${d.lan_ip} (LAN IP)`]);
+  $("hz-bind-chips").innerHTML = chips.map(([ip, lbl]) =>
+    `<button type="button" class="hz-chip" onclick="$('hz-bind').value='${ip}'">${lbl}</button>`
+  ).join("");
+}
+async function openHertzSetup(){
+  $("hz-backdrop").classList.add("open");
+  $("hz-snippet-box").style.display = "none";
+  hzMsg("Loading…", false);
+  try {
+    const r = await fetch("/api/radio/setup");
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ("HTTP " + r.status));
+    HZ_LAST = d;
+    hzRenderPills(d);
+    $("hz-url").value = d.hertz_url || "";
+    $("hz-tok").value = "";
+    $("hz-tok-set").textContent = d.has_hertz_token ? "[configured]" : "";
+    $("hz-bind").value = d.bind_configured || d.bind_active || "127.0.0.1";
+    hzMsg(d.needs_restart ? "Configured bind differs from active bind — restart Hyperia to apply." : "", false);
+  } catch (e) {
+    hzMsg("Could not load radio setup: " + e.message, true);
+  }
+}
+function closeHertzSetup(){ $("hz-backdrop").classList.remove("open"); }
+async function hzMintToken(rotate){
+  if (rotate && !confirm("Rotate the hertz-radio token? Any Pi using the old token will stop authenticating until updated.")) return;
+  hzMsg(rotate ? "Rotating radio-scoped token…" : "Minting radio-scoped token…", false);
+  try {
+    const hostHint = ($("hz-host-hint").value || "").trim();
+    const r = await fetch("/api/radio/setup/token", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({rotate: !!rotate, host_hint: hostHint || null}),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ("HTTP " + r.status));
+    $("hz-env").textContent = d.env_snippet;
+    $("hz-ssh").textContent = "# Optional SSH tunnel if keeping Hyperia bound to 127.0.0.1:\n" + d.ssh_tunnel_cmd;
+    $("hz-snippet-box").style.display = "";
+    if (HZ_LAST) { HZ_LAST.has_token = true; HZ_LAST.token_scope = d.scope; hzRenderPills(HZ_LAST); }
+    hzMsg((rotate ? "Rotated" : "Ready") + " (" + d.scope + " scope). Copy .env to the Raspberry Pi.", false);
+  } catch (e) {
+    hzMsg("Token provisioning failed: " + e.message, true);
+  }
+}
+async function hzSaveConfig(){
+  hzMsg("Saving…", false);
+  try {
+    const payload = {
+      hertz_url: $("hz-url").value,
+      bind: $("hz-bind").value,
+    };
+    const tok = $("hz-tok").value.trim();
+    if (tok) payload.hertz_token = tok;
+    const r = await fetch("/api/radio/setup/config", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ("HTTP " + r.status));
+    $("hz-tok").value = "";
+    $("hz-tok-set").textContent = d.has_hertz_token ? "[configured]" : "";
+    if (HZ_LAST) {
+      HZ_LAST.bind_configured = d.bind_configured;
+      HZ_LAST.needs_restart = d.needs_restart;
+      HZ_LAST.has_hertz_token = d.has_hertz_token;
+      hzRenderPills(HZ_LAST);
+    }
+    hzMsg(d.needs_restart ? "Saved! Restart Hyperia to listen on " + d.bind_configured + "." : "Saved to hyperia.json.", false);
+  } catch (e) {
+    hzMsg("Save failed: " + e.message, true);
+  }
+}
+async function hzClearHertzToken(){
+  hzMsg("Clearing Pi Hertz token…", false);
+  try {
+    const r = await fetch("/api/radio/setup/config", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({clear_hertz_token: true}),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ("HTTP " + r.status));
+    $("hz-tok").value = "";
+    $("hz-tok-set").textContent = "";
+    hzMsg("Cleared config.radio.hertz_token.", false);
+  } catch (e) {
+    hzMsg("Clear failed: " + e.message, true);
+  }
+}
+function hzCopy(id, msg){
+  const t = $(id) ? $(id).textContent : "";
+  if (!t) return;
+  navigator.clipboard.writeText(t).then(() => hzMsg(msg, false)).catch(() => hzMsg("Clipboard copy failed — select and copy manually.", true));
+}
+window.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && $("hz-backdrop") && $("hz-backdrop").classList.contains("open")) closeHertzSetup();
+});
 </script>
 </body></html>

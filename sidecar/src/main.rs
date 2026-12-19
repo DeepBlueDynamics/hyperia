@@ -1444,7 +1444,28 @@ async fn post_identity_agent(State(state): State<AppState>, headers: HeaderMap, 
     // unknown fields are ignored so every n8 build can mint against any sidecar.
     let single_session = p["single_session"].as_bool();
     let rotate = p["rotate"].as_bool().unwrap_or(false);
-    let rec = match state.bridge.identity().register_opts(&name, may_retrieve, single_session, rotate).await {
+    let requested_scope = match p["scope"].as_str() {
+        Some(raw) => match identity::TokenScope::parse(raw) {
+            Some(sc) => {
+                // Only Hyperia's system token may widen an existing identity back to `full`.
+                if sc == identity::TokenScope::Full && !caller.is_system() {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        serde_json::json!({"ok": false, "code": "scope_escalation_denied", "error": "Only the Hyperia application may grant full scope explicitly."}).to_string(),
+                    );
+                }
+                Some(sc)
+            }
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({"ok": false, "code": "invalid_scope", "error": "scope must be 'full' or 'radio'"}).to_string(),
+                );
+            }
+        },
+        None => None,
+    };
+    let rec = match state.bridge.identity().register_scoped(&name, may_retrieve, single_session, rotate, requested_scope).await {
         Ok(rec) => rec,
         // `code` is the stable, machine-readable reason (clients such as
         // nemesis8 retry with a new name on "identity_exists"); `error` stays prose.
@@ -1465,7 +1486,7 @@ async fn post_identity_agent(State(state): State<AppState>, headers: HeaderMap, 
     (
         StatusCode::OK,
         serde_json::json!({"name": rec.name, "token": rec.token, "createdMs": rec.created_ms,
-            "singleSession": rec.is_single_session(), "binding": binding}).to_string(),
+            "singleSession": rec.is_single_session(), "scope": rec.scope.as_str(), "binding": binding}).to_string(),
     )
 }
 
@@ -1536,6 +1557,10 @@ async fn identity_mw(
             None => return axum::response::IntoResponse::into_response((StatusCode::UNAUTHORIZED, "MCP session is revoked or expired")),
         }
     } else { None };
+    let peer_is_loopback = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|peer| peer.0.ip().is_loopback());
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
     let id = bridge.resolve_caller(bearer.as_deref()).await;
@@ -1545,6 +1570,35 @@ async fn identity_mw(
     let (label, kind, anon) = (id.label(), id.kind(), id.is_anonymous());
     if !anon {
         tracing::info!("call from {label} ({kind}) -> {path}");
+    }
+    // Non-loopback auth gate (Batch 6): when the sidecar is bound to a LAN or
+    // Tailscale IP (e.g. for off-host Hertz on a Raspberry Pi), every remote
+    // request except `/health` must carry a valid Bearer token. Loopback peers
+    // (Electron renderer, Control Deck, local tools) remain unchanged.
+    if peer_is_loopback == Some(false) && !is_remote_open_path(&path) && anon {
+        crate::audit::record_call(&label, kind, &method, &path, 401);
+        return axum::response::IntoResponse::into_response((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "remote_auth_required",
+                "error": "Remote requests require a valid Authorization: Bearer <token> header."
+            })),
+        ));
+    }
+    // Least-privilege radio scope enforcement (Batch 6): a `radio`-scoped token
+    // (minted for off-host Hertz on a Raspberry Pi) may only call radio, TTS,
+    // mail, status, whoami, and MCP (where individual tools are also scoped).
+    if id.is_radio_scoped() && !radio_scope_allows_http(&method, &path) {
+        crate::audit::record_call(&label, kind, &method, &path, 403);
+        return axum::response::IntoResponse::into_response((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "code": "scope_denied",
+                "error": format!("Route {method} {path} is not permitted for a radio-scoped token.")
+            })),
+        ));
     }
     // Approval decisions, enforcement switches and pane credentials belong to
     // the human UI (authenticated by Electron main), never an agent caller.
@@ -1579,15 +1633,62 @@ async fn identity_mw(
     resp
 }
 
+/// Active listener address `(ip, port)` recorded at sidecar startup for `/api/radio/setup`.
+static ACTIVE_LISTEN: std::sync::OnceLock<(std::net::IpAddr, u16)> = std::sync::OnceLock::new();
+
+pub(crate) fn active_listen_addr() -> Option<(std::net::IpAddr, u16)> {
+    ACTIVE_LISTEN.get().copied()
+}
+
+/// Read an optional configured bind IP from `hyperia.json` (`config.sidecar.bind`
+/// or `config.radio.bind`). CLI `--bind` / `HYPERIA_BIND` take precedence.
+pub(crate) fn config_bind_ip() -> Option<String> {
+    let cfg = crate::util::read_shared_config().ok()?;
+    cfg["config"]["sidecar"]["bind"]
+        .as_str()
+        .or_else(|| cfg["config"]["radio"]["bind"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Only `/health` is reachable anonymously from a non-loopback peer.
+pub(crate) fn is_remote_open_path(path: &str) -> bool {
+    path == "/health"
+}
+
+/// Least-privilege HTTP allow-list for `TokenScope::Radio` (off-host Hertz Pi).
+/// Blocks terminal execution, pane input, screen/scrollback reads, file edits,
+/// settings writes, logs, audit, and identity minting.
+pub(crate) fn radio_scope_allows_http(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("GET", "/health")
+            | ("GET", "/api/identity/whoami")
+            | ("GET", "/api/status")
+            | ("GET", "/api/radio/callsigns")
+            | ("POST", "/api/radio/deliver")
+            | ("POST", "/api/tts")
+            | ("GET", "/api/msg/inbox")
+            | ("POST", "/api/msg/check")
+            | ("POST", "/api/msg/read")
+            | ("GET", "/api/msg/search")
+            | ("POST", "/api/msg/send")
+            | ("GET", "/api/delivery/status")
+            | ("POST", "/mcp")
+            | ("GET", "/mcp")
+            | ("DELETE", "/mcp")
+    ) || (method == "GET" && path.starts_with("/api/delivery/status/"))
+}
+
 async fn get_identity_agents(State(state): State<AppState>) -> Json<serde_json::Value> {
     let agents = state.bridge.identity().list().await;
     let list: Vec<_> = agents
         .iter()
-        .map(|a| serde_json::json!({"name": a.name, "createdMs": a.created_ms}))
+        .map(|a| serde_json::json!({"name": a.name, "createdMs": a.created_ms, "scope": a.scope.as_str()}))
         .collect();
     Json(serde_json::json!({"agents": list}))
 }
-
 /// Toggle the master enforcement switch (default off).
 async fn post_perm_enforce(State(state): State<AppState>, body: String) -> (StatusCode, String) {
     let p = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
@@ -5132,7 +5233,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/radio/callsigns", axum::routing::get(radio::get_callsigns))
         .route("/api/radio/deliver", axum::routing::post(radio::deliver))
         .route("/api/radio/badges", axum::routing::get(radio::get_badges))
-        .route("/api/deck/health", axum::routing::get(deck_health::get_health))
+        .route("/api/radio/setup", axum::routing::get(radio::get_setup))
+        .route("/api/radio/setup/token", axum::routing::post(radio::post_setup_token))
+        .route("/api/radio/setup/config", axum::routing::post(radio::post_setup_config))
         // The handler caps at 32MB; without this axum's 2MB default refused first.
         .route(
             "/api/audio/play",
@@ -5324,16 +5427,27 @@ async fn main() -> anyhow::Result<()> {
         // (incl. /mcp) — attribution now, enforcement next (#59).
         .layer(axum::middleware::from_fn_with_state(bridge_for_mw, identity_mw));
 
-    // Default bind: all interfaces on Linux (so nemesis8 containers reach the
-    // sidecar via host.docker.internal — a loopback-only bind is invisible to
-    // them on native Docker), loopback elsewhere (Docker Desktop bridges it).
-    let bind = args.bind.unwrap_or_else(|| {
-        if cfg!(target_os = "linux") {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-        } else {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-        }
-    });
+    // Bind resolution: --bind / HYPERIA_BIND > config.sidecar.bind (or config.radio.bind)
+    // > platform default (0.0.0.0 on Linux for native Docker containers, 127.0.0.1 elsewhere).
+    let bind = args
+        .bind
+        .or_else(|| {
+            config_bind_ip().and_then(|raw| match raw.parse::<std::net::IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(e) => {
+                    tracing::warn!("Ignoring invalid config.sidecar.bind {:?}: {e}", raw);
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "linux") {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+            } else {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            }
+        });
+    let _ = ACTIVE_LISTEN.set((bind, args.port));
     let addr = std::net::SocketAddr::new(bind, args.port);
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -5343,19 +5457,14 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     if !bind.is_loopback() {
-        tracing::warn!(
-            "Sidecar bound to {} — reachable from outside this machine (this is the \
-            default on Linux so nemesis8 containers can connect via \
-            host.docker.internal). State-changing MCP tools still require the human's \
-            consent, but reads are open — keep this host behind a firewall you trust, \
-            or set HYPERIA_BIND=127.0.0.1 to restrict / 172.17.0.1 for docker-only.",
+        tracing::info!(
+            "Sidecar bound to {} — non-loopback requests require a valid Authorization: Bearer <token> header (remote auth gate active).",
             bind
         );
-        eprintln!("[sidecar] bound to {} (non-loopback) — reachable by containers/LAN", bind);
+        eprintln!("[sidecar] bound to {} (non-loopback; remote Bearer auth gate active)", bind);
     }
     tracing::info!(%addr, "Sidecar HTTP listening");
     eprintln!("[sidecar] HTTP ready on :{}", args.port);
-
     // Periodically pickle the lume per-shell logs to disk. Hyperia shuts the
     // sidecar down with `taskkill /F` (uncatchable), so a shutdown-only hook
     // would lose data — a 45s flush bounds the loss instead. The graceful
@@ -5582,5 +5691,49 @@ mod browser_open_tests {
         answer(&state, &second_id, "deny").await;
         assert_eq!(second.await.unwrap().0, StatusCode::FORBIDDEN);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remote_auth_gate_and_radio_scope_http_rules_enforce_least_privilege() {
+        assert!(crate::is_remote_open_path("/health"));
+        assert!(!crate::is_remote_open_path("/api/status"));
+        assert!(!crate::is_remote_open_path("/api/screen"));
+        assert!(!crate::is_remote_open_path("/mcp"));
+        assert!(!crate::is_remote_open_path("/dashboard"));
+
+        // Radio-scoped Pi token allows radio, TTS, mail, status, whoami, and MCP.
+        for (m, p) in [
+            ("GET", "/health"),
+            ("GET", "/api/identity/whoami"),
+            ("GET", "/api/status"),
+            ("GET", "/api/radio/callsigns"),
+            ("POST", "/api/radio/deliver"),
+            ("POST", "/api/tts"),
+            ("GET", "/api/msg/inbox"),
+            ("POST", "/api/msg/check"),
+            ("POST", "/api/msg/send"),
+            ("GET", "/api/delivery/status/op_123"),
+            ("POST", "/mcp"),
+        ] {
+            assert!(crate::radio_scope_allows_http(m, p), "should allow {m} {p}");
+        }
+
+        // Radio-scoped Pi token blocks execution, screen reads, file edits, settings, logs, and identity minting.
+        for (m, p) in [
+            ("POST", "/api/terminal/run"),
+            ("POST", "/api/pane/send"),
+            ("POST", "/api/terminal/keys"),
+            ("GET", "/api/screen"),
+            ("GET", "/api/scrollback"),
+            ("POST", "/api/edit/apply"),
+            ("POST", "/api/settings"),
+            ("POST", "/api/identity/agent"),
+            ("GET", "/api/identity/agents"),
+            ("GET", "/api/logs"),
+            ("GET", "/api/perms/token"),
+            ("POST", "/api/radio/setup/token"),
+        ] {
+            assert!(!crate::radio_scope_allows_http(m, p), "must deny {m} {p}");
+        }
     }
 }

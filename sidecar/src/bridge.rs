@@ -615,7 +615,7 @@ impl Bridge {
             return child;
         }
         if let Some(rec) = self.inner.identity.resolve(token).await {
-            return CallerIdentity::Agent { name: rec.name, token: rec.token, label: None };
+            return CallerIdentity::Agent { name: rec.name, token: rec.token, label: None, scope: rec.scope };
         }
         if let Some(pane) = self.inner.perms.pane_for_token(token).await {
             return CallerIdentity::Pane { pane, token: token.to_string() };

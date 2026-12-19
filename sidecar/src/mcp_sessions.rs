@@ -636,6 +636,7 @@ async fn whoami(
     let mut body = json!({
         "principal": id.principal_key(), "mailbox": mailbox, "label": id.label(), "kind": id.kind(),
         "credential_kind": match &id { CallerIdentity::Pane { .. } => "pane token", CallerIdentity::Agent { .. } => "agent token", _ => "system token" },
+        "scope": id.scope().as_str(),
         "canonical_address": match &id { CallerIdentity::Agent { name, .. } => Some(name), _ => None },
         "parent": session.as_ref().map(|s| format!("{}:{}", if s.parent_is_pane { "pane" } else { "agent" }, s.parent)),
         "session_id": session.as_ref().map(|s| &s.session_id),

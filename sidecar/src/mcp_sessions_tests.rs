@@ -46,7 +46,7 @@ async fn add_pane(bridge: &Bridge, pane: &str) {
 }
 
 fn agent(name: &str) -> CallerIdentity {
-    CallerIdentity::Agent { name: name.into(), token: String::new(), label: None }
+    CallerIdentity::Agent { name: name.into(), token: String::new(), label: None, scope: crate::identity::TokenScope::Full }
 }
 
 fn send(mail: &crate::messaging::MailContext, from: &Principal, to: &Principal, body: &str) -> String {
