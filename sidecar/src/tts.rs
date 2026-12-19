@@ -486,7 +486,7 @@ mod kokoro {
     fn fallback_inflect_word(
         lexicon: &misaki_rs::lexicon::Lexicon,
         word: &str,
-        stress: Option<f32>,
+        stress: Option<f64>,
         ctx: Option<&misaki_rs::lexicon::TokenContext>,
     ) -> Option<String> {
         if word.len() < 4
