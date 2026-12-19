@@ -8,6 +8,21 @@ const warning = 'Shared Ghost · tools can act without confirmation'
 const example = 'What’s blocking Antigravity?'
 const segmenter = new Intl.Segmenter(undefined, {granularity: 'grapheme'})
 
+export const CONFIG_PROVIDERS = [
+	{id: 'anthropic', label: 'Anthropic', cat: 'claude', key: true},
+	{id: 'openai', label: 'OpenAI', cat: 'codex', key: true},
+	{id: 'grok', label: 'Grok', cat: 'grok', key: true},
+	{id: 'gemini', label: 'Gemini', cat: 'gemini', key: true},
+	{id: 'ollama', label: 'Ollama', cat: 'ollama', key: false}
+]
+
+const CONFIG_MENU_ITEMS = [
+	{id: 'provider', key: '1', label: 'Provider & Model', cmd: '/provider'},
+	{id: 'hertz', key: '2', label: 'Hertz / Radio (Pi Setup)', cmd: '/hertz'},
+	{id: 'services', key: '3', label: 'Services', cmd: '/services'},
+	{id: 'webconfig', key: '4', label: 'Open web config', cmd: '/agent/config'}
+]
+
 // Pure ANSI/VT control sequence stripper (equivalent to node:util stripVTControlCharacters).
 const stripAnsi = value =>
 	String(value ?? '').replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])/g, '')
@@ -85,6 +100,7 @@ function safeToolTarget(input) {
 export function controller({
 	live = false,
 	motion = true,
+	inlineConfig = false,
 	/** @type {string | (() => string)} */
 	sidecarOrigin = 'http://localhost:9800',
 	/** @type {(mode: string, value: string, live: boolean) => Promise<string | null | undefined>} */
@@ -110,10 +126,32 @@ export function controller({
 		notice: live ? warning : '',
 		motion,
 		scroll: 0,
+		// In-TUI /config, /provider, /hertz, /services state
+		config: {
+			items: CONFIG_MENU_ITEMS,
+			selected: 0,
+			returnMode: 'pick',
+			provider: '',
+			savedProvider: '',
+			savedModel: '',
+			keys: {},
+			keyStatus: {},
+			ollamaPort: 11434,
+			catalog: null,
+			models: [],
+			modelIndex: 0,
+			promptKind: '', // '' | 'apikey' | 'port' | 'hertz_url'
+			loading: false,
+			hertz: null,
+			hertzSnippet: '',
+			hertzSsh: '',
+			services: null
+		},
 		...initialState
 	}
 	const resolveOrigin = () => (typeof sidecarOrigin === 'function' ? sidecarOrigin() : sidecarOrigin)
-	const url = live ? resolveOrigin() + '/api/ghost/' : null
+	const origin = () => resolveOrigin()
+	const url = live ? origin() + '/api/ghost/' : null
 	let past = [], recall = 0, draft = '', savedChat = '', active = null, widget = null, paste = false, probe = 0
 	let generation = 0, readyNotice = live ? warning : ''
 
@@ -129,12 +167,20 @@ export function controller({
 		generation++
 		if (state.mode === 'chat') savedChat = state.input
 		state.mode = mode
-		if (mode !== 'pick') state.selected = modes.indexOf(mode)
+		if (modes.includes(mode)) state.selected = modes.indexOf(mode)
 		state.choices = []
 		state.choiceIndex = -1
 		state.scroll = 0
+		state.config.promptKind = ''
 		state.notice = mode === 'chat' || mode === 'pick' ? readyNotice : ''
-		set(mode === 'chat' ? savedChat : initial[mode])
+		set(mode === 'chat' ? savedChat : (initial[mode] ?? ''))
+	}
+	async function fetchApi(path, opts = {}) {
+		const base = live ? origin() : null
+		if (!base) throw new PublicError('Preview mode — connect to a live Hyperia sidecar to edit config.')
+		const response = await fetch(base + path, {redirect: 'error', ...opts})
+		if (!response.ok) throw new PublicError('Hyperia returned HTTP ' + response.status + '.')
+		return response
 	}
 	async function fetchGhost(path, opts = {}) {
 		const response = await fetch(url + path, {redirect: 'error', ...opts})
@@ -144,6 +190,10 @@ export function controller({
 	const post = (path, body, signal = timeout(3000)) => fetchGhost(path, {
 		method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body), signal,
 	})
+	const postApi = (path, body, signal = timeout(5000)) => fetchApi(path, {
+		method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body), signal,
+	})
+
 	async function check(signal) {
 		const id = ++probe
 		const dbg = await (await fetchGhost('debug', {signal})).json()
@@ -154,7 +204,7 @@ export function controller({
 				state.provider = ''
 				state.model = 'Unconfigured'
 			}
-			throw new PublicError('Configure a Hyperia provider and model first (press C for Configure).')
+			throw new PublicError('Configure a Hyperia provider and model first (/provider or press C).')
 		}
 		const cleanModel = single(model).slice(0, 100)
 		if (id === probe) {
@@ -163,7 +213,7 @@ export function controller({
 			readyNotice = warning
 		}
 		if (prov === 'ollama' && dbg.ollama_reachable === false) {
-			const msg = 'Ollama isn’t reachable. Start Ollama (`ollama serve`) or press C (Configure) to pick a cloud provider.'
+			const msg = 'Ollama isn’t reachable. Start Ollama (`ollama serve`) or run /provider to pick a cloud provider.'
 			if (id === probe) readyNotice = msg
 			throw new PublicError(msg)
 		}
@@ -172,7 +222,7 @@ export function controller({
 			const avail = installed.length
 				? ' Installed: ' + installed.slice(0, 5).join(', ') + '.'
 				: ''
-			const msg = `Model '${cleanModel}' isn’t pulled in Ollama. Fix: run \`ollama pull ${cleanModel}\` (or \`ollama pull qwen3:8b\`), or press C to pick one.${avail}`
+			const msg = `Model '${cleanModel}' isn’t pulled in Ollama. Fix: run \`ollama pull ${cleanModel}\` (or \`ollama pull qwen3:8b\`), or run /provider to pick one.${avail}`
 			if (id === probe) readyNotice = msg
 			throw new PublicError(msg)
 		}
@@ -190,6 +240,440 @@ export function controller({
 		}
 		onChange()
 	}
+
+	// ── In-TUI /config, /provider, /hertz, /services helpers ─────────────────
+	function computeProviderModels(provId, filterText = '') {
+		const def = CONFIG_PROVIDERS.find(p => p.id === provId) || CONFIG_PROVIDERS[0]
+		const raw = state.config.catalog?.providers?.[def.cat]?.models
+		const all = Array.isArray(raw)
+			? raw.filter(m => typeof m?.id === 'string' && m.id.trim()).map(m => ({
+				id: single(m.id.trim()),
+				label: single(m.label || m.id).trim()
+			}))
+			: []
+		const q = filterText.trim().toLowerCase()
+		const filtered = q
+			? all.filter(m => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q))
+			: all
+		state.config.models = filtered
+		if (state.config.modelIndex >= filtered.length) state.config.modelIndex = Math.max(0, filtered.length - 1)
+		if (!q && provId === state.config.savedProvider && state.config.savedModel) {
+			const idx = filtered.findIndex(m => m.id === state.config.savedModel)
+			if (idx >= 0) state.config.modelIndex = idx
+		}
+	}
+
+	function selectConfigProvider(provId) {
+		const found = CONFIG_PROVIDERS.find(p => p.id === provId)
+		if (!found) return
+		state.config.provider = found.id
+		state.config.promptKind = ''
+		state.config.modelIndex = 0
+		set('')
+		computeProviderModels(found.id, '')
+		updateProviderNotice()
+		onChange()
+	}
+
+	function updateProviderNotice() {
+		if (state.mode !== 'provider') return
+		const c = state.config
+		if (c.promptKind === 'apikey') {
+			state.notice = `Paste ${c.provider} API key (hidden) · Enter save · '-' clears · Esc cancel`
+			return
+		}
+		if (c.promptKind === 'port') {
+			state.notice = `Enter Ollama port (current ${c.ollamaPort}) · Enter save · Esc cancel`
+			return
+		}
+		if (c.loading) {
+			state.notice = 'Loading models & key status…'
+			return
+		}
+		const chosen = state.input.trim() || c.models[c.modelIndex]?.id || ''
+		if (c.provider === 'ollama' && chosen) {
+			const selEntry = c.models.find(m => m.id === chosen)
+			const installed = selEntry && /\(installed\)$/.test(selEntry.label)
+			if (!installed) {
+				state.notice = `Not pulled locally — run: ollama pull ${chosen} (or pick an installed model)`
+				return
+			}
+		}
+		const def = CONFIG_PROVIDERS.find(p => p.id === c.provider)
+		if (def?.key && !c.keys?.[c.provider]) {
+			state.notice = `No API key set for ${def.label} — press Ctrl+K (or click Set API key) before saving`
+			return
+		}
+		state.notice = ''
+	}
+
+	async function openConfigHub(returnMode = state.mode === 'chat' ? 'chat' : 'pick') {
+		state.config.returnMode = returnMode
+		state.config.selected = 0
+		switchTo('config')
+		onChange()
+		if (!live) return
+		const id = generation
+		try {
+			const [cfgRes, svcRes, hzRes] = await Promise.all([
+				fetchApi('/api/agent/config', {signal: timeout(3000)}).then(r => r.json()).catch(() => null),
+				fetchApi('/api/agent/services', {signal: timeout(3500)}).then(r => r.json()).catch(() => null),
+				fetchApi('/api/radio/setup', {signal: timeout(3000)}).then(r => r.json()).catch(() => null)
+			])
+			if (id !== generation) return
+			if (cfgRes) {
+				state.config.savedProvider = String(cfgRes.provider || '')
+				state.config.savedModel = String(cfgRes.model || '')
+				state.config.keys = cfgRes.keys || {}
+				const port = cfgRes?.services?.ollama?.port
+				if (port) state.config.ollamaPort = Number(port) || 11434
+			}
+			if (svcRes) state.config.services = svcRes.services || null
+			if (hzRes) state.config.hertz = hzRes
+			onChange()
+		} catch {}
+	}
+
+	async function openProviderConfig(preselectProvider = '', returnMode = null) {
+		state.config.returnMode = returnMode ?? (state.mode === 'config' ? 'config' : state.mode === 'chat' ? 'chat' : 'pick')
+		switchTo('provider')
+		state.config.loading = true
+		state.config.promptKind = ''
+		if (preselectProvider && CONFIG_PROVIDERS.some(p => p.id === preselectProvider)) {
+			state.config.provider = preselectProvider
+		} else if (!state.config.provider) {
+			state.config.provider = CONFIG_PROVIDERS.some(p => p.id === state.provider) ? state.provider : 'ollama'
+		}
+		updateProviderNotice()
+		onChange()
+		if (!live) {
+			state.config.loading = false
+			state.config.catalog = {
+				providers: {
+					claude: {models: [{id: 'claude-haiku-4-5', label: 'claude-haiku-4-5'}, {id: 'claude-sonnet-4-6', label: 'claude-sonnet-4-6'}]},
+					codex: {models: [{id: 'gpt-5-mini', label: 'gpt-5-mini'}, {id: 'gpt-5', label: 'gpt-5'}]},
+					grok: {models: [{id: 'grok-4.3', label: 'grok-4.3'}]},
+					gemini: {models: [{id: 'gemini-3-flash-preview', label: 'gemini-3-flash-preview'}]},
+					ollama: {models: [{id: 'qwen3:8b', label: 'qwen3:8b (installed)'}, {id: 'qwen3:4b', label: 'qwen3:4b'}, {id: 'gemma4:e4b', label: 'gemma4:e4b'}]}
+				}
+			}
+			computeProviderModels(state.config.provider, '')
+			updateProviderNotice()
+			onChange()
+			return
+		}
+		const id = generation
+		try {
+			const [cfgRes, modelsRes, keyRes, svcRes] = await Promise.all([
+				fetchApi('/api/agent/config', {signal: timeout(3500)}).then(r => r.json()).catch(() => null),
+				fetchApi('/api/agent/models', {signal: timeout(8000)}).then(r => r.json()).catch(() => null),
+				fetchApi('/api/agent/keycheck', {signal: timeout(5000)}).then(r => r.json()).catch(() => null),
+				fetchApi('/api/agent/services', {signal: timeout(3500)}).then(r => r.json()).catch(() => null)
+			])
+			if (id !== generation || state.mode !== 'provider') return
+			if (cfgRes) {
+				state.config.savedProvider = String(cfgRes.provider || '')
+				state.config.savedModel = String(cfgRes.model || '')
+				state.config.keys = cfgRes.keys || {}
+				const port = cfgRes?.services?.ollama?.port
+				if (port) state.config.ollamaPort = Number(port) || 11434
+				if (!preselectProvider && cfgRes.provider && CONFIG_PROVIDERS.some(p => p.id === cfgRes.provider)) {
+					state.config.provider = cfgRes.provider
+				}
+			}
+			if (modelsRes) state.config.catalog = modelsRes
+			if (keyRes?.providers) state.config.keyStatus = keyRes.providers
+			if (svcRes?.services) {
+				state.config.services = svcRes.services
+				state.config.keyStatus = {...state.config.keyStatus, ollama: svcRes.services.ollama?.running ? 'ok' : 'none'}
+			}
+			computeProviderModels(state.config.provider, state.input)
+		} catch (err) {
+			state.notice = single(err?.message || 'Could not load model catalog.')
+		} finally {
+			if (id === generation && state.mode === 'provider') {
+				state.config.loading = false
+				updateProviderNotice()
+				onChange()
+			}
+		}
+	}
+
+	async function saveProviderChoice(explicitModel = '') {
+		const c = state.config
+		const prov = c.provider || 'ollama'
+		if (c.promptKind === 'apikey') {
+			const keyVal = state.input.trim()
+			c.promptKind = ''
+			set('')
+			if (!keyVal) { updateProviderNotice(); onChange(); return }
+			state.busy = true
+			state.notice = keyVal === '-' ? `Clearing ${prov} API key…` : `Saving ${prov} API key…`
+			onChange()
+			try {
+				if (live) {
+					const r = await (await postApi('/api/agent/config', {provider: prov, keys: {[prov]: keyVal}})).json()
+					if (!r.ok) throw new PublicError(r.error || 'Could not save API key.')
+				}
+				c.keys = {...c.keys, [prov]: keyVal !== '-'}
+				state.notice = keyVal === '-' ? `Cleared ${prov} API key.` : `Saved ${prov} API key. Refreshing models…`
+				state.busy = false
+				onChange()
+				if (live) void openProviderConfig(prov, c.returnMode)
+				return
+			} catch (err) {
+				state.notice = single(err?.message || 'Failed to save API key.')
+			} finally {
+				state.busy = false
+				onChange()
+			}
+			return
+		}
+		if (c.promptKind === 'port') {
+			const port = parseInt(state.input.trim(), 10)
+			c.promptKind = ''
+			set('')
+			if (!port || port < 1 || port > 65535) {
+				state.notice = 'Enter a valid TCP port (1–65535).'
+				onChange()
+				return
+			}
+			state.busy = true
+			state.notice = `Saving Ollama port ${port}…`
+			onChange()
+			try {
+				if (live) {
+					const r = await (await postApi('/api/agent/config', {services: {ollama: {port}}})).json()
+					if (!r.ok) throw new PublicError(r.error || 'Could not save port.')
+				}
+				c.ollamaPort = port
+				state.notice = `Saved Ollama port ${port}.`
+			} catch (err) {
+				state.notice = single(err?.message || 'Failed to save port.')
+			} finally {
+				state.busy = false
+				onChange()
+			}
+			return
+		}
+
+		const typed = state.input.trim()
+		const picked = explicitModel || (typed && !c.models.some(m => m.id === typed) ? typed : (c.models[c.modelIndex]?.id || typed))
+		if (!picked) {
+			state.notice = 'Select a model or type a model ID first.'
+			onChange()
+			return
+		}
+		state.busy = true
+		state.notice = `Saving ${prov} / ${picked}…`
+		onChange()
+		try {
+			if (live) {
+				const body = {provider: prov, model: picked}
+				const r = await (await postApi('/api/agent/config', body)).json()
+				if (!r.ok) throw new PublicError(r.error || 'Could not save provider config.')
+			}
+			c.savedProvider = prov
+			c.savedModel = picked
+			state.provider = prov
+			state.model = picked
+			const back = c.returnMode === 'chat' ? 'chat' : 'pick'
+			switchTo(back)
+			state.notice = `Saved ${prov} / ${picked}.`
+			if (back === 'chat') record('info', `Switched Hyperia to ${prov} / ${picked}.`)
+			if (live) void connect()
+		} catch (err) {
+			state.notice = single(err?.message || 'Could not save provider config.')
+		} finally {
+			state.busy = false
+			onChange()
+		}
+	}
+
+	async function openHertzConfig(returnMode = null) {
+		state.config.returnMode = returnMode ?? (state.mode === 'config' ? 'config' : state.mode === 'chat' ? 'chat' : 'pick')
+		switchTo('hertz')
+		state.config.loading = true
+		state.config.promptKind = ''
+		state.notice = 'Loading Hertz / Radio Pi setup…'
+		onChange()
+		if (!live) {
+			state.config.loading = false
+			state.config.hertz = {has_token: false, bind_active: '127.0.0.1', bind_configured: '127.0.0.1', port: 9800, lan_ip: '192.168.1.10', hertz_url: ''}
+			state.notice = 'Preview mode · M mint token · B toggle bind · U set Hertz URL'
+			onChange()
+			return
+		}
+		const id = generation
+		try {
+			const d = await (await fetchApi('/api/radio/setup', {signal: timeout(3500)})).json()
+			if (id !== generation || state.mode !== 'hertz') return
+			state.config.hertz = d
+			state.notice = d.needs_restart
+				? `Restart Hyperia to listen on ${d.bind_configured} · M mint · R rotate · B toggle bind`
+				: 'M mint radio token · R rotate · B toggle bind · U set Hertz URL'
+		} catch (err) {
+			state.notice = single(err?.message || 'Radio setup unavailable (rebuild sidecar).')
+		} finally {
+			if (id === generation && state.mode === 'hertz') {
+				state.config.loading = false
+				onChange()
+			}
+		}
+	}
+
+	async function runHertzAction(action) {
+		const c = state.config
+		if (action === 'hertz_url') {
+			c.promptKind = 'hertz_url'
+			set(c.hertz?.hertz_url || '')
+			state.notice = 'Enter Pi Hertz URL (e.g. http://192.168.1.50:8770) · Enter save · Esc cancel'
+			onChange()
+			return
+		}
+		if (action === 'hertz_save_url') {
+			const val = state.input.trim()
+			c.promptKind = ''
+			set('')
+			state.busy = true
+			state.notice = 'Saving Hertz URL…'
+			onChange()
+			try {
+				if (live) {
+					const r = await (await postApi('/api/radio/setup/config', {hertz_url: val})).json()
+					if (!r.ok) throw new PublicError(r.error || 'Could not save Hertz URL.')
+				}
+				if (c.hertz) c.hertz = {...c.hertz, hertz_url: val}
+				state.notice = val ? `Saved Hertz URL: ${val}` : 'Cleared Hertz URL.'
+			} catch (err) {
+				state.notice = single(err?.message || 'Save failed.')
+			} finally {
+				state.busy = false
+				onChange()
+			}
+			return
+		}
+		if (action === 'hertz_bind') {
+			const cur = c.hertz?.bind_configured || c.hertz?.bind_active || '127.0.0.1'
+			const next = cur === '0.0.0.0' ? '127.0.0.1' : '0.0.0.0'
+			state.busy = true
+			state.notice = `Setting sidecar bind to ${next}…`
+			onChange()
+			try {
+				if (live) {
+					const d = await (await postApi('/api/radio/setup/config', {bind: next})).json()
+					if (!d.ok) throw new PublicError(d.error || 'Could not update bind.')
+					c.hertz = {...(c.hertz || {}), bind_configured: d.bind_configured, needs_restart: d.needs_restart}
+					state.notice = d.needs_restart
+						? `Saved bind ${d.bind_configured}. Restart Hyperia to apply.`
+						: `Saved bind ${d.bind_configured}.`
+				} else {
+					c.hertz = {...(c.hertz || {}), bind_configured: next, needs_restart: true}
+					state.notice = `Preview · bind set to ${next}.`
+				}
+			} catch (err) {
+				state.notice = single(err?.message || 'Could not update bind.')
+			} finally {
+				state.busy = false
+				onChange()
+			}
+			return
+		}
+		if (action === 'hertz_mint' || action === 'hertz_rotate') {
+			const rotate = action === 'hertz_rotate'
+			state.busy = true
+			state.notice = rotate ? 'Rotating radio-scoped token…' : 'Minting radio-scoped token…'
+			onChange()
+			try {
+				if (live) {
+					const d = await (await postApi('/api/radio/setup/token', {rotate})).json()
+					if (!d.ok) throw new PublicError(d.error || 'Token provisioning failed.')
+					c.hertzSnippet = String(d.env_snippet || '')
+					c.hertzSsh = String(d.ssh_tunnel_cmd || '')
+					c.hertz = {...(c.hertz || {}), has_token: true, token_scope: d.scope || 'radio'}
+					state.notice = `${rotate ? 'Rotated' : 'Minted'} (${d.scope || 'radio'} scope). Drag-select snippet to copy to Pi.`
+				} else {
+					c.hertzSnippet = 'HYPERIA_URL=http://192.168.1.10:9800\nHYPERIA_TOKEN=hyp_agent_preview'
+					c.hertzSsh = 'ssh -N -R 9800:127.0.0.1:9800 pi@192.168.1.50'
+					state.notice = 'Preview · radio snippet generated.'
+				}
+			} catch (err) {
+				state.notice = single(err?.message || 'Token provisioning failed.')
+			} finally {
+				state.busy = false
+				onChange()
+			}
+		}
+	}
+
+	async function openServicesConfig(returnMode = null) {
+		state.config.returnMode = returnMode ?? (state.mode === 'config' ? 'config' : state.mode === 'chat' ? 'chat' : 'pick')
+		switchTo('services')
+		state.config.loading = true
+		state.notice = 'Checking local services…'
+		onChange()
+		if (!live) {
+			state.config.loading = false
+			state.config.services = {
+				ollama: {running: true, container: 'daemon'},
+				nemesis8: {running: true, binary: true, mcp: true, containers: ['n8-merry-eel']},
+				transcription: {running: false}
+			}
+			state.notice = 'Preview · R refresh · Esc back'
+			onChange()
+			return
+		}
+		const id = generation
+		try {
+			const s = await (await fetchApi('/api/agent/services', {signal: timeout(4000)})).json()
+			if (id !== generation || state.mode !== 'services') return
+			state.config.services = s.services || {}
+			state.notice = 'R refresh · Esc back'
+		} catch (err) {
+			state.notice = single(err?.message || 'Could not query local services.')
+		} finally {
+			if (id === generation && state.mode === 'services') {
+				state.config.loading = false
+				onChange()
+			}
+		}
+	}
+
+	// Returns true when a chat slash command was handled locally (zero LLM call).
+	function handleSlashCommand(message) {
+		const trimmed = message.trim()
+		if (!trimmed.startsWith('/')) return false
+		const [rawCmd, ...rest] = trimmed.split(/\s+/)
+		const cmd = rawCmd.toLowerCase()
+		const arg = rest.join(' ').trim().toLowerCase()
+		if (cmd === '/config' || cmd === '/settings') {
+			void openConfigHub('chat')
+			return true
+		}
+		if (cmd === '/provider' || cmd === '/model') {
+			void openProviderConfig(arg, 'chat')
+			return true
+		}
+		if (cmd === '/hertz' || cmd === '/radio') {
+			void openHertzConfig('chat')
+			return true
+		}
+		if (cmd === '/services') {
+			void openServicesConfig('chat')
+			return true
+		}
+		if (cmd === '/update' || cmd === '/updates') {
+			void choose('update', '')
+			return true
+		}
+		if (cmd === '/help') {
+			record('info', 'Slash commands: /provider (pick provider, model & API key) · /config (top-level settings) · /hertz (Pi radio setup) · /services · /update')
+			onChange()
+			return true
+		}
+		return false
+	}
+
 	async function preview(message, signal) {
 		const antigravity = /antigravity|8766|auth|port|block|error|fail/i.test(message)
 		const files = /file|directory|docker|build|logs?/i.test(message)
@@ -312,7 +796,7 @@ export function controller({
 				record('info', 'Ghost paused.')
 				break
 			case 'error':
-				throw new PublicError(single(ev.message || 'Ghost reported an error. Check your configured provider in /agent/config.').slice(0, 180))
+				throw new PublicError(single(ev.message || 'Ghost reported an error. Run /provider to check your config.').slice(0, 260))
 			case 'done':
 				return
 			}
@@ -326,6 +810,7 @@ export function controller({
 		if (!message || active || state.busy) return
 		set('')
 		savedChat = ''
+		if (handleSlashCommand(message)) return
 		past.push(message)
 		if (past.length > 75) past.shift()
 		recall = past.length
@@ -377,7 +862,54 @@ export function controller({
 		if (!mode || state.busy || widget || paste) return
 		if (mode === 'pick') return switchTo('pick')
 		if (mode === 'motion') { state.motion = !state.motion; return }
-		if (state.mode !== 'pick' && state.mode !== 'chat') {
+		if (mode === 'back') {
+			const ret = state.config.returnMode || 'pick'
+			if (ret === 'config') return openConfigHub('pick')
+			return switchTo(ret)
+		}
+		if (mode === 'config') return openConfigHub(state.mode === 'chat' ? 'chat' : 'pick')
+		if (mode === 'provider') return openProviderConfig('')
+		if (mode === 'hertz') return openHertzConfig()
+		if (mode === 'services') return openServicesConfig()
+		if (mode === 'webconfig') return choose('configure', '')
+		if (mode.startsWith('prov:')) return selectConfigProvider(mode.slice(5))
+		if (mode.startsWith('model:')) {
+			const idx = Number(mode.slice(6))
+			const item = state.config.models[idx]
+			if (item) {
+				if (state.config.modelIndex === idx && (!state.input || state.input === item.id)) {
+					return saveProviderChoice(item.id)
+				}
+				state.config.modelIndex = idx
+				set(item.id)
+				updateProviderNotice()
+			}
+			return
+		}
+		if (mode === 'apikey') {
+			state.config.promptKind = 'apikey'
+			set('')
+			updateProviderNotice()
+			return
+		}
+		if (mode === 'port') {
+			state.config.promptKind = 'port'
+			set(String(state.config.ollamaPort || 11434))
+			updateProviderNotice()
+			return
+		}
+		if (mode === 'save_provider') return saveProviderChoice()
+		if (mode.startsWith('hertz_')) return runHertzAction(mode)
+		if (mode === 'services_refresh') return openServicesConfig(state.config.returnMode)
+		if (mode.startsWith('cfg:')) {
+			const target = mode.slice(4)
+			return activate(target)
+		}
+		if (mode === 'configure') {
+			if (inlineConfig) return openConfigHub(state.mode === 'chat' ? 'chat' : 'pick')
+			return choose('configure', '')
+		}
+		if (state.mode !== 'pick' && state.mode !== 'chat' && !['config', 'provider', 'hertz', 'services'].includes(state.mode)) {
 			if (mode === 'submit') return choose()
 			if (mode.startsWith('option:')) {
 				const n = Number(mode.slice(7))
@@ -388,7 +920,7 @@ export function controller({
 				return
 			}
 		}
-		if (mode === 'update' || mode === 'dashboard' || mode === 'configure') return choose(mode, '')
+		if (mode === 'update' || mode === 'dashboard') return choose(mode, '')
 		if (!modes.includes(mode)) return
 		switchTo(mode)
 		if (mode === 'chat') return
@@ -482,7 +1014,12 @@ export function controller({
 			if (state.mode === 'pick') switchTo('chat')
 			if (enter || name === 'tab') edit(' ')
 			else if (!ctrl && !meta && ch && !ch.includes('\x1b')) edit(single(ch))
-			state.choiceIndex = state.choices.indexOf(state.input)
+			if (state.mode === 'provider' && !state.config.promptKind) {
+				computeProviderModels(state.config.provider, state.input)
+				updateProviderNotice()
+			} else {
+				state.choiceIndex = state.choices.indexOf(state.input)
+			}
 			return
 		}
 		if (name === 'f2') { state.motion = !state.motion; return }
@@ -494,13 +1031,96 @@ export function controller({
 			if (name === 'escape') return stop()
 			return
 		}
+		const text = !ctrl && !meta && ch && !ch.includes('\x1b') ? single(ch) : ''
+
+		// ── /config hub ──────────────────────────────────────────────────────
+		if (state.mode === 'config') {
+			if (name === 'escape') return activate('back')
+			const items = state.config.items
+			if (name === 'up') { state.config.selected = (state.config.selected + items.length - 1) % items.length; return }
+			if (name === 'down') { state.config.selected = (state.config.selected + 1) % items.length; return }
+			if (enter) return activate(items[state.config.selected]?.id)
+			const byNum = items.find(it => it.key === text)
+			if (byNum) return activate(byNum.id)
+			if (text.toLowerCase() === 'p') return activate('provider')
+			if (text.toLowerCase() === 'h') return activate('hertz')
+			if (text.toLowerCase() === 's') return activate('services')
+			if (text.toLowerCase() === 'o') return activate('webconfig')
+			return
+		}
+
+		// ── /provider interactive view ───────────────────────────────────────
+		if (state.mode === 'provider') {
+			const c = state.config
+			if (name === 'escape') {
+				if (c.promptKind) { c.promptKind = ''; set(''); updateProviderNotice(); return }
+				return activate('back')
+			}
+			if (enter) return saveProviderChoice()
+			if (!c.promptKind) {
+				if (ctrl && name === 'k') {
+					const def = CONFIG_PROVIDERS.find(p => p.id === c.provider)
+					if (def?.key) return activate('apikey')
+					return
+				}
+				if (ctrl && name === 'p' && c.provider === 'ollama') return activate('port')
+				if (name === 'tab') {
+					const i = CONFIG_PROVIDERS.findIndex(p => p.id === c.provider)
+					return selectConfigProvider(CONFIG_PROVIDERS[(i + 1) % CONFIG_PROVIDERS.length].id)
+				}
+				if (!state.input && ['1', '2', '3', '4', '5'].includes(text)) {
+					return selectConfigProvider(CONFIG_PROVIDERS[Number(text) - 1].id)
+				}
+				if (name === 'up' || name === 'down') {
+					const n = c.models.length
+					if (n > 0) {
+						c.modelIndex = (c.modelIndex + (name === 'up' ? -1 : 1) + n) % n
+						updateProviderNotice()
+					}
+					return
+				}
+			}
+			edit(text, name, ctrl)
+			if (!c.promptKind) {
+				computeProviderModels(c.provider, state.input)
+				updateProviderNotice()
+			}
+			return
+		}
+
+		// ── /hertz interactive view ──────────────────────────────────────────
+		if (state.mode === 'hertz') {
+			const c = state.config
+			if (name === 'escape') {
+				if (c.promptKind) { c.promptKind = ''; set(''); return }
+				return activate('back')
+			}
+			if (c.promptKind === 'hertz_url') {
+				if (enter) return runHertzAction('hertz_save_url')
+				edit(text, name, ctrl)
+				return
+			}
+			const low = text.toLowerCase()
+			if (low === 'm') return runHertzAction('hertz_mint')
+			if (low === 'r') return runHertzAction('hertz_rotate')
+			if (low === 'b') return runHertzAction('hertz_bind')
+			if (low === 'u') return runHertzAction('hertz_url')
+			return
+		}
+
+		// ── /services view ───────────────────────────────────────────────────
+		if (state.mode === 'services') {
+			if (name === 'escape') return activate('back')
+			if (text.toLowerCase() === 'r') return activate('services_refresh')
+			return
+		}
+
 		if (name === 'escape') {
 			if (widget) return respond(true)
 			switchTo('pick')
 			return
 		}
 		if (enter && widget) return respond()
-		const text = !ctrl && !meta && ch && !ch.includes('\x1b') ? single(ch) : ''
 		if (state.mode === 'pick') {
 			const shortcut = shortcuts[text.toLowerCase()]
 			if (name === 'up' || name === 'left') state.selected = (state.selected + modes.length - 1) % modes.length

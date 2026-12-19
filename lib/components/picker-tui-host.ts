@@ -197,6 +197,7 @@ export class PickerTuiHost {
 
     this.app = controller({
       live: true,
+      inlineConfig: true,
       motion: readStoredMotion(),
       sidecarOrigin: origin(),
       initialState: {

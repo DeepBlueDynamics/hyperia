@@ -34,7 +34,7 @@ export async function main(argv = process.argv.slice(2)) {
 	let done
 	const closed = new Promise(resolve => { done = resolve })
 	const app = controller({
-		live: liveMode, motion: !args.includes('--still'),
+		live: liveMode, inlineConfig: liveMode, motion: !args.includes('--still'),
 		onChange: () => { dirty = true }
 	})
 	if (args.includes('--chat')) await app.activate('chat')
