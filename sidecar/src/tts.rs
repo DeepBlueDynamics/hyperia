@@ -78,19 +78,131 @@ mod kokoro {
         pub(super) model: Mutex<ort::session::Session>,
         pub(super) voices: VoicePacks,
         g2p: [Arc<misaki_rs::G2P>; 2],
+        phrases: Arc<DevPhraseMatcher>,
     }
 
-    /// Hyperia first-party phonetic overrides (missing tab/pane generator words,
-    /// Hyperia ecosystem names, and common shell/dev/cloud terminology).
+    /// Full Kokoro-Dev US English developer lexicon (30,831 validated keys across
+    /// 18 categories: Hyperia names, PowerShell, Bash, Git, cloud, containers, AI, etc.).
+    pub(super) const KOKORO_DEV_TSV: &str =
+        include_str!("../resources/tts/kokoro-dev/Kokoro-Dev.tsv");
+
+    /// Hyperia first-party phonetic overrides (curated brand/dev preferences layered
+    /// on top of Kokoro-Dev).
     pub(super) const HYPERIA_LEXICON_JSON: &str =
         include_str!("../resources/tts/hyperia_lexicon.json");
 
-    /// Merge a JSON map (`word -> Kokoro VOCAB_V10 phonemes`) into `g2p.lexicon.golds`.
-    /// Keys starting with `_` (e.g. `_comment`) are skipped. When `strict` is true,
-    /// any invalid Kokoro phone fails immediately; when false (user override file),
-    /// invalid entries are warned and skipped so a typo never breaks TTS.
+    /// Fast case-sensitive longest-match lookup for compound identifiers,
+    /// multi-word developer phrases, and explicit shell operators
+    /// (e.g. `Get-ChildItem`, `$env:PATH`, `#!/bin/bash`, `.NET Core`, `1 GB`, `!=`).
+    pub(super) struct DevPhraseMatcher {
+        pub(super) phrases: std::collections::HashMap<String, String>,
+        max_words: usize,
+    }
+
+    impl DevPhraseMatcher {
+        pub(super) fn new() -> Self {
+            Self {
+                phrases: std::collections::HashMap::new(),
+                max_words: 1,
+            }
+        }
+
+        fn insert(&mut self, key: String, phones: String) {
+            let wc = key.split_whitespace().count().clamp(1, 7);
+            if wc > self.max_words {
+                self.max_words = wc;
+            }
+            self.phrases.insert(key, phones);
+        }
+    }
+
+    fn is_safe_code_operator(key: &str) -> bool {
+        matches!(
+            key,
+            "!=" | "==" | "&&" | "||" | "|&" | ">>" | "<<" | "<<<" | "<<-" | "=~"
+                | "+=" | "-=" | "*=" | "/=" | "%=" | "++" | "::"
+                | "$(())" | "$()" | "${}" | "$?" | "$$" | "$!" | "$#" | "$*" | "$@" | "$_"
+                | "../" | "../../" | "./" | "~/"
+        )
+    }
+
+    fn is_single_alpha_word(key: &str) -> bool {
+        !key.is_empty() && key.chars().all(char::is_alphabetic)
+    }
+
+    fn is_title_case_ascii(key: &str) -> bool {
+        let mut chars = key.chars();
+        match chars.next() {
+            Some(first) if first.is_ascii_uppercase() => {
+                let mut has_rest = false;
+                for c in chars {
+                    has_rest = true;
+                    if !c.is_ascii_lowercase() {
+                        return false;
+                    }
+                }
+                has_rest
+            }
+            _ => false,
+        }
+    }
+
+    /// Load the 30,831-key Kokoro-Dev TSV into `g2p` (missing/exact-case single
+    /// words without clobbering Misaki's existing English words/heteronyms) and
+    /// into `phrases` (compound identifiers, multi-word phrases, and safe operators).
+    pub(super) fn apply_kokoro_dev_tsv(
+        us: &mut misaki_rs::G2P,
+        gb: &mut misaki_rs::G2P,
+        phrases: &mut DevPhraseMatcher,
+        tsv: &str,
+    ) -> usize {
+        let mut count = 0usize;
+        for line in tsv.lines() {
+            let Some((key, phones)) = line.split_once('\t') else {
+                continue;
+            };
+            if key.is_empty() || phones.is_empty() {
+                continue;
+            }
+            if is_single_alpha_word(key) {
+                if key.chars().count() < 2 {
+                    continue;
+                }
+                let entry = misaki_rs::lexicon::PhonemeEntry::Simple(phones.to_string());
+                if !us.lexicon.golds.contains_key(key) {
+                    us.lexicon.golds.insert(key.to_string(), entry.clone());
+                }
+                if !gb.lexicon.golds.contains_key(key) {
+                    gb.lexicon.golds.insert(key.to_string(), entry.clone());
+                }
+                // Title-case dictionary entries (e.g. `Vicuna`, `Xerinae`, `Broccoli`)
+                // also register lowercase if absent so prose sentences match either case.
+                if is_title_case_ascii(key) {
+                    let lc = key.to_ascii_lowercase();
+                    if !us.lexicon.golds.contains_key(&lc) {
+                        us.lexicon.golds.insert(lc.clone(), entry.clone());
+                    }
+                    if !gb.lexicon.golds.contains_key(&lc) {
+                        gb.lexicon.golds.insert(lc, entry);
+                    }
+                }
+                count += 1;
+            } else if key.chars().any(char::is_alphanumeric) || is_safe_code_operator(key) {
+                phrases.insert(key.to_string(), phones.to_string());
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Merge a JSON map (`word -> Kokoro VOCAB_V10 phonemes`) into `g2p.lexicon.golds`
+    /// and (for compound/multi-word keys) into `phrases`. Keys starting with `_`
+    /// are skipped. When `strict` is true, any invalid Kokoro phone fails
+    /// immediately; when false (user override file), invalid entries are warned and
+    /// skipped so a typo never breaks TTS.
     pub(super) fn apply_custom_lexicon(
         g2p: &mut misaki_rs::G2P,
+        mut phrases: Option<&mut DevPhraseMatcher>,
         json: &str,
         strict: bool,
     ) -> Result<usize> {
@@ -108,26 +220,39 @@ mod kokoro {
                 tracing::warn!(target: "tts", "skipping invalid custom lexicon entry {word:?}: {err}");
                 continue;
             }
-            g2p.lexicon.golds.insert(word, misaki_rs::lexicon::PhonemeEntry::Simple(phones));
+            if is_single_alpha_word(&word) {
+                g2p.lexicon.golds.insert(word, misaki_rs::lexicon::PhonemeEntry::Simple(phones));
+            } else if let Some(ref mut p) = phrases {
+                p.insert(word, phones);
+            } else {
+                g2p.lexicon.golds.insert(word, misaki_rs::lexicon::PhonemeEntry::Simple(phones));
+            }
             applied += 1;
         }
         Ok(applied)
     }
 
-    /// Build the runtime US + GB G2P engines from misaki-rs 0.12's embedded
-    /// Misaki 0.9.4 lexicons, overlaid with Hyperia's first-party lexicon and
-    /// an optional user override file (`~/.hyperia/kokoro/custom_lexicon.json`).
-    pub(super) fn build_product_g2p(custom_path: Option<&Path>) -> Result<[Arc<misaki_rs::G2P>; 2]> {
+    /// Build the runtime US + GB G2P engines + phrase matcher:
+    /// 1) misaki-rs 0.12 embedded Misaki 0.9.4 lexicons + POS tagger
+    /// 2) Kokoro-Dev 30,831-entry developer lexicon (non-clobbering single words + compound/phrase matcher)
+    /// 3) Hyperia first-party overrides (`hyperia_lexicon.json`)
+    /// 4) Optional user runtime overrides (`~/.hyperia/kokoro/custom_lexicon.json`)
+    pub(super) fn build_product_g2p(
+        custom_path: Option<&Path>,
+    ) -> Result<([Arc<misaki_rs::G2P>; 2], Arc<DevPhraseMatcher>)> {
         let mut us = misaki_rs::G2P::new(misaki_rs::Language::EnglishUS);
         let mut gb = misaki_rs::G2P::new(misaki_rs::Language::EnglishGB);
-        apply_custom_lexicon(&mut us, HYPERIA_LEXICON_JSON, true)?;
-        apply_custom_lexicon(&mut gb, HYPERIA_LEXICON_JSON, true)?;
+        let mut phrases = DevPhraseMatcher::new();
+        let dev_count = apply_kokoro_dev_tsv(&mut us, &mut gb, &mut phrases, KOKORO_DEV_TSV);
+        apply_custom_lexicon(&mut us, Some(&mut phrases), HYPERIA_LEXICON_JSON, true)?;
+        apply_custom_lexicon(&mut gb, None, HYPERIA_LEXICON_JSON, true)?;
+        tracing::debug!(target: "tts", "loaded {dev_count} Kokoro-Dev entries ({} compound/phrase keys)", phrases.phrases.len());
         if let Some(path) = custom_path {
             match std::fs::read_to_string(path) {
                 Ok(user_json) => {
-                    match apply_custom_lexicon(&mut us, &user_json, false) {
+                    match apply_custom_lexicon(&mut us, Some(&mut phrases), &user_json, false) {
                         Ok(n) => {
-                            let _ = apply_custom_lexicon(&mut gb, &user_json, false);
+                            let _ = apply_custom_lexicon(&mut gb, None, &user_json, false);
                             tracing::info!(target: "tts", "loaded {n} custom TTS lexicon entries from {}", path.display());
                         }
                         Err(e) => {
@@ -141,7 +266,109 @@ mod kokoro {
                 }
             }
         }
-        Ok([Arc::new(us), Arc::new(gb)])
+        Ok(([Arc::new(us), Arc::new(gb)], Arc::new(phrases)))
+    }
+
+    fn strip_wrapper_punct(s: &str) -> (&str, &str, &str) {
+        let lead_trim = |c: char| matches!(c, '(' | '[' | '{' | '"' | '\'' | '`' | '“' | '‘');
+        let trail_trim = |c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '"' | '\'' | '`' | '”' | '’');
+        let start = s
+            .char_indices()
+            .find(|&(_, c)| !lead_trim(c))
+            .map_or(s.len(), |(i, _)| i);
+        let rest = &s[start..];
+        let end_rel = rest
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !trail_trim(c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        (&s[..start], &rest[..end_rel], &rest[end_rel..])
+    }
+
+    fn keep_prosody_punct(s: &str) -> String {
+        s.chars()
+            .filter(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '—' | '…'))
+            .collect()
+    }
+
+    /// Phonemize running English + developer text using longest-match lookup for
+    /// compound identifiers/phrases (`Get-ChildItem`, `$env:PATH`, `1 GB`, `!=`,
+    /// `Amazon CloudFront`, etc.) and Misaki G2P for prose segments.
+    pub(super) fn phonemize_with_dev(
+        text: &str,
+        g2p: &misaki_rs::G2P,
+        phrases: &DevPhraseMatcher,
+    ) -> Result<String> {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.is_empty() {
+            return Err(anyhow!("text contains no pronounceable English speech"));
+        }
+        let mut out_parts: Vec<String> = Vec::new();
+        let mut prose_buf: Vec<&str> = Vec::new();
+
+        let flush_prose = |buf: &mut Vec<&str>, out: &mut Vec<String>| -> Result<()> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let chunk = buf.join(" ");
+            buf.clear();
+            if !chunk.chars().any(char::is_alphanumeric) {
+                let p = keep_prosody_punct(&chunk);
+                if !p.is_empty() {
+                    if let Some(last) = out.last_mut() {
+                        last.push_str(&p);
+                    } else {
+                        out.push(p);
+                    }
+                }
+                return Ok(());
+            }
+            out.push(phonemize_with(&chunk, g2p)?);
+            Ok(())
+        };
+
+        let mut i = 0;
+        while i < words.len() {
+            let max_w = phrases.max_words.min(words.len() - i);
+            let mut matched: Option<(usize, String, String)> = None;
+            for w in (1..=max_w).rev() {
+                let raw = if w == 1 {
+                    words[i].to_string()
+                } else {
+                    words[i..i + w].join(" ")
+                };
+                if let Some(phones) = phrases.phrases.get(&raw) {
+                    matched = Some((w, phones.clone(), String::new()));
+                    break;
+                }
+                let (_lead, core, trail) = strip_wrapper_punct(&raw);
+                if !core.is_empty() && core.len() < raw.len() {
+                    if let Some(phones) = phrases.phrases.get(core) {
+                        matched = Some((w, phones.clone(), keep_prosody_punct(trail)));
+                        break;
+                    }
+                }
+            }
+            if let Some((w, mut phones, trail_p)) = matched {
+                flush_prose(&mut prose_buf, &mut out_parts)?;
+                if !trail_p.is_empty() {
+                    phones.push_str(&trail_p);
+                }
+                out_parts.push(phones);
+                i += w;
+            } else {
+                prose_buf.push(words[i]);
+                i += 1;
+            }
+        }
+        flush_prose(&mut prose_buf, &mut out_parts)?;
+
+        let phones = out_parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+        checked_token_ids(&phones)?;
+        if !phones.chars().any(char::is_alphabetic) {
+            return Err(anyhow!("text contains no pronounceable English speech"));
+        }
+        Ok(phones)
     }
 
     #[cfg(test)]
@@ -156,10 +383,10 @@ mod kokoro {
 
     #[cfg(test)]
     pub(super) fn phonemize_product(text: &str, british: bool) -> Result<String> {
-        static MAPS: std::sync::LazyLock<Result<[Arc<misaki_rs::G2P>; 2]>> =
+        static MAPS: std::sync::LazyLock<Result<([Arc<misaki_rs::G2P>; 2], Arc<DevPhraseMatcher>)>> =
             std::sync::LazyLock::new(|| build_product_g2p(None));
-        let maps = MAPS.as_ref().map_err(|e| anyhow!("{e:#}"))?;
-        phonemize_with(text, &maps[usize::from(british)])
+        let (maps, phrases) = MAPS.as_ref().map_err(|e| anyhow!("{e:#}"))?;
+        phonemize_with_dev(text, &maps[usize::from(british)], phrases)
     }
 
     /// Normalize English numbers before G2P; avoid float rounding and silent digits.
@@ -524,7 +751,8 @@ mod kokoro {
                         .context("decode Kokoro voice pack")?;
                 anyhow::ensure!(consumed == bytes.len(), "trailing data in Kokoro voice pack");
                 let model = ort::session::Session::builder()?.commit_from_file(model_path)?;
-                Ok(Self { model: Mutex::new(model), voices, g2p: build_product_g2p(custom_lexicon.as_deref())? })
+                let (g2p, phrases) = build_product_g2p(custom_lexicon.as_deref())?;
+                Ok(Self { model: Mutex::new(model), voices, g2p, phrases })
             }).await.context("model loader task failed")?
         }
 
@@ -536,7 +764,8 @@ mod kokoro {
             let british = blend.british();
             let spoken = text.to_owned();
             let g2p = self.g2p[usize::from(british)].clone();
-            let phones = tokio::task::spawn_blocking(move || phonemize_with(&spoken, &g2p))
+            let phrases = self.phrases.clone();
+            let phones = tokio::task::spawn_blocking(move || phonemize_with_dev(&spoken, &g2p, &phrases))
                 .await.context("English G2P task failed")??;
             let chunks = chunk_phonemes(&phones, pack_len)?;
             let mut audio = Vec::new();
@@ -1157,7 +1386,11 @@ mod tests {
     #[test]
     fn tts_hyperia_lexicon_valid_and_covers_tab_pane_and_dev_words() {
         let mut us = misaki_rs::G2P::new(misaki_rs::Language::EnglishUS);
-        let count = apply_custom_lexicon(&mut us, HYPERIA_LEXICON_JSON, true).unwrap();
+        let mut gb = misaki_rs::G2P::new(misaki_rs::Language::EnglishGB);
+        let mut phrases = DevPhraseMatcher::new();
+        let dev_count = apply_kokoro_dev_tsv(&mut us, &mut gb, &mut phrases, KOKORO_DEV_TSV);
+        assert!(dev_count >= 30_000, "expected 30k+ Kokoro-Dev entries, got {dev_count}");
+        let count = apply_custom_lexicon(&mut us, Some(&mut phrases), HYPERIA_LEXICON_JSON, true).unwrap();
         assert!(count >= 150, "expected curated Hyperia lexicon entries, got {count}");
 
         // Every previously missing tab/pane generator word must resolve cleanly
@@ -1166,9 +1399,10 @@ mod tests {
             "antlion", "blonde", "broccoli", "canidae", "catshark", "codename",
             "felidae", "flyingfish", "galliform", "gamefowl", "guineafowl",
             "hoverfly", "inc", "jellybean", "junglefowl", "landfowl", "leopon",
-            "ltd", "polka-dot", "purring", "reduced", "scurrying", "selected",
-            "specified", "taskforce", "tiglon", "tyrannosaurus", "vicuna",
-            "wilful", "xenacious", "xerinae", "xerothermic", "ytterbic",
+            "ltd", "polka-dot", "Polka-Dot", "purring", "reduced", "scurrying",
+            "selected", "specified", "taskforce", "tiglon", "tyrannosaurus",
+            "vicuna", "Vicuna", "wilful", "xenacious", "xerinae", "Xerinae",
+            "xerothermic", "ytterbic",
         ] {
             let phones = phonemize_product(word, false).unwrap();
             assert!(!phones.contains('❓'), "{word}: {phones}");
@@ -1182,21 +1416,40 @@ mod tests {
         assert_eq!(phonemize_product("kubectl", false).unwrap(), "kjˈub kəntɹˈOl");
         assert_eq!(phonemize_product("JSON", false).unwrap(), "ʤˈAsən");
         assert_eq!(phonemize_product("YAML", false).unwrap(), "jˈæməl");
+
+        // Compound identifiers, PowerShell cmdlets, shell vars, units, and multi-word cloud names.
+        let ps = phonemize_product("Run Get-ChildItem, then check $env:PATH and 1 GB on Amazon CloudFront.", false).unwrap();
+        assert!(ps.contains("ɡˈɛt ʧˈIld ˈITəm,"), "Get-ChildItem missing in: {ps}");
+        assert!(ps.contains("dˈɑləɹ ˈɛnv kˈOlən pˈæθ"), "$env:PATH missing in: {ps}");
+        assert!(ps.contains("ɡˈɪɡəbˌIt"), "1 GB missing in: {ps}");
+
+        // Case-sensitive units: MB (megabytes) vs Mb (megabits).
+        let mb_upper = phonemize_product("MB", false).unwrap();
+        let mb_lower = phonemize_product("Mb", false).unwrap();
+        assert_ne!(mb_upper, mb_lower, "MB and Mb must stay distinct");
+
+        // Heteronyms and normal prose punctuation must remain intact in product G2P!
+        let het = phonemize_product("Record the record, then present the present!", false).unwrap();
+        assert!(het.starts_with("ɹəkˈɔɹd"), "verb record broken: {het}");
+        assert!(het.contains("ɹˈɛkəɹd"), "noun record broken: {het}");
+        assert!(het.ends_with('!'), "exclamation must remain prosody, not 'bang': {het}");
     }
 
     #[test]
     fn tts_custom_lexicon_override_merges_over_embedded_words() {
         let mut us = misaki_rs::G2P::new(misaki_rs::Language::EnglishUS);
+        let mut phrases = DevPhraseMatcher::new();
         let override_json = r#"{
             "_comment": "user test overrides",
             "hyperia": "hIpˈɪɹiə",
-            "hello": "həlˈO",
+            "Get-ChildItem": "ɡˈɛt ʧˈIld ˈITəm",
             "badphone": "ɝ"
         }"#;
         // Non-strict mode skips invalid user phones (`ɝ`) without failing.
-        let loaded = apply_custom_lexicon(&mut us, override_json, false).unwrap();
+        let loaded = apply_custom_lexicon(&mut us, Some(&mut phrases), override_json, false).unwrap();
         assert_eq!(loaded, 2);
-        assert!(apply_custom_lexicon(&mut us, override_json, true).is_err());
+        assert!(phrases.phrases.contains_key("Get-ChildItem"));
+        assert!(apply_custom_lexicon(&mut us, Some(&mut phrases), override_json, true).is_err());
     }
 
     #[test]
