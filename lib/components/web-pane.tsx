@@ -2017,6 +2017,17 @@ class WebPane_ extends React.PureComponent<WebPaneProps, WebPaneState> {
     /* eslint-enable @typescript-eslint/no-var-requires */
   };
 
+  switchToPicker = () => {
+    // Swap THIS web pane back to the picker (same in-group replacement
+    // the terminal's Switch Shell / Picker item uses).
+    rpc.emit('new', {
+      isNewGroup: false,
+      activeUid: this.props.sessionUid || this.props.groupUid,
+      profile: 'picker',
+      groupUid: this.props.groupUid
+    });
+  };
+
   handlePaneBandContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -2039,16 +2050,7 @@ class WebPane_ extends React.PureComponent<WebPaneProps, WebPaneState> {
     menu.append(
       new MenuItem({
         label: 'Picker',
-        click: () => {
-          // Swap THIS web pane back to the picker (same in-group replacement
-          // the terminal's Picker item uses).
-          rpc.emit('new', {
-            isNewGroup: false,
-            activeUid: this.props.sessionUid || this.props.groupUid,
-            profile: 'picker',
-            groupUid: this.props.groupUid
-          });
-        }
+        click: () => this.switchToPicker()
       })
     );
 
@@ -2273,6 +2275,7 @@ class WebPane_ extends React.PureComponent<WebPaneProps, WebPaneState> {
               tint={tint as any}
               label={labelText}
               paneName={labelText}
+              onSwitchShell={this.switchToPicker}
               isSplitRightDisabled={hideSplits}
               isSplitDownDisabled={isSplitDownDisabled || hideSplits}
               navCluster={

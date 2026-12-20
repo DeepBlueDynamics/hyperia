@@ -476,7 +476,11 @@ export const PaneBand = React.forwardRef<HTMLDivElement, PaneBandProps>(
             <>
               {/* Left-anchored icon row: globe + nav arrows, fixed (flexShrink:0). */}
               <div onClick={(e) => e.stopPropagation()} className="hy-band-iconRow">
-                {resolvedIcon && <span className="hy-band-iconWrap">{resolvedIcon}</span>}
+                {resolvedIcon && (
+                  <span className="hy-band-iconWrap" onContextMenu={handleNameContextMenu}>
+                    {resolvedIcon}
+                  </span>
+                )}
                 {navCluster}
               </div>
               {/* Page title — TRUNCATED. The icons above are left-anchored, so this
