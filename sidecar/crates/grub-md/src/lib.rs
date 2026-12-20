@@ -842,6 +842,56 @@ struct PipelineResult {
 // (the already-rendered DOM, serialized to outerHTML).
 // ---------------------------------------------------------------------------
 
+/// Public structured link emitted by [`extract`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedLink {
+    pub text: String,
+    pub url: String,
+    pub title: String,
+}
+
+/// Public structured extraction output for Hyperia's local web archive & crawler.
+#[derive(Debug, Clone)]
+pub struct ExtractedPage {
+    pub title: String,
+    pub clean_markdown: String,
+    pub plain_text: String,
+    pub links: Vec<ExtractedLink>,
+    pub urls: Vec<String>,
+}
+
+fn extract_page_title(doc: &Html) -> String {
+    if let Ok(og_sel) = Selector::parse("meta[property='og:title'], meta[name='twitter:title']") {
+        for el in doc.select(&og_sel) {
+            if let Some(content) = el.value().attr("content") {
+                let t = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !t.is_empty() {
+                    return t;
+                }
+            }
+        }
+    }
+    if let Ok(title_sel) = Selector::parse("title") {
+        if let Some(el) = doc.select(&title_sel).next() {
+            let t = el.text().collect::<Vec<_>>().join(" ");
+            let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    if let Ok(h1_sel) = Selector::parse("h1") {
+        if let Some(el) = doc.select(&h1_sel).next() {
+            let t = el.text().collect::<Vec<_>>().join(" ");
+            let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    String::new()
+}
+
 /// Convert HTML to clean reader-mode markdown. `base_url` (may be "") resolves
 /// relative links/images to absolute. Picks the main-content node, strips
 /// nav/footer/script, and falls back to a full walk if the result is too sparse.
@@ -849,7 +899,86 @@ pub fn to_markdown(html: &str, base_url: &str) -> String {
     run_pipeline(html, base_url, true).clean_markdown
 }
 
-// ---------------------------------------------------------------------------
+/// Structured HTML extraction returning page title, clean markdown, plain text,
+/// and resolved absolute links (deduplicated in document order).
+pub fn extract(html: &str, base_url: &str) -> ExtractedPage {
+    let parsed_base = if base_url.is_empty() {
+        None
+    } else {
+        Url::parse(base_url).ok()
+    };
+    let doc = Html::parse_document(html);
+    let title = extract_page_title(&doc);
+    let r = run_pipeline(html, base_url, true);
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut links: Vec<ExtractedLink> = Vec::new();
+    let mut urls: Vec<String> = Vec::new();
+
+    for l in r.links {
+        let u = l.url.trim().to_string();
+        if (u.starts_with("http://") || u.starts_with("https://")) && seen.insert(u.clone()) {
+            urls.push(u.clone());
+            links.push(ExtractedLink {
+                text: l.text,
+                url: u,
+                title: l.title,
+            });
+        }
+    }
+
+    // Also pick up anchor hrefs from pages (e.g. table-based link aggregators like HN)
+    // whose main-content walk didn't emit markdown links for every headline.
+    if let Ok(a_sel) = Selector::parse("a[href]") {
+        for el in doc.select(&a_sel) {
+            let Some(href) = el.value().attr("href") else { continue };
+            let href = href.trim();
+            if href.is_empty()
+                || href.starts_with('#')
+                || href.starts_with("javascript:")
+                || href.starts_with("mailto:")
+            {
+                continue;
+            }
+            let resolved = if let Some(base) = &parsed_base {
+                match base.join(href) {
+                    Ok(u) => u.to_string(),
+                    Err(_) => continue,
+                }
+            } else if href.starts_with("http://") || href.starts_with("https://") {
+                href.to_string()
+            } else {
+                continue;
+            };
+            if (resolved.starts_with("http://") || resolved.starts_with("https://"))
+                && seen.insert(resolved.clone())
+            {
+                let text = el
+                    .text()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let ltitle = el.value().attr("title").unwrap_or("").trim().to_string();
+                urls.push(resolved.clone());
+                links.push(ExtractedLink {
+                    text,
+                    url: resolved,
+                    title: ltitle,
+                });
+            }
+        }
+    }
+
+    ExtractedPage {
+        title,
+        clean_markdown: r.clean_markdown,
+        plain_text: r.markdown_plain,
+        links,
+        urls,
+    }
+}
 // Tests
 // ---------------------------------------------------------------------------
 

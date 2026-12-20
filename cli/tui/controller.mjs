@@ -225,6 +225,12 @@ export function controller({
 			fields: {name: '', executable: '', args: '', env: ''},
 			defaultBaseShell: ''
 		},
+		// Phase 2 Web archive (★ Bookmarks, !save, !crawl, Lume search)
+		web: {
+			filter: 'all', // 'all' | 'bookmarks'
+			items: [],
+			activeCrawlId: ''
+		},
 		...initialState
 	}
 	const resolveOrigin = () => (typeof sidecarOrigin === 'function' ? sidecarOrigin() : sidecarOrigin)
@@ -1405,13 +1411,361 @@ export function controller({
 		}
 	}
 
+	// ── Phase 2: Local Web Archive (!save, !crawl, !find, ★ Bookmarks) ──────
+	function tzOffsetMins() {
+		try { return -new Date().getTimezoneOffset() } catch { return 0 }
+	}
+	function looksLikeUrl(s) {
+		const t = String(s || '').trim()
+		return /^https?:\/\//i.test(t) || (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/.*)?$/i.test(t) && !t.includes(' '))
+	}
+	function parseBangSaveArgs(raw) {
+		const tokens = String(raw || '').trim().split(/\s+/).filter(Boolean)
+		let url = ''
+		const tags = []
+		let collection = ''
+		for (const tok of tokens) {
+			if (tok.startsWith('#') && tok.length > 1) tags.push(tok.slice(1).toLowerCase())
+			else if (tok.startsWith('@') && tok.length > 1) collection = tok.slice(1).toLowerCase()
+			else if (!url) url = tok
+		}
+		return {url, tags, collection: collection || null}
+	}
+	function parseBangCrawlArgs(raw) {
+		const tokens = String(raw || '').trim().split(/\s+/).filter(Boolean)
+		let url = ''
+		let depth = 1
+		let limit = 25
+		let outboundLinks = false
+		let bookmarkRoot = false
+		const tags = []
+		let collection = ''
+		for (const tok of tokens) {
+			const low = tok.toLowerCase()
+			if (low === '--links' || low === '--outbound') outboundLinks = true
+			else if (low === '--same-host' || low === '--samehost') outboundLinks = false
+			else if (low === '--bookmark' || low === '--star') bookmarkRoot = true
+			else if (low.startsWith('depth=')) { const n = Number(low.slice(6)); if (Number.isFinite(n)) depth = Math.max(0, Math.min(3, Math.floor(n))) }
+			else if (low.startsWith('limit=')) { const n = Number(low.slice(6)); if (Number.isFinite(n)) limit = Math.max(1, Math.min(100, Math.floor(n))) }
+			else if (tok.startsWith('#') && tok.length > 1) tags.push(tok.slice(1).toLowerCase())
+			else if (tok.startsWith('@') && tok.length > 1) collection = tok.slice(1).toLowerCase()
+			else if (!url) url = tok
+		}
+		return {url, depth, limit, outbound_links: outboundLinks, bookmark_root: bookmarkRoot, tags, collection: collection || null}
+	}
+	function formatWebRecordLine(rec, idx = -1) {
+		const star = rec.bookmarked ? '★' : '🌐'
+		const prefix = idx >= 0 ? `${idx + 1}. ` : ''
+		const tags = Array.isArray(rec.tags) && rec.tags.length ? ' ' + rec.tags.map(t => `#${t}`).join(' ') : ''
+		const col = rec.collection ? ` @${rec.collection}` : ''
+		const title = single(rec.title || rec.domain || rec.url).slice(0, 72)
+		return `${prefix}${star} ${title} (~${rec.id})${tags}${col} — ${rec.url}`
+	}
+	async function runBangSave(rawArgs) {
+		const parsed = parseBangSaveArgs(rawArgs)
+		record('user', rawArgs ? `!save ${rawArgs}` : '!save')
+		if (!live) {
+			record('info', 'Offline preview: !save requires a running Hyperia sidecar.')
+			onChange()
+			return
+		}
+		state.busy = true
+		state.busyLabel = parsed.url ? `Saving ${parsed.url}…` : 'Capturing open WebPane…'
+		onChange()
+		try {
+			const body = {
+				url: parsed.url,
+				tags: parsed.tags,
+				collection: parsed.collection,
+				workspace: (state.session.workspace || currentWs()) || null,
+				bookmark: true,
+				allow_local: /^https?:\/\/(localhost|127\.0\.0\.1)\b/i.test(parsed.url)
+			}
+			const r = await postApi('/api/web-index/save', body, timeout(25000))
+			const d = await r.json().catch(() => ({}))
+			if (!r.ok || !d.ok || !d.record) throw new PublicError(d.error || `Save failed (HTTP ${r.status}).`)
+			const rec = d.record
+			const verb = d.unchanged ? 'Already ★ Bookmarked' : '★ Bookmarked'
+			record('info', `${verb}: ${single(rec.title || rec.url)} (~${rec.id}) · ${rec.word_count || 0} words · ${rec.url}`)
+		} catch (err) {
+			record('error', single(err?.message || 'Could not save page.'))
+		} finally {
+			state.busy = false
+			state.busyLabel = ''
+			onChange()
+		}
+	}
+	async function runBangCrawl(rawArgs) {
+		const parsed = parseBangCrawlArgs(rawArgs)
+		record('user', `!crawl ${rawArgs}`.trim())
+		if (!parsed.url) {
+			record('error', 'Usage: !crawl <url> [depth=1] [limit=25] [--links|--same-host] [#tags] [@collection]')
+			onChange()
+			return
+		}
+		if (!live) {
+			record('info', 'Offline preview: !crawl requires a running Hyperia sidecar.')
+			onChange()
+			return
+		}
+		state.busy = true
+		state.busyLabel = `Starting crawl of ${parsed.url}…`
+		onChange()
+		try {
+			const r = await postApi('/api/web-index/crawl', {
+				...parsed,
+				workspace: (state.session.workspace || currentWs()) || null,
+				wait: false
+			}, timeout(15000))
+			const d = await r.json().catch(() => ({}))
+			if (!r.ok || !d.ok || !d.job) throw new PublicError(d.error || `Crawl failed to start (HTTP ${r.status}).`)
+			let job = d.job
+			state.web.activeCrawlId = job.job_id
+			const host = (() => { try { return new URL(job.root_url).host } catch { return parsed.url } })()
+			while (job.status === 'running' && state.web.activeCrawlId === job.job_id) {
+				state.busyLabel = `Crawling ${host}… ${job.crawled}/${job.limit} · ${job.saved} saved · ${job.unchanged} unchanged${job.errors ? ` · ${job.errors} err` : ''} (Esc cancel)`
+				onChange()
+				await sleep(250)
+				const pr = await fetchApi(`/api/web-index/crawl/${encodeURIComponent(job.job_id)}`, {signal: timeout(5000)})
+				const pd = await pr.json().catch(() => ({}))
+				if (!pr.ok || !pd.ok || !pd.job) break
+				job = pd.job
+			}
+			const summary = `Crawl ${job.status}: ${job.saved} saved, ${job.unchanged} unchanged, ${job.errors} errors (${job.crawled}/${job.limit}) from ${host}.`
+			if (job.status === 'error') {
+				record('error', single(job.error_message || summary))
+			} else {
+				record('info', summary)
+				if (Array.isArray(job.recent_titles) && job.recent_titles.length) {
+					record('info', 'Indexed: ' + job.recent_titles.slice(0, 6).join(' · '))
+				}
+			}
+		} catch (err) {
+			record('error', single(err?.message || 'Crawl failed.'))
+		} finally {
+			state.web.activeCrawlId = ''
+			state.busy = false
+			state.busyLabel = ''
+			onChange()
+		}
+	}
+	async function runBangFind(queryStr, echoCmd = '') {
+		if (echoCmd) record('user', echoCmd)
+		if (!live) {
+			record('info', 'Offline preview: !find requires a running Hyperia sidecar.')
+			onChange()
+			return
+		}
+		state.busy = true
+		state.busyLabel = 'Searching local Lume web archive…'
+		onChange()
+		try {
+			const url = `/api/web-index/search?q=${encodeURIComponent(queryStr)}&tz_offset_mins=${tzOffsetMins()}`
+			const r = await fetchApi(url, {signal: timeout(10000)})
+			const d = await r.json().catch(() => ({}))
+			if (!r.ok || !d.ok) throw new PublicError(d.error || `Search failed (HTTP ${r.status}).`)
+			const hits = Array.isArray(d.hits) ? d.hits : []
+			if (!hits.length) {
+				record('info', `No saved/crawled pages matched${queryStr ? ` "${queryStr}"` : ''}. Try !save <url> or !crawl <url>.`)
+			} else {
+				const lines = [
+					`Found ${d.total} page${d.total === 1 ? '' : 's'}${queryStr ? ` for "${queryStr}"` : ''} (showing ${hits.length} · use !open ~id to open):`,
+					...hits.slice(0, 12).map((h, i) => formatWebRecordLine(h, i))
+				]
+				record('assistant', lines.join('\n'))
+			}
+		} catch (err) {
+			record('error', single(err?.message || 'Web archive search failed.'))
+		} finally {
+			state.busy = false
+			state.busyLabel = ''
+			onChange()
+		}
+	}
+	async function runBangOpen(arg) {
+		const target = String(arg || '').trim()
+		record('user', `!open ${target}`.trim())
+		if (!target) {
+			record('error', 'Usage: !open <~id | url>')
+			onChange()
+			return
+		}
+		let openUrl = target
+		if (live && !looksLikeUrl(target)) {
+			try {
+				const id = target.replace(/^~/, '')
+				const r = await fetchApi(`/api/web-index/item/${encodeURIComponent(id)}`, {signal: timeout(5000)})
+				const d = await r.json().catch(() => ({}))
+				if (!r.ok || !d.ok || !d.record?.url) throw new PublicError(d.error || `Saved page '${target}' not found.`)
+				openUrl = d.record.url
+			} catch (err) {
+				record('error', single(err?.message || `Could not resolve '${target}'.`))
+				onChange()
+				return
+			}
+		}
+		try {
+			const res = await open('web', openUrl, live)
+			record('info', single(res || `Opened ${openUrl} in WebPane.`))
+		} catch (err) {
+			record('error', single(err?.message || `Could not open ${openUrl}.`))
+		}
+		onChange()
+	}
+	async function runBangTag(rawArgs) {
+		const tokens = String(rawArgs || '').trim().split(/\s+/).filter(Boolean)
+		record('user', `!tag ${rawArgs}`.trim())
+		const idTok = tokens.find(t => !t.startsWith('#') && !t.startsWith('@')) || ''
+		const add = tokens.filter(t => t.startsWith('#') && t.length > 1).map(t => t.slice(1).toLowerCase())
+		const colTok = tokens.find(t => t.startsWith('@') && t.length > 1)
+		if (!idTok || (!add.length && !colTok)) {
+			record('error', 'Usage: !tag <~id> #tag1 [#tag2] [@collection]')
+			onChange()
+			return
+		}
+		if (!live) {
+			record('info', 'Offline preview: !tag requires a running Hyperia sidecar.')
+			onChange()
+			return
+		}
+		try {
+			const body = {id_or_url: idTok, add}
+			if (colTok) body.collection = colTok.slice(1).toLowerCase()
+			const r = await postApi('/api/web-index/tag', body, timeout(8000))
+			const d = await r.json().catch(() => ({}))
+			if (!r.ok || !d.ok || !d.record) throw new PublicError(d.error || 'Tag update failed.')
+			record('info', `Updated: ${formatWebRecordLine(d.record)}`)
+		} catch (err) {
+			record('error', single(err?.message || 'Could not update tags.'))
+		}
+		onChange()
+	}
+	async function loadWebArchiveChoices(query = '') {
+		const baseHistory = await options('web', live).catch(() => [])
+		const histUrls = Array.isArray(baseHistory)
+			? baseHistory.map(e => (typeof e === 'string' ? e : e?.value || '')).filter(Boolean)
+			: []
+		if (!live) {
+			state.web.items = []
+			return baseHistory
+		}
+		try {
+			const parts = []
+			if (query.trim()) parts.push(query.trim())
+			if (state.web.filter === 'bookmarks') parts.push('bookmarked:true')
+			const qs = `/api/web-index/list?limit=60&tz_offset_mins=${tzOffsetMins()}` +
+				(parts.length ? `&q=${encodeURIComponent(parts.join(' '))}` : '')
+			const r = await fetchApi(qs, {signal: timeout(3500)})
+			if (!r.ok) return baseHistory
+			const d = await r.json().catch(() => ({}))
+			const hits = Array.isArray(d.hits) ? d.hits : []
+			state.web.items = hits
+			if (!hits.length && !query.trim() && state.web.filter !== 'bookmarks') return baseHistory
+			const seen = new Set()
+			const out = []
+			for (const rec of hits) {
+				if (!rec?.url || seen.has(rec.url)) continue
+				seen.add(rec.url)
+				const tags = Array.isArray(rec.tags) && rec.tags.length ? ' ' + rec.tags.slice(0, 2).map(t => `#${t}`).join(' ') : ''
+				const title = single(rec.title || rec.domain || rec.url).slice(0, 44)
+				out.push({
+					value: rec.url,
+					label: `${rec.bookmarked ? '★ ' : ''}${title}${tags}`,
+					group: rec.bookmarked ? '★ Bookmarked' : 'Saved & Crawled',
+					badge: rec.bookmarked ? '★ Bookmarked' : `~${rec.id}`
+				})
+			}
+			if (!query.trim() && state.web.filter === 'all') {
+				for (const u of histUrls) {
+					if (seen.has(u)) continue
+					seen.add(u)
+					out.push({value: u, label: u, group: 'Recent', badge: ''})
+				}
+			}
+			return out
+		} catch {
+			return baseHistory
+		}
+	}
+	async function toggleBookmarkSelectedWeb() {
+		if (state.mode !== 'web') return
+		const target = (state.choiceIndex >= 0 ? state.choices[state.choiceIndex] : state.input.trim()) || state.input.trim()
+		if (!target) {
+			state.notice = 'Select a saved page or type a URL to ★ bookmark.'
+			onChange()
+			return
+		}
+		if (!live) {
+			state.notice = 'Offline preview: ★ Bookmark requires a running Hyperia sidecar.'
+			onChange()
+			return
+		}
+		const existing = (state.web.items || []).find(it => it.url === target)
+		state.busy = true
+		state.busyLabel = existing ? (existing.bookmarked ? 'Removing ★ bookmark…' : 'Marking ★ Bookmarked…') : `Saving & ★ bookmarking ${target}…`
+		onChange()
+		try {
+			if (existing) {
+				const r = await postApi('/api/web-index/bookmark', {id_or_url: existing.id}, timeout(8000))
+				const d = await r.json().catch(() => ({}))
+				if (!r.ok || !d.ok || !d.record) throw new PublicError(d.error || 'Bookmark toggle failed.')
+				state.notice = d.record.bookmarked ? `★ Bookmarked: ${single(d.record.title || target)}` : `Removed ★ bookmark: ${single(d.record.title || target)}`
+			} else {
+				const r = await postApi('/api/web-index/save', {
+					url: target,
+					bookmark: true,
+					workspace: (state.session.workspace || currentWs()) || null,
+					allow_local: /^https?:\/\/(localhost|127\.0\.0\.1)\b/i.test(target)
+				}, timeout(25000))
+				const d = await r.json().catch(() => ({}))
+				if (!r.ok || !d.ok || !d.record) throw new PublicError(d.error || 'Save & bookmark failed.')
+				state.notice = `★ Bookmarked: ${single(d.record.title || target)} (~${d.record.id})`
+			}
+			const updated = await loadWebArchiveChoices('')
+			applyChoicesList(updated)
+		} catch (err) {
+			state.notice = single(err?.message || 'Could not update bookmark.')
+		} finally {
+			state.busy = false
+			state.busyLabel = ''
+			onChange()
+		}
+	}
+	function applyChoicesList(available) {
+		if (!Array.isArray(available)) return
+		const nextChoices = []
+		const nextMeta = []
+		for (const entry of available) {
+			if (typeof entry === 'string') {
+				if (entry && entry === single(entry)) {
+					nextChoices.push(entry)
+					nextMeta.push(null)
+				}
+			} else if (entry && typeof entry === 'object' && typeof entry.value === 'string') {
+				const val = entry.value
+				if (val && val === single(val)) {
+					nextChoices.push(val)
+					nextMeta.push({
+						label: typeof entry.label === 'string' && entry.label ? single(entry.label) : val,
+						group: typeof entry.group === 'string' ? single(entry.group) : '',
+						badge: typeof entry.badge === 'string' ? single(entry.badge) : ''
+					})
+				}
+			}
+		}
+		state.choices = nextChoices
+		state.choiceMeta = nextMeta
+		state.choiceIndex = state.choices.indexOf(state.input)
+	}
+
 	// Returns true when a chat slash or bang command was handled locally (zero LLM call).
 	function handleSlashCommand(message) {
 		const trimmed = message.trim()
 		if (!trimmed.startsWith('/') && !trimmed.startsWith('!')) return false
 		const [rawCmd, ...rest] = trimmed.split(/\s+/)
 		const cmd = rawCmd.toLowerCase()
-		const arg = rest.join(' ').trim().toLowerCase()
+		const rawArg = rest.join(' ').trim()
+		const arg = rawArg.toLowerCase()
 		if (cmd === '!clear' || cmd === '/clear') {
 			clearScreenPreservingSession()
 			return true
@@ -1422,8 +1776,39 @@ export function controller({
 			else toggleHistoryView()
 			return true
 		}
+		if (cmd === '!save') {
+			void runBangSave(rawArg)
+			return true
+		}
+		if (cmd === '!crawl') {
+			void runBangCrawl(rawArg)
+			return true
+		}
+		if (cmd === '!find' || cmd === '!search') {
+			void runBangFind(rawArg, trimmed)
+			return true
+		}
+		if (cmd === '!bookmarks' || cmd === '!bm') {
+			const q = rawArg ? `bookmarked:true ${rawArg}` : 'bookmarked:true'
+			void runBangFind(q, trimmed)
+			return true
+		}
+		if (cmd === '!recent') {
+			const n = Number(rawArg)
+			const q = Number.isInteger(n) && n > 0 ? `^saved_at=desc _rows=${Math.min(50, n)}` : '^saved_at=desc _rows=12'
+			void runBangFind(q, trimmed)
+			return true
+		}
+		if (cmd === '!open') {
+			void runBangOpen(rawArg)
+			return true
+		}
+		if (cmd === '!tag') {
+			void runBangTag(rawArg)
+			return true
+		}
 		if (cmd === '!help' || cmd === '/help') {
-			record('info', 'Commands: !clear (clear screen, keep memory) · !history / F4 (toggle full history) · /sessions · /cd <dir> · /provider · /config · /hertz · /services · /update')
+			record('info', 'Commands: !save [url] [#tag] [@col] · !crawl <url> [--links] [limit=25] · !find <query> · !bookmarks · !recent · !open <~id> · !tag <~id> #tag · !clear · !history (F4) · /sessions · /cd <dir> · /provider · /config · /hertz · /services · /update')
 			onChange()
 			return true
 		}
@@ -1839,6 +2224,20 @@ export function controller({
 		onChange()
 	}
 	async function stop() {
+		if (state.web.activeCrawlId) {
+			const jid = state.web.activeCrawlId
+			state.web.activeCrawlId = ''
+			try {
+				await postApi(`/api/web-index/crawl/${encodeURIComponent(jid)}/cancel`, {}, timeout(2000))
+				record('info', 'Crawl cancelled.')
+			} catch {
+				record('info', 'Crawl cancel requested.')
+			}
+			state.busy = false
+			state.busyLabel = ''
+			onChange()
+			return
+		}
 		const job = active
 		if (!job) return
 		if (job.stopping) return job.stopping
@@ -2156,6 +2555,27 @@ export function controller({
 			return choose('configure', '')
 		}
 		if (state.mode !== 'pick' && state.mode !== 'chat' && !['config', 'provider', 'hertz', 'services', 'add_profile'].includes(state.mode)) {
+			if (mode === 'web_bookmark') return toggleBookmarkSelectedWeb()
+			if (mode === 'web_crawl') {
+				const target = (state.choiceIndex >= 0 ? state.choices[state.choiceIndex] : state.input.trim()) || state.input.trim()
+				if (!target) { state.notice = 'Type or select a URL to crawl.'; onChange(); return }
+				switchTo('chat')
+				return runBangCrawl(target)
+			}
+			if (mode === 'web_filter_toggle') {
+				state.web.filter = state.web.filter === 'bookmarks' ? 'all' : 'bookmarks'
+				state.loadingOptions = true
+				onChange()
+				try {
+					const available = await loadWebArchiveChoices(state.input.trim() && !looksLikeUrl(state.input.trim()) ? state.input.trim() : '')
+					applyChoicesList(available)
+					state.notice = state.web.filter === 'bookmarks' ? 'Showing ★ Bookmarked pages · Tab for all' : 'Showing all saved, crawled & recent pages · Tab for ★ Bookmarks'
+				} finally {
+					state.loadingOptions = false
+					onChange()
+				}
+				return
+			}
 			if (mode === 'submit') return choose()
 			if (mode.startsWith('option:')) {
 				const n = Number(mode.slice(7))
@@ -2185,30 +2605,9 @@ export function controller({
 		state.loadingOptions = true
 		onChange()
 		try {
-			const available = await options(mode, live)
+			const available = mode === 'web' ? await loadWebArchiveChoices('') : await options(mode, live)
 			if (id !== generation || state.mode !== mode || state.busy || !Array.isArray(available)) return
-			const nextChoices = []
-			const nextMeta = []
-			for (const entry of available) {
-				if (typeof entry === 'string') {
-					if (entry && entry === single(entry)) {
-						nextChoices.push(entry)
-						nextMeta.push(null)
-					}
-				} else if (entry && typeof entry === 'object' && typeof entry.value === 'string') {
-					const val = entry.value
-					if (val && val === single(val)) {
-						nextChoices.push(val)
-						nextMeta.push({
-							label: typeof entry.label === 'string' && entry.label ? single(entry.label) : val,
-							group: typeof entry.group === 'string' ? single(entry.group) : '',
-							badge: typeof entry.badge === 'string' ? single(entry.badge) : ''
-						})
-					}
-				}
-			}
-			state.choices = nextChoices
-			state.choiceMeta = nextMeta
+			applyChoicesList(available)
 			if (state.input === initialText && state.choices.length &&
 				((mode === 'restore' && !state.choices.includes(state.input)) || (live && mode !== 'web' && !state.choices.includes(state.input)))) set(state.choices[0])
 			state.choiceIndex = state.choices.indexOf(state.input)
@@ -2575,6 +2974,15 @@ export function controller({
 			else if (text) { switchTo('chat'); edit(text) }
 			return
 		}
+		if (state.mode === 'web' && ctrl && name === 'b') {
+			return toggleBookmarkSelectedWeb()
+		}
+		if (state.mode === 'web' && ctrl && name === 'k') {
+			return activate('web_crawl')
+		}
+		if (state.mode === 'web' && name === 'tab') {
+			return activate('web_filter_toggle')
+		}
 		if ((state.mode === 'shell' || state.mode === 'agent') && ctrl && name === 'e') {
 			return openEditSelectedProfile()
 		}
@@ -2591,6 +2999,21 @@ export function controller({
 				state.choiceIndex = next
 			}
 			return
+		}
+		if (enter && state.mode === 'web') {
+			const raw = state.input.trim()
+			if (live && raw && state.choiceIndex < 0 && !looksLikeUrl(raw)) {
+				state.loadingOptions = true
+				onChange()
+				return loadWebArchiveChoices(raw).then(available => {
+					applyChoicesList(available)
+					state.notice = available.length ? `Matched ${available.length} saved/crawled page${available.length === 1 ? '' : 's'} for "${raw}"` : `No saved pages matched "${raw}"`
+				}).finally(() => {
+					state.loadingOptions = false
+					onChange()
+				})
+			}
+			return choose()
 		}
 		if (enter) return state.mode === 'chat' ? send() : choose()
 		edit(text, name, ctrl)

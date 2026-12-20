@@ -36,6 +36,7 @@ mod stream;
 mod sticky_runs;
 mod stray_attach;
 mod util;
+mod web_index;
 mod workspace;
 mod settings;
 mod snapshot_image;
@@ -89,8 +90,8 @@ pub(crate) struct AppState {
     log_buffer: logs::LogBuffer,
     telemetry: telemetry::TelemetryStore,
     pub(crate) render: render::RenderStore,
+    pub(crate) web_index: web_index::WebIndexStore,
 }
-
 // ---------------------------------------------------------------------------
 // Route handlers
 // ---------------------------------------------------------------------------
@@ -5401,8 +5402,7 @@ async fn main() -> anyhow::Result<()> {
         fsnav::home_dir().join(".hyperia").join("telemetry").join("file-events.jsonl"),
     );
     let dash_state = dashboard::DashboardState::new(telem.clone());
-    let state = AppState { bridge, log_buffer, telemetry: telem, render: render::RenderStore::new() };
-    // Host-pane telemetry → n8 gateway (server of record); buffers while it is down.
+    let state = AppState { bridge, log_buffer, telemetry: telem, render: render::RenderStore::new(), web_index: web_index::WebIndexStore::new() };
     host_telemetry::forward::spawn_sender();
     host_telemetry::watcher::spawn(state.bridge.clone(), state.telemetry.clone());
     radio::spawn(state.bridge.clone());
@@ -5521,9 +5521,19 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/web-pane/click", axum::routing::post(post_web_pane_click))
         .route("/api/web-pane/content", axum::routing::post(post_web_pane_content))
         .route("/api/web-pane/eval", axum::routing::post(post_web_pane_eval))
+        .route("/api/web-pane/eval", axum::routing::post(post_web_pane_eval))
         .route("/api/web-pane/mouse", axum::routing::post(post_web_pane_mouse))
+        .route("/api/web-index/list", axum::routing::get(web_index::get_list))
+        .route("/api/web-index/search", axum::routing::get(web_index::get_search))
+        .route("/api/web-index/check", axum::routing::get(web_index::get_check))
+        .route("/api/web-index/save", axum::routing::post(web_index::post_save))
+        .route("/api/web-index/bookmark", axum::routing::post(web_index::post_bookmark))
+        .route("/api/web-index/tag", axum::routing::post(web_index::post_tag))
+        .route("/api/web-index/item/{id}", axum::routing::get(web_index::get_item).delete(web_index::delete_item))
+        .route("/api/web-index/crawl", axum::routing::post(web_index::post_crawl))
+        .route("/api/web-index/crawl/{id}", axum::routing::get(web_index::get_crawl_status))
+        .route("/api/web-index/crawl/{id}/cancel", axum::routing::post(web_index::post_crawl_cancel))
         .route("/api/pane/where", axum::routing::get(get_where_pane))
-        .route("/api/pane/rename", axum::routing::post(post_rename_tab))
         .route("/api/agent/status", axum::routing::post(post_agent_status))
         .route("/api/ui/key", axum::routing::post(post_ui_key))
         .route("/api/pane/describe", axum::routing::post(post_auto_describe))
@@ -5740,7 +5750,7 @@ mod identity_agent_tests {
         let bridge = Bridge::with_stores(identity::IdentityStore::for_tests(dir.join("sessions.json"), agents),
             perms::PermStore::for_tests());
         (AppState { bridge, log_buffer: logs::new_log_buffer(), telemetry: telemetry::TelemetryStore::new(),
-            render: render::RenderStore::new() }, dir)
+            render: render::RenderStore::new(), web_index: web_index::WebIndexStore::new_at(dir.join("web_index")) }, dir)
     }
 
     #[tokio::test]
@@ -5818,7 +5828,7 @@ mod browser_open_tests {
         let mut headers = HeaderMap::new();
         headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
         (AppState { bridge, log_buffer: logs::new_log_buffer(), telemetry: telemetry::TelemetryStore::new(),
-            render: render::RenderStore::new() }, headers, dir)
+            render: render::RenderStore::new(), web_index: web_index::WebIndexStore::new_at(dir.join("web_index")) }, headers, dir)
     }
 
     fn open(state: &AppState, headers: &HeaderMap, url: &str) -> tokio::task::JoinHandle<(StatusCode, String)> {

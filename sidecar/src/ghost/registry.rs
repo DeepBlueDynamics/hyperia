@@ -1327,6 +1327,103 @@ impl ToolRegistry {
                     Err(e) => format!("Error: {}", e),
                 };
             }
+            "web_save" => {
+                let mut payload = serde_json::json!({
+                    "url": input["url"].as_str().unwrap_or(""),
+                    "bookmark": input["bookmark"].as_bool().unwrap_or(true),
+                    "allow_local": input["allow_local"].as_bool().unwrap_or(false),
+                });
+                if let Some(p) = input["pane"].as_str().filter(|s| !s.is_empty()) {
+                    payload["pane"] = serde_json::json!(p);
+                }
+                if let Some(tags) = input["tags"].as_array() {
+                    payload["tags"] = serde_json::json!(tags);
+                }
+                if let Some(col) = input["collection"].as_str().filter(|s| !s.is_empty()) {
+                    payload["collection"] = serde_json::json!(col);
+                }
+                return match self
+                    .client
+                    .post(format!("{}/api/web-index/save", base))
+                    .json(&payload)
+                    .timeout(std::time::Duration::from_secs(20))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp.text().await.unwrap_or_else(|e| format!("Error: {e}")),
+                    Err(e) => format!("Error: {e}"),
+                };
+            }
+            "web_crawl" => {
+                let mut payload = serde_json::json!({
+                    "url": input["url"].as_str().unwrap_or(""),
+                    "depth": input["depth"].as_u64().unwrap_or(1),
+                    "limit": input["limit"].as_u64().unwrap_or(15),
+                    "outbound_links": input["outbound_links"].as_bool().unwrap_or(false),
+                    "bookmark_root": input["bookmark_root"].as_bool().unwrap_or(false),
+                    "wait": true,
+                });
+                if let Some(tags) = input["tags"].as_array() {
+                    payload["tags"] = serde_json::json!(tags);
+                }
+                if let Some(col) = input["collection"].as_str().filter(|s| !s.is_empty()) {
+                    payload["collection"] = serde_json::json!(col);
+                }
+                return match self
+                    .client
+                    .post(format!("{}/api/web-index/crawl", base))
+                    .json(&payload)
+                    .timeout(std::time::Duration::from_secs(60))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp.text().await.unwrap_or_else(|e| format!("Error: {e}")),
+                    Err(e) => format!("Error: {e}"),
+                };
+            }
+            "web_search" => {
+                let q = input["query"].as_str().unwrap_or("");
+                let url = format!(
+                    "{}/api/web-index/search?q={}",
+                    base,
+                    urlencoding::encode(q)
+                );
+                return match self
+                    .client
+                    .get(&url)
+                    .timeout(std::time::Duration::from_secs(15))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_else(|e| format!("Error: {e}"));
+                        format!("[Untrusted web archive search results]\n{txt}")
+                    }
+                    Err(e) => format!("Error: {e}"),
+                };
+            }
+            "web_read" => {
+                let id_or_url = input["id"].as_str().or_else(|| input["url"].as_str()).unwrap_or("");
+                let url = format!(
+                    "{}/api/web-index/item/{}",
+                    base,
+                    urlencoding::encode(id_or_url.trim().trim_start_matches('~'))
+                );
+                return match self
+                    .client
+                    .get(&url)
+                    .timeout(std::time::Duration::from_secs(15))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let txt = resp.text().await.unwrap_or_else(|e| format!("Error: {e}"));
+                        let clipped = crate::util::safe_prefix(&txt, 12000);
+                        format!("[Untrusted saved webpage markdown]\n{clipped}")
+                    }
+                    Err(e) => format!("Error: {e}"),
+                };
+            }
             "web_fetch" => {
                 let url = input["url"].as_str().unwrap_or("");
                 let method = input["method"].as_str().unwrap_or("GET");
@@ -2554,6 +2651,59 @@ fn builtin_tool_defs() -> Vec<ToolDef> {
                     "headers": { "type": "object" }
                 },
                 "required": ["url"]
+            }
+        },
+        {
+            "name": "web_save",
+            "description": "Save and ★ bookmark a URL (or an open WebPane's live DOM) as clean Markdown into Hyperia's local Lume web archive.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "URL to fetch and save (omit to capture the active WebPane)" },
+                    "pane": { "type": "string", "description": "Optional WebPane paneId to capture live DOM from" },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags (e.g. ['rust', 'hn'])" },
+                    "collection": { "type": "string", "description": "Optional @collection name" },
+                    "bookmark": { "type": "boolean", "description": "Mark ★ Bookmarked (default true)" }
+                }
+            }
+        },
+        {
+            "name": "web_crawl",
+            "description": "Bounded crawl of a URL into Hyperia's local Lume web archive (SSRF-guarded, content-hash deduped). Set outbound_links=true for link aggregators like news.ycombinator.com to index linked articles.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Root URL to crawl" },
+                    "depth": { "type": "integer", "description": "Link depth (default 1, max 3)" },
+                    "limit": { "type": "integer", "description": "Max pages to fetch (default 15, max 100)" },
+                    "outbound_links": { "type": "boolean", "description": "True to follow external article links (e.g. HN); false for same-host docs" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "collection": { "type": "string" },
+                    "bookmark_root": { "type": "boolean", "description": "Bookmark the root URL too" }
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "web_search",
+            "description": "Search Hyperia's local Lume archive of saved ★ bookmarks and crawled pages using powermarks (#tag, @collection, ~id, domain:x, bookmarked:true, +today/+lastweek/+last3d, ^saved_at=desc) plus free-text BM25.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Powermark + free-text query (e.g. 'rust #hn +today' or 'bookmarked:true')" }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "web_read",
+            "description": "Read the clean saved Markdown body of a page from Hyperia's local web archive by ~id or URL.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Saved page ~id or URL" }
+                },
+                "required": ["id"]
             }
         },
         {

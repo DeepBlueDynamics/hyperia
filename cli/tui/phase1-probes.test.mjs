@@ -468,3 +468,167 @@ test('done with stop_reason max_tokens surfaces truncation guidance instead of s
 		globalThis.fetch = origFetch
 	}
 })
+
+test('Phase 2: !save, !crawl, !find, !bookmarks, !open, !tag and Web pull-down ★ Bookmarks work end-to-end', async () => {
+	const requests = []
+	const openedUrls = []
+	let bookmarkedState = true
+	let crawlPolls = 0
+	const origFetch = globalThis.fetch
+	globalThis.fetch = async (url, init = {}) => {
+		const u = String(url)
+		const body = init.body ? JSON.parse(String(init.body)) : null
+		requests.push({url: u, method: init.method || 'GET', body})
+		if (u.includes('/api/ghost/debug')) {
+			return Response.json({state: 'idle', provider: 'ollama', model: 'qwen3:8b', ollama_reachable: true, model_installed: true})
+		}
+		if (u.includes('/api/web-index/save')) {
+			return Response.json({
+				ok: true,
+				created: true,
+				unchanged: false,
+				record: {
+					id: 'a1b2c3d4',
+					url: body.url || 'https://news.ycombinator.com',
+					domain: 'news.ycombinator.com',
+					title: 'Hacker News',
+					bookmarked: true,
+					tags: body.tags || [],
+					collection: body.collection || null,
+					word_count: 412
+				}
+			})
+		}
+		if (u.endsWith('/api/web-index/crawl')) {
+			return Response.json({
+				ok: true,
+				job: {
+					job_id: 'crawl_1',
+					root_url: body.url,
+					status: 'running',
+					crawled: 1,
+					saved: 1,
+					unchanged: 0,
+					errors: 0,
+					limit: body.limit || 25,
+					recent_titles: ['Hacker News (~a1b2c3d4)']
+				}
+			})
+		}
+		if (u.includes('/api/web-index/crawl/crawl_1') && !u.endsWith('/cancel')) {
+			crawlPolls++
+			return Response.json({
+				ok: true,
+				job: {
+					job_id: 'crawl_1',
+					root_url: 'https://news.ycombinator.com',
+					status: 'done',
+					crawled: 10,
+					saved: 9,
+					unchanged: 1,
+					errors: 0,
+					limit: 10,
+					recent_titles: ['Hacker News (~a1b2c3d4)', 'Rust 2026 (~deadbeef)']
+				}
+			})
+		}
+		if (u.includes('/api/web-index/search') || u.includes('/api/web-index/list')) {
+			return Response.json({
+				ok: true,
+				total: 1,
+				hits: [{
+					id: 'a1b2c3d4',
+					url: 'https://news.ycombinator.com',
+					domain: 'news.ycombinator.com',
+					title: 'Hacker News',
+					bookmarked: bookmarkedState,
+					tags: ['hn', 'rust'],
+					collection: 'reading'
+				}]
+			})
+		}
+		if (u.includes('/api/web-index/item/a1b2c3d4')) {
+			return Response.json({
+				ok: true,
+				record: {id: 'a1b2c3d4', url: 'https://news.ycombinator.com', title: 'Hacker News', bookmarked: true}
+			})
+		}
+		if (u.includes('/api/web-index/tag')) {
+			return Response.json({
+				ok: true,
+				record: {id: 'a1b2c3d4', url: 'https://news.ycombinator.com', title: 'Hacker News', bookmarked: true, tags: ['hn', 'tools']}
+			})
+		}
+		if (u.includes('/api/web-index/bookmark')) {
+			bookmarkedState = !bookmarkedState
+			return Response.json({
+				ok: true,
+				record: {id: 'a1b2c3d4', url: 'https://news.ycombinator.com', title: 'Hacker News', bookmarked: bookmarkedState}
+			})
+		}
+		return Response.json({})
+	}
+	try {
+		const app = controller({
+			live: true,
+			sidecarOrigin: 'http://127.0.0.1:9800',
+			motion: false,
+			options: async (mode) => (mode === 'web' ? ['https://example.org'] : []),
+			open: async (mode, val) => {
+				if (mode === 'web') openedUrls.push(val)
+				return null
+			}
+		})
+		await app.activate('chat')
+
+		// 1. !save with #tag and @collection
+		for (const ch of '!save https://news.ycombinator.com #hn @reading') await app.key(ch, {name: ch})
+		await enter(app)
+		for (let i = 0; i < 40 && app.state.busy; i++) await new Promise(r => setTimeout(r, 10))
+		const saveReq = requests.find(r => r.url.includes('/api/web-index/save'))
+		assert.ok(saveReq, '!save must POST /api/web-index/save')
+		assert.deepEqual(saveReq.body.tags, ['hn'])
+		assert.equal(saveReq.body.collection, 'reading')
+		assert.equal(saveReq.body.bookmark, true)
+		assert.ok(app.state.history.some(h => h.text.includes('★ Bookmarked: Hacker News (~a1b2c3d4)')))
+
+		// 2. !crawl with --links and limit=10
+		for (const ch of '!crawl https://news.ycombinator.com --links limit=10 #hn') await app.key(ch, {name: ch})
+		await enter(app)
+		for (let i = 0; i < 80 && app.state.busy; i++) await new Promise(r => setTimeout(r, 20))
+		const crawlReq = requests.find(r => r.url.endsWith('/api/web-index/crawl'))
+		assert.ok(crawlReq, '!crawl must POST /api/web-index/crawl')
+		assert.equal(crawlReq.body.outbound_links, true)
+		assert.equal(crawlReq.body.limit, 10)
+		assert.ok(crawlPolls >= 1, '!crawl must poll live progress')
+		assert.ok(app.state.history.some(h => h.text.includes('Crawl done: 9 saved, 1 unchanged')))
+
+		// 3. !find, !open ~id, !tag
+		for (const ch of '!find rust #hn +today') await app.key(ch, {name: ch})
+		await enter(app)
+		for (let i = 0; i < 40 && app.state.busy; i++) await new Promise(r => setTimeout(r, 10))
+		assert.ok(app.state.history.some(h => h.kind === 'assistant' && h.text.includes('★ Hacker News (~a1b2c3d4)')))
+
+		for (const ch of '!open ~a1b2c3d4') await app.key(ch, {name: ch})
+		await enter(app)
+		for (let i = 0; i < 20 && !openedUrls.length; i++) await new Promise(r => setTimeout(r, 10))
+		assert.deepEqual(openedUrls, ['https://news.ycombinator.com'])
+
+		for (const ch of '!tag ~a1b2c3d4 #tools') await app.key(ch, {name: ch})
+		await enter(app)
+		for (let i = 0; i < 20 && !requests.some(r => r.url.includes('/api/web-index/tag')); i++) await new Promise(r => setTimeout(r, 10))
+		assert.ok(requests.some(r => r.url.includes('/api/web-index/tag')))
+
+		// 4. Web pull-down shows ★ Bookmarked badge & Ctrl+B toggles bookmark
+		await app.activate('web')
+		const webScreen = frame(app.state, 100, 30, 0).grid.map(chars).join('\n')
+		assert.ok(webScreen.includes('★ BOOKMARKED'), 'Web pull-down must show ★ Bookmarked group header')
+		assert.ok(webScreen.includes('[Ctrl+B] ★ Bookmark'), 'Web pull-down must show bookmark action')
+		await app.key('', {name: 'down'})
+		await app.key('', {name: 'b', ctrl: true})
+		for (let i = 0; i < 40 && app.state.busy; i++) await new Promise(r => setTimeout(r, 10))
+		assert.ok(requests.some(r => r.url.includes('/api/web-index/bookmark')), 'Ctrl+B must toggle bookmark')
+	} finally {
+		globalThis.fetch = origFetch
+	}
+})

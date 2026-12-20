@@ -171,6 +171,17 @@ pub const DOORS: &[Door] = &[
         ],
     },
     Door {
+        name: "web_archive",
+        description: "Save ★ bookmarks, bounded crawl, and search local Lume web archive",
+        ghost_tools: &[
+            "web_save",
+            "web_crawl",
+            "web_search",
+            "web_read",
+        ],
+        mcp_tools: &[],
+    },
+    Door {
         name: "stickys",
         description: "Create, list, update & close sticky notes",
         ghost_tools: &[
@@ -742,7 +753,7 @@ mod tests {
     #[test]
     fn expected_door_counts_per_surface() {
         // Messaging (shared) and sticky_runs (MCP-only) extend the original 8 Ghost / 11 MCP doors.
-        assert_eq!(doors_for(Surface::Ghost).count(), 10, "ghost door count");
+        assert_eq!(doors_for(Surface::Ghost).count(), 11, "ghost door count");
         assert_eq!(doors_for(Surface::Mcp).count(), 13, "mcp door count");
         assert_eq!(GHOST_CORE.len(), 12, "ghost core count");
         assert_eq!(MCP_CORE.len(), 14, "mcp core count");

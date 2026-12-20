@@ -347,13 +347,31 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		if (large && y < base - 3) y++
 		if (!working && y < base - 1) {
 			const fieldLbl = s.mode === 'web' ? 'URL' : s.mode === 'restore' ? 'Name' : 'Profile'
-			const fieldPh = s.mode === 'web' ? 'https://' : s.mode === 'restore' ? 'Workspace name' : 'Pick below or type name'
+			const fieldPh = s.mode === 'web' ? 'https:// or #tag / search…' : s.mode === 'restore' ? 'Workspace name' : 'Pick below or type name'
 			y = putInlineInput(y, fieldLbl, s.input, fieldPh, true, 'submit')
 			if (y < base - 2) y++
 		}
 		const options = s.choices || []
 		const meta = Array.isArray(s.choiceMeta) ? s.choiceMeta : []
 		const hasGroups = meta.some(m => m && (m.group || m.badge))
+		if (!working && !s.loadingOptions && s.mode === 'web' && y < base - 1) {
+			const isBm = s.web?.filter === 'bookmarks'
+			const acts = [
+				{lbl: '[Enter] Open / Find', col: C.mint, id: 'submit'},
+				{lbl: '[Ctrl+B] ★ Bookmark', col: C.gold, id: 'web_bookmark'},
+				{lbl: '[Ctrl+K] Crawl', col: C.blue, id: 'web_crawl'},
+				{lbl: isBm ? '[Tab] ★ Bookmarks Only' : '[Tab] All / ★ Bookmarks', col: isBm ? C.gold : C.dim, id: 'web_filter_toggle'}
+			]
+			const totalW = acts.reduce((acc, a) => acc + a.lbl.length, 0) + (acts.length - 1) * 3
+			let ax = centeredText && totalW <= bodyWidth ? start + floor((bodyWidth - totalW) / 2) : start
+			for (const a of acts) {
+				if (ax + a.lbl.length > start + bodyWidth && ax > start) break
+				put(ax, y, a.lbl, a.col)
+				link(ax, y, min(a.lbl.length, w - ax), a.id)
+				ax += a.lbl.length + 3
+			}
+			y += y + 2 < base ? 2 : 1
+		}
 		if (!working && !s.loadingOptions && (s.mode === 'shell' || s.mode === 'agent') && y < base - 1) {
 			const selVal = (s.choiceIndex >= 0 ? options[s.choiceIndex] : s.input?.trim()) || ''
 			const canEdit = Boolean(selVal && !selVal.startsWith('+ add') && !selVal.startsWith('n8: '))
@@ -413,7 +431,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			for (let r = offset; r < offset + count && y < base - 1; r++) {
 				const row = rows[r]
 				if (row.kind === 'header') {
-					const hdrColor = /container|nemesis/i.test(row.text) ? C.gold : /metal|local/i.test(row.text) ? C.blue : C.purple
+					const hdrColor = /bookmarked|★|container|nemesis/i.test(row.text) ? C.gold : /saved|crawled|metal|local/i.test(row.text) ? C.blue : C.purple
 					putCol(y++, '▪ ' + row.text.toUpperCase(), hdrColor, undefined, true)
 					continue
 				}
