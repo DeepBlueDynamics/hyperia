@@ -258,13 +258,13 @@ export function controller({
 			if (id === probe) readyNotice = 'Ollama offline · start ollama serve or run /provider'
 			throw new PublicError('Ollama isn’t reachable. Start Ollama (`ollama serve`) or run /provider to pick a cloud provider.')
 		}
-		if (prov === 'ollama' && dbg.model_installed === false) {
+		if (prov === 'ollama' && dbg.model_installed === false && !/cloud$/i.test(cleanModel)) {
 			const installed = Array.isArray(dbg.installed_models) ? dbg.installed_models.map(single).filter(Boolean) : []
 			const avail = installed.length
 				? ' Installed: ' + installed.slice(0, 5).join(', ') + '.'
 				: ''
-			if (id === probe) readyNotice = `Model '${cleanModel}' not pulled · run /provider to pick an installed model`
-			throw new PublicError(`Model '${cleanModel}' isn’t pulled in Ollama. Fix: run \`ollama pull ${cleanModel}\` (or \`ollama pull qwen3:8b\`), or run /provider to pick one.${avail}`)
+			if (id === probe) readyNotice = `Model '${cleanModel}' not pulled · run /provider (press P to pull or pick another)`
+			throw new PublicError(`Model '${cleanModel}' isn’t pulled in Ollama. Run /provider (press P to pull it, or pick an installed/cloud model).${avail}`)
 		}
 		return status
 	}
@@ -474,10 +474,12 @@ export function controller({
 			}
 			const chosen = state.input.trim() || c.models[c.modelIndex]?.id || ''
 			const selEntry = c.models.find(m => m.id === chosen)
+			if (chosen && selEntry && selEntry.cloud) {
+				state.notice = 'Ollama Cloud model — ready to use (auto-pulls manifest if needed) · Enter save'
+				return
+			}
 			if (chosen && selEntry && !selEntry.installed) {
-				state.notice = selEntry.cloud
-					? `Cloud model not pulled yet — press P to run \`ollama pull ${chosen}\` in a terminal, or Enter to save`
-					: `Not pulled locally — press P to run \`ollama pull ${chosen}\` in a terminal, or pick an installed model`
+				state.notice = `Not pulled locally — press P to run \`ollama pull ${chosen}\` in a terminal, or pick an installed/cloud model`
 				return
 			}
 			state.notice = ''

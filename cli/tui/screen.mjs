@@ -361,7 +361,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					const acts = []
 					if (c.provider === 'ollama') {
 						acts.push({lbl: `[Ctrl+P] Port: ${c.ollamaPort || 11434}`, col: C.blue, id: 'port'})
-						if (provEntry.ready && selItem && !selItem.installed) {
+						if (provEntry.ready && selItem && !selItem.installed && !selItem.cloud) {
 							acts.push({lbl: '[P] Pull in terminal', col: C.gold, id: 'prov_action'})
 						}
 					} else if (c.provider.startsWith('n8:')) {

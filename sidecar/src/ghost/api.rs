@@ -221,15 +221,17 @@ pub async fn ghost_debug(State(state): State<GhostState>) -> Json<serde_json::Va
                             })
                             .unwrap_or_default();
                         let want = c.model.strip_prefix("ollama:").unwrap_or(&c.model);
+                        let is_cloud = want.to_ascii_lowercase().ends_with("cloud");
                         let want_latest = if want.contains(':') {
                             want.to_string()
                         } else {
                             format!("{}:latest", want)
                         };
                         model_installed = Some(
-                            installed_models
-                                .iter()
-                                .any(|m| m.eq_ignore_ascii_case(want) || m.eq_ignore_ascii_case(&want_latest)),
+                            is_cloud
+                                || installed_models
+                                    .iter()
+                                    .any(|m| m.eq_ignore_ascii_case(want) || m.eq_ignore_ascii_case(&want_latest)),
                         );
                     }
                 }

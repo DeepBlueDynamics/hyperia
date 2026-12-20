@@ -1817,15 +1817,18 @@ impl OpenAIProvider {
             body["tools"] = serde_json::json!(tool_defs);
         }
 
-        let mut req = self
-            .client
-            .post(format!("{base}/api/chat"))
-            .header("Content-Type", "application/json");
-        if !self.api_key.is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", self.api_key));
-        }
+        let send_chat = || {
+            let mut req = self
+                .client
+                .post(format!("{base}/api/chat"))
+                .header("Content-Type", "application/json");
+            if !self.api_key.is_empty() {
+                req = req.header("Authorization", format!("Bearer {}", self.api_key));
+            }
+            req.body(body.to_string()).send()
+        };
 
-        let resp = match req.body(body.to_string()).send().await {
+        let mut resp = match send_chat().await {
             Ok(r) => r,
             Err(_) => {
                 let msg = format!(
@@ -1837,6 +1840,72 @@ impl OpenAIProvider {
             }
         };
 
+        // For Ollama Cloud tags (`:cloud` / `-cloud`), if Ollama returns 404 because
+        // the tiny remote manifest isn't cached locally yet, auto-pull it via
+        // POST /api/pull and immediately retry the chat request.
+        if !resp.status().is_success() && is_cloud_tag {
+            let status = resp.status();
+            let raw = resp.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::NOT_FOUND || raw.to_ascii_lowercase().contains("not found") {
+                let _ = tx
+                    .send(ProviderEvent::Status(format!(
+                        "Pulling {} manifest from Ollama Cloud…",
+                        self.model
+                    )))
+                    .await;
+                let pull_res = self
+                    .client
+                    .post(format!("{base}/api/pull"))
+                    .header("Content-Type", "application/json")
+                    .timeout(std::time::Duration::from_secs(30))
+                    .json(&serde_json::json!({ "model": self.model, "stream": false }))
+                    .send()
+                    .await;
+                match pull_res {
+                    Ok(pr) if pr.status().is_success() => {
+                        let _ = tx
+                            .send(ProviderEvent::Status(format!("Connecting to Ollama Cloud ({})…", self.model)))
+                            .await;
+                        resp = match send_chat().await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = tx.send(ProviderEvent::Error(format!("Ollama Cloud retry failed: {e}"))).await;
+                                return Ok(rx);
+                            }
+                        };
+                    }
+                    Ok(pr) => {
+                        let detail = pr.text().await.unwrap_or_default();
+                        let _ = tx
+                            .send(ProviderEvent::Error(format!(
+                                "Could not pull Ollama Cloud model '{}' ({detail}). Sign in with `ollama signin` or pick another model via /provider.",
+                                self.model
+                            )))
+                            .await;
+                        return Ok(rx);
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(ProviderEvent::Error(format!(
+                                "Could not pull Ollama Cloud model '{}': {e}. Run `ollama signin` or pick another model via /provider.",
+                                self.model
+                            )))
+                            .await;
+                        return Ok(rx);
+                    }
+                }
+            } else {
+                let api_message = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|j| j["error"]["message"].as_str().or_else(|| j["error"].as_str()).map(String::from));
+                let detail = api_message.unwrap_or(raw);
+                let _ = tx
+                    .send(ProviderEvent::Error(format!("ollama ({base}) error {status} — {detail}")))
+                    .await;
+                return Ok(rx);
+            }
+        }
+
         if !resp.status().is_success() {
             let status = resp.status();
             let raw = resp.text().await.unwrap_or_default();
@@ -1845,8 +1914,8 @@ impl OpenAIProvider {
                 .and_then(|j| j["error"]["message"].as_str().or_else(|| j["error"].as_str()).map(String::from));
             if status == reqwest::StatusCode::NOT_FOUND || raw.to_ascii_lowercase().contains("not found") {
                 let label = format!(
-                    "Ollama model '{}' isn't pulled yet. Fix: run `ollama pull {}`, or run /provider and press P to pull it in a terminal.",
-                    self.model, self.model
+                    "Ollama model '{}' isn't pulled yet. Run /provider and press P to pull it in a terminal, or pick an installed/cloud model.",
+                    self.model
                 );
                 let _ = tx.send(ProviderEvent::Error(label)).await;
                 return Ok(rx);

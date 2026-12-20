@@ -11,7 +11,7 @@ const textOf = grid => grid.map(r => r.map(c => c?.[0] || ' ').join('')).join('\
 
 async function mockSidecar(t) {
 	const posts = []
-	let saved = {provider: 'ollama', model: 'glm-5.3-flash:cloud', keys: {}, services: {ollama: {port: 11434}}}
+	let saved = {provider: 'ollama', model: 'qwen3:14b', keys: {}, services: {ollama: {port: 11434}}}
 	const server = createServer(async (req, res) => {
 		let raw = ''
 		for await (const part of req) raw += part
@@ -44,7 +44,7 @@ async function mockSidecar(t) {
 						models: [
 							{id: 'qwen3:8b', label: 'qwen3:8b (installed)', installed: true, cloud: false},
 							{id: 'gemma4:cloud', label: 'gemma4:cloud (cloud)', installed: false, cloud: true},
-							{id: 'glm-5.3-flash:cloud', label: 'glm-5.3-flash:cloud (cloud)', installed: false, cloud: true}
+							{id: 'qwen3:14b', label: 'qwen3:14b (not pulled)', installed: false, cloud: false}
 						]
 					}
 				}
@@ -106,7 +106,7 @@ test('/config shows Ghost Provider & Model, vertical provider list, Ollama cloud
 		}
 	})
 	await app.connect()
-	assert.match(app.state.notice, /glm-5\.3-flash:cloud.*not pulled/)
+	assert.match(app.state.notice, /qwen3:14b.*not pulled/)
 
 	// Clicking [C] opens /config hub with "Ghost Provider & Model"
 	await app.key('c')
@@ -126,15 +126,17 @@ test('/config shows Ghost Provider & Model, vertical provider list, Ollama cloud
 	assert.match(listOut, /\[4\] Opencode2 \(n8\)/)
 	assert.match(listOut, /not built · n8 build --claude/)
 
-	// Open Ollama (1) — pre-selects saved model (glm-5.3-flash:cloud), move up to gemma4:cloud, press P to pull
+	// Open Ollama (1) — pre-selects unpulled local model (qwen3:14b), P triggers `ollama pull`,
+	// while moving up to gemma4:cloud marks it ready without blocking as "not pulled"
 	await app.key('1')
 	assert.equal(app.state.config.providerStep, 'models')
 	assert.equal(app.state.config.provider, 'ollama')
-	assert.equal(app.state.config.models[app.state.config.modelIndex].id, 'glm-5.3-flash:cloud')
+	assert.equal(app.state.config.models[app.state.config.modelIndex].id, 'qwen3:14b')
+	await app.key('p')
+	assert.deepEqual(runCmds, ['ollama pull qwen3:14b'])
 	press(app, 'up')
 	assert.equal(app.state.config.models[app.state.config.modelIndex].id, 'gemma4:cloud')
-	await app.key('p')
-	assert.deepEqual(runCmds, ['ollama pull gemma4:cloud'])
+	assert.match(app.state.notice, /Ollama Cloud model — ready to use/)
 
 	// Esc back to vertical provider list, pick Antigravity (2), cycle level low -> medium, save
 	await press(app, 'escape')
