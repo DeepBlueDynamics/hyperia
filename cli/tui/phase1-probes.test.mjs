@@ -35,7 +35,7 @@ test('P05 & P06: narrow 44x14 keeps Esc back link separate from title and 220x22
 	const hit = small.hits.find(h => h.id === 'pick')
 	assert.ok(hit, 'missing pick back-link hit')
 	assert.ok(smallLines[hit.y].slice(hit.x, hit.x + hit.width).includes('Esc'), 'back-link overwritten: ' + smallLines[0])
-	assert.ok(smallLines.some(l => l.includes('Agent profile')), 'missing Agent profile title')
+	assert.ok(smallLines.some(l => l.includes('Harness profile')), 'missing Harness profile title')
 
 	assert.equal(rows(app.state, 220, 220).length, 220)
 })
@@ -86,22 +86,39 @@ test('P11 & P12: incomplete SSE EOF and done(stop_reason=error) both surface exp
 	}
 })
 
-test('Sessions row renders above Profile in Agent menu, /sessions opens browser, and detach does not call /stop', async () => {
+test('Main picker shows Harness and Sessions cards, Harness excludes sessions, and directory switching updates saved count', async () => {
 	const app = controller({
 		motion: false,
 		getWorkspace: () => 'C:\\Users\\kordl\\Code\\DeepBlueDynamics\\dbd-site',
 		options: async () => ['Claude Code']
 	})
-	await app.activate('agent')
-	const f = frame(app.state, 90, 32, 0)
-	const lines = f.grid.map(chars)
-	assert.ok(lines.some(l => l.includes('Sessions ▾') && l.includes('dbd-site')), 'missing Sessions ▾ row')
-	assert.ok(f.hits.some(h => h.id === 'sessions'), 'missing clickable sessions hit')
+	// Main picker shows Harness card and Sessions card mapped to active directory
+	const mainFrame = frame(app.state, 90, 32, 0)
+	const mainLines = mainFrame.grid.map(chars)
+	assert.ok(mainLines.some(l => l.includes('Harness')), 'missing Harness card in picker')
+	assert.ok(mainLines.some(l => l.includes('Sessions') && l.includes('dbd-site') && l.includes('0 saved sessions')), 'missing Sessions card with directory count')
+	assert.ok(mainFrame.hits.some(h => h.id === 'sessions'), 'missing clickable sessions card hit')
 
+	// Harness menu is strictly for external harnesses (no Ghost session row inside Harness)
+	await app.activate('agent')
+	const harnessLines = frame(app.state, 90, 32, 0).grid.map(chars)
+	assert.ok(harnessLines.some(l => l.includes('Harness profile')), 'missing Harness profile title')
+	assert.ok(!harnessLines.some(l => l.includes('Sessions ▾')), 'Harness menu must not include Ghost sessions')
+
+	// Sessions card opens Sessions view and supports quick directory switching
 	await app.activate('sessions')
 	assert.equal(app.state.mode, 'sessions')
 	const sf = frame(app.state, 90, 32, 0)
 	assert.ok(sf.grid.map(chars).some(l => l.includes('Sessions · dbd-site')))
+
+	// /cd switches directory quickly and updates Sessions card label
+	await app.activate('chat')
+	for (const ch of '/cd /workspace/hyperia') await app.key(ch, {name: ch})
+	await enter(app)
+	assert.equal(app.state.session.workspaceLabel, 'hyperia')
+	await app.activate('pick')
+	const updatedLines = frame(app.state, 90, 32, 0).grid.map(chars)
+	assert.ok(updatedLines.some(l => l.includes('Sessions') && l.includes('hyperia')), 'Sessions card must reflect switched directory')
 
 	// detach() must clear local active state without posting /api/ghost/stop
 	let stopCalled = false

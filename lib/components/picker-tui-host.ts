@@ -42,7 +42,7 @@ const LS_MENU_ALIGN = 'hyperia.picker.menuAlign';
 const PUBLISHED_VERSION_URL = 'https://deepbluedynamics.com/api/hyperia/version';
 
 const ADD_SHELL_LABEL = '+ add a shell';
-const ADD_AGENT_LABEL = '+ add an agent';
+const ADD_AGENT_LABEL = '+ add a harness';
 
 const readStore = (key: string): string | undefined => {
   try {

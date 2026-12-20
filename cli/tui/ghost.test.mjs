@@ -12,9 +12,9 @@ const type = (app, text) => { for (const c of text) app.key(c, {name: c.toLowerC
 test('Picker navigation, text editing and simulated launch', async () => {
 	const app = controller()
 	const state = app.state
-	assert.equal(state.selected, 4)
-	press(app, 'down')
 	assert.equal(state.selected, 5)
+	press(app, 'down')
+	assert.equal(state.selected, 6)
 	press(app, 'down')
 	assert.equal(state.selected, 0)
 	await press(app, 'return')

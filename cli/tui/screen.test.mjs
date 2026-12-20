@@ -9,7 +9,7 @@ function asText(grid) {
 
 test('Picker, fields and prompt stay within the actual cell grid', () => {
 	for (const [cols, rows] of [[21, 6], [22, 8], [24, 10], [37, 12], [45, 17], [48, 66], [54, 24], [86, 44], [120, 90], [176, 15]]) {
-		for (const mode of ['pick', 'shell', 'chat', 'restore', 'web', 'agent', 'add_profile']) {
+		for (const mode of ['pick', 'shell', 'chat', 'restore', 'web', 'agent', 'sessions', 'add_profile']) {
 			const state = {...controller().state, mode, notice: 'Shared Ghost · tools can act without confirmation', choices: ['One', 'Two']}
 			for (const t of [0, 1.2, 6.7]) {
 				const {grid, hits} = frame(state, cols, rows, t)
@@ -18,7 +18,7 @@ test('Picker, fields and prompt stay within the actual cell grid', () => {
 				for (const target of hits) {
 					assert.ok(target.x >= 0 && target.x + target.width <= cols && target.y >= 0 && target.y < rows, JSON.stringify([cols, rows, target]))
 				}
-				if (mode === 'pick' && cols >= 22) for (const k of 'WSARU') assert.ok(asText(grid).includes('[' + k + ']'))
+				if (mode === 'pick' && cols >= 22) for (const k of 'WSHORU') assert.ok(asText(grid).includes('[' + k + ']'))
 			}
 		}
 	}
@@ -135,7 +135,7 @@ test('In-TUI Add Custom Agent form collects fields, validates, and saves without
 	await a.activate('submit')
 	assert.equal(a.state.mode, 'add_profile')
 	assert.equal(a.state.addProfile.kind, 'agent')
-	assert.match(asText(frame(a.state, 86, 36).grid), /Add Custom Agent/)
+	assert.match(asText(frame(a.state, 86, 36).grid), /Add Custom Harness/)
 
 	// Type name -> Enter advances to Executable
 	for (const ch of 'Aider') a.key(ch, {name: ch.toLowerCase()})
@@ -184,7 +184,7 @@ test('In-pane picker hides beside-focused-pane text and renders animated themed 
 	const loadingState = {...s, choices: [], loadingOptions: true}
 	const f0 = asText(frame(loadingState, 86, 36, 0).grid)
 	const f1 = asText(frame(loadingState, 86, 36, 0.7).grid)
-	assert.match(f0, /Detecting local & Nemesis8 agents/)
+	assert.match(f0, /Detecting local & Nemesis8 harnesses/)
 	assert.match(f0, /━/)
 	assert.match(f0, /─/)
 	assert.notEqual(f0, f1, 'progress bar should animate across frames')

@@ -812,6 +812,74 @@ impl ToolRegistry {
                     .await
             }
             "terminal_status" => self.client.get(format!("{}/api/status", base)).send().await,
+            "change_directory" => {
+                let raw = input["path"].as_str().unwrap_or("").trim();
+                if raw.is_empty() {
+                    return serde_json::json!({ "ok": false, "error": "path is required" }).to_string();
+                }
+                let expanded = if raw == "~" {
+                    crate::fsnav::home_dir()
+                } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+                    crate::fsnav::home_dir().join(rest)
+                } else {
+                    std::path::PathBuf::from(raw)
+                };
+                if !expanded.is_dir() {
+                    return serde_json::json!({
+                        "ok": false,
+                        "error": format!("Directory does not exist: {}", expanded.display())
+                    })
+                    .to_string();
+                }
+                let canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+                let display = canonical.to_string_lossy().to_string();
+                // Strip Windows verbatim prefix `\\?\` for clean display/matching.
+                let display = display.strip_prefix(r"\\?\").unwrap_or(&display).to_string();
+                let _ = self
+                    .client
+                    .post(format!("{}/api/ghost/v2/workspaces", base))
+                    .json(&serde_json::json!({ "action": "touch", "path": display }))
+                    .send()
+                    .await;
+                let mut session_count = 0u64;
+                let mut active_count = 0u64;
+                let mut label = std::path::Path::new(&display)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&display)
+                    .to_string();
+                if let Ok(resp) = self
+                    .client
+                    .get(format!(
+                        "{}/api/ghost/v2/workspaces?current={}",
+                        base,
+                        urlencoding::encode(&display)
+                    ))
+                    .send()
+                    .await
+                {
+                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                        if let Some(cur) = json["workspaces"]
+                            .as_array()
+                            .and_then(|arr| arr.iter().find(|w| w["current"].as_bool() == Some(true)))
+                        {
+                            session_count = cur["session_count"].as_u64().unwrap_or(0);
+                            active_count = cur["active_count"].as_u64().unwrap_or(0);
+                            if let Some(l) = cur["label"].as_str() {
+                                label = l.to_string();
+                            }
+                        }
+                    }
+                }
+                return serde_json::json!({
+                    "ok": true,
+                    "workspace": display,
+                    "label": label,
+                    "session_count": session_count,
+                    "active_count": active_count,
+                })
+                .to_string();
+            }
             "terminal_screen" => {
                 let mut url = build_target_url("/api/screen");
                 let mut push_q = |k: &str, v: &str| {
@@ -2227,6 +2295,17 @@ fn builtin_tool_defs() -> Vec<ToolDef> {
             "name": "terminal_status",
             "description": "Get the current state of all windows, tabs, and panes.",
             "input_schema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "change_directory",
+            "description": "Switch the active working directory for this Hyperia Ghost session and update the Sessions picker card with that directory's saved local-agent sessions. Pass an absolute path or ~/... path.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Target directory path on the host (absolute or ~/...)" }
+                },
+                "required": ["path"]
+            }
         },
         {
             "name": "terminal_screen",

@@ -1,8 +1,8 @@
 // Shared pure TUI controller for both Node (`hyperia tui`) and Electron xterm.js picker panes.
 // Zero Node-only imports so it runs identically in Node 22+ and Electron's renderer.
 
-const modes = ['web', 'shell', 'agent', 'restore', 'chat', 'update']
-const shortcuts = {w: 'web', s: 'shell', a: 'agent', r: 'restore', u: 'update', d: 'dashboard', c: 'configure'}
+const modes = ['web', 'shell', 'agent', 'sessions', 'restore', 'chat', 'update']
+const shortcuts = {w: 'web', s: 'shell', h: 'agent', a: 'agent', o: 'sessions', r: 'restore', u: 'update', d: 'dashboard', c: 'configure'}
 const initial = {web: '', shell: 'PowerShell 7', agent: 'Claude Code', restore: '', chat: '', pick: ''}
 const warning = 'Hyperia Ghost · tools can act without confirmation'
 const example = 'What’s blocking Antigravity?'
@@ -113,7 +113,7 @@ async function *events(body) {
 // args (like secret/token/value/content) or raw tool output into the transcript.
 function safeToolTarget(input) {
 	if (!input || typeof input !== 'object') return ''
-	for (const key of ['pane', 'pane_id', 'door', 'profile', 'to_label', 'title']) {
+	for (const key of ['pane', 'pane_id', 'door', 'profile', 'to_label', 'title', 'path']) {
 		const v = input[key]
 		if (typeof v === 'string' && v.trim()) return single(v.trim()).slice(0, 48)
 	}
@@ -144,7 +144,7 @@ export function controller({
 } = {}) {
 	const state = {
 		mode: 'pick',
-		selected: 4,
+		selected: 5,
 		input: '',
 		cursor: 0,
 		history: [],
@@ -194,14 +194,16 @@ export function controller({
 			hertzSsh: '',
 			services: null
 		},
-		// Workspace-mapped durable Sessions browser state (/sessions or Sessions ▾ row)
+		// Workspace-mapped durable Sessions browser state (Sessions card / /sessions / /cd)
 		session: {
 			id: '',
 			workspace: '',
 			workspaceLabel: '',
+			count: 0,
+			activeCount: 0,
 			generation: 0,
 			lastSeq: 0,
-			returnMode: 'agent',
+			returnMode: 'pick',
 			loading: false,
 			workspaces: [],
 			sessions: [],
@@ -312,6 +314,79 @@ export function controller({
 		}
 		return status
 	}
+	async function refreshDirectorySummary(pathOverride = '') {
+		const target = String(pathOverride || state.session.workspace || currentWs() || '').trim()
+		if (target) {
+			state.session.workspace = target
+			state.session.workspaceLabel = folderLabel(target)
+		}
+		if (!live) {
+			const count = (state.session.sessions || []).length
+			state.session.count = count
+			state.session.activeCount = (state.session.sessions || []).filter(s => s.active_turn_id).length
+			onChange()
+			return
+		}
+		try {
+			const wsRes = await (await fetchGhost('v2/workspaces?current=' + encodeURIComponent(target), {signal: timeout(3000)})).json()
+			const workspaces = Array.isArray(wsRes?.workspaces) ? wsRes.workspaces : []
+			state.session.workspaces = workspaces
+			const cur = workspaces.find(w => w.current) || workspaces[0] || null
+			state.session.count = cur ? Number(cur.session_count || 0) : 0
+			state.session.activeCount = cur ? Number(cur.active_count || 0) : 0
+			if (cur?.display_path) {
+				state.session.workspace = cur.display_path
+				state.session.workspaceLabel = cur.label || folderLabel(cur.display_path)
+			}
+			onChange()
+		} catch { /* ignore when sidecar offline */ }
+	}
+
+	async function switchDirectory(rawPath) {
+		const cleanPath = String(rawPath || '').trim()
+		if (!cleanPath) return false
+		state.session.workspace = cleanPath
+		state.session.workspaceLabel = folderLabel(cleanPath)
+		if (live) {
+			try {
+				await post('v2/workspaces', {action: 'touch', path: cleanPath})
+				await refreshDirectorySummary(cleanPath)
+				const activeWs = state.session.workspaces.find(w => w.current)
+				if (activeWs?.id) {
+					const sRes = await (await fetchGhost('v2/sessions?workspace_id=' + encodeURIComponent(activeWs.id), {signal: timeout(3500)})).json()
+					state.session.sessions = Array.isArray(sRes?.sessions) ? sRes.sessions : []
+					state.session.count = state.session.sessions.length
+				} else {
+					state.session.sessions = []
+					state.session.count = 0
+				}
+			} catch (err) {
+				state.notice = single(err?.message || 'Could not switch directory.')
+				onChange()
+				return false
+			}
+		} else {
+			const existing = (state.session.workspaces || []).find(w => w.display_path === cleanPath || w.label === cleanPath)
+			if (!existing) {
+				state.session.workspaces = [
+					{id: 'ws_' + Date.now().toString(36), label: folderLabel(cleanPath), display_path: cleanPath, pinned: false, current: true, session_count: 0, active_count: 0},
+					...(state.session.workspaces || []).map(w => ({...w, current: false}))
+				]
+				state.session.sessions = []
+				state.session.count = 0
+			} else {
+				state.session.workspaces = state.session.workspaces.map(w => ({...w, current: w.id === existing.id}))
+				state.session.count = Number(existing.session_count || 0)
+			}
+		}
+		state.session.view = 'sessions'
+		state.session.index = 0
+		set('')
+		state.notice = `Directory: ${state.session.workspaceLabel} (${state.session.count} saved)`
+		onChange()
+		return true
+	}
+
 	async function attachSession(targetSid, hydrateHistory = true) {
 		if (!live || !targetSid) return null
 		try {
@@ -342,6 +417,7 @@ export function controller({
 			if (data.running && !active) {
 				void resumeStream(sid, state.session.lastSeq)
 			}
+			void refreshDirectorySummary(state.session.workspace)
 			onChange()
 			return data
 		} catch {
@@ -432,6 +508,8 @@ export function controller({
 			const sRes = await (await fetchGhost('v2/sessions' + wsQuery, {signal: timeout(3500)})).json()
 			if (id !== generation || state.mode !== 'sessions') return
 			state.session.sessions = Array.isArray(sRes?.sessions) ? sRes.sessions : []
+			state.session.count = state.session.sessions.length
+			state.session.activeCount = state.session.sessions.filter(s => s.active_turn_id).length
 			state.session.index = 0
 			state.notice = 'Enter open · N new session · Tab directories · P pin · F forget · Esc back'
 		} catch (err) {
@@ -489,19 +567,7 @@ export function controller({
 
 	async function selectWorkspaceInSessions(ws) {
 		if (!ws?.display_path) return
-		state.session.workspace = ws.display_path
-		state.session.workspaceLabel = ws.label || folderLabel(ws.display_path)
-		state.session.view = 'sessions'
-		state.session.index = 0
-		set('')
-		if (live) {
-			try {
-				const sRes = await (await fetchGhost('v2/sessions?workspace_id=' + encodeURIComponent(ws.id), {signal: timeout(3500)})).json()
-				state.session.sessions = Array.isArray(sRes?.sessions) ? sRes.sessions : []
-			} catch { /* keep list */ }
-		}
-		state.notice = 'Directory context: ' + state.session.workspaceLabel + ' · Enter resume · N new'
-		onChange()
+		await switchDirectory(ws.display_path)
 	}
 
 	async function mutateSelectedWorkspace(action) {
@@ -1178,12 +1244,29 @@ export function controller({
 			void openSessions('chat')
 			return true
 		}
+		if (cmd === '/cd' || cmd === '/dir') {
+			const dirArg = rest.join(' ').trim()
+			if (!dirArg) {
+				void openSessions('chat').then(() => {
+					state.session.view = 'workspaces'
+					onChange()
+				})
+				return true
+			}
+			void switchDirectory(dirArg).then(ok => {
+				if (ok) {
+					record('info', `Switched directory to ${state.session.workspaceLabel} (${state.session.count} saved ${state.session.count === 1 ? 'session' : 'sessions'}).`)
+					onChange()
+				}
+			})
+			return true
+		}
 		if (cmd === '/update' || cmd === '/updates') {
 			void choose('update', '')
 			return true
 		}
 		if (cmd === '/help') {
-			record('info', 'Slash commands: /sessions (workspace sessions & directories) · /provider (provider, model & API key) · /config · /hertz · /services · /update')
+			record('info', 'Slash commands: /sessions (workspace sessions) · /cd <dir> (switch directory) · /provider · /config · /hertz · /services · /update')
 			onChange()
 			return true
 		}
@@ -1269,7 +1352,7 @@ export function controller({
 		signal.throwIfAborted()
 		state.notice = 'Esc stop'
 		job.sent = true
-		const ws = typeof getWorkspace === 'function' ? String(getWorkspace() || '').trim() : ''
+		const ws = state.session.workspace || currentWs()
 		const chatBody = ws ? {message, session_id: sid, workspace: ws} : {message, session_id: sid}
 		const response = await post('chat', chatBody, signal)
 		if (!response.headers.get('content-type')?.includes('text/event-stream')) throw new PublicError('Expected a Ghost event stream.')
@@ -1308,6 +1391,18 @@ export function controller({
 				record('tool', single(ev.name).slice(0, 120))
 				break
 			case 'tool_result': {
+				// Sync active directory immediately when Ghost calls `change_directory`.
+				if (ev.name === 'change_directory' && typeof ev.output === 'string') {
+					try {
+						const parsed = JSON.parse(ev.output)
+						if (parsed?.ok && typeof parsed.workspace === 'string' && parsed.workspace.trim()) {
+							state.session.workspace = parsed.workspace.trim()
+							state.session.workspaceLabel = single(parsed.label || folderLabel(parsed.workspace))
+							if (typeof parsed.session_count === 'number') state.session.count = parsed.session_count
+							if (typeof parsed.active_count === 'number') state.session.activeCount = parsed.active_count
+						}
+					} catch { /* ignore non-JSON tool output */ }
+				}
 				// Enrich the matching tool line only with an allowlisted public target
 				// (pane/door/profile/url origin); never echo arbitrary inputs or raw output.
 				const target = safeToolTarget(ev.input)
@@ -1704,7 +1799,7 @@ export function controller({
 		if (mode === 'update') {
 			if (live) {
 				switchTo('chat')
-				state.selected = 5
+				state.selected = 6
 				return send('Check my installed Hyperia version against https://deepbluedynamics.com/api/hyperia/version and tell me if a newer version is available.')
 			}
 			return choose('update', '')
@@ -1976,10 +2071,14 @@ export function controller({
 			}
 			if (enter) {
 				const item = rows[state.session.index]
+				if (state.session.view === 'workspaces') {
+					const typedPath = state.input.trim()
+					if (!item && typedPath) return switchDirectory(typedPath)
+					if (item) return selectWorkspaceInSessions(item)
+					return
+				}
 				if (!item) return createNewSession()
-				return state.session.view === 'workspaces'
-					? selectWorkspaceInSessions(item)
-					: resumeSelectedSession(item)
+				return resumeSelectedSession(item)
 			}
 			if (!state.input && text.toLowerCase() === 'n') return createNewSession()
 			if (!state.input && text.toLowerCase() === 'p') return mutateSelectedWorkspace('pin')
@@ -2044,9 +2143,6 @@ export function controller({
 			else if (enter || shortcut) return activate(shortcut || modes[state.selected])
 			else if (text) { switchTo('chat'); edit(text) }
 			return
-		}
-		if (state.mode === 'agent' && ctrl && name === 'o') {
-			return openSessions('agent')
 		}
 		if ((state.mode === 'shell' || state.mode === 'agent') && ctrl && name === 'e') {
 			return openEditSelectedProfile()

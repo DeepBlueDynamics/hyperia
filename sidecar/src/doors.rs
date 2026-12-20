@@ -64,6 +64,7 @@ pub const GHOST_CORE: &[&str] = &[
     "terminal_status",
     "terminal_run",
     "terminal_screen",
+    "change_directory",
     "file_read",
     "file_write",
     "watercooler",
@@ -743,7 +744,7 @@ mod tests {
         // Messaging (shared) and sticky_runs (MCP-only) extend the original 8 Ghost / 11 MCP doors.
         assert_eq!(doors_for(Surface::Ghost).count(), 9, "ghost door count");
         assert_eq!(doors_for(Surface::Mcp).count(), 13, "mcp door count");
-        assert_eq!(GHOST_CORE.len(), 11, "ghost core count");
+        assert_eq!(GHOST_CORE.len(), 12, "ghost core count");
         assert_eq!(MCP_CORE.len(), 14, "mcp core count");
     }
 

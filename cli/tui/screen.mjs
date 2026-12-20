@@ -13,8 +13,8 @@ const CFG_PROVS = [
 ]
 const {floor, round, min, max, sin, cos} = Math
 const clampIdx = (i, n) => max(0, min(n - 1, i))
-const icons = ['◎', '›_', '✳', '▤'], titles = ['New Webpane', 'New Shell', 'New Agent', 'Saved Tabs']
-const actions = ['web', 'shell', 'agent', 'restore', 'chat', 'update']
+const icons = ['◎', '›_', '✳', '◈', '▤'], titles = ['New Webpane', 'New Shell', 'Harness', 'Sessions', 'Saved Tabs']
+const actions = ['web', 'shell', 'agent', 'sessions', 'restore', 'chat', 'update']
 const PROVIDER_LABELS = {
 	anthropic: 'Anthropic',
 	openai: 'OpenAI',
@@ -153,7 +153,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 	const picker = s.mode === 'pick', chat = s.mode === 'chat'
 	const cfgMode = s.mode === 'config' || s.mode === 'provider' || s.mode === 'hertz' || s.mode === 'services' || s.mode === 'add_profile' || s.mode === 'sessions'
 	const edit = !chat && !picker && !cfgMode
-	const selected = s.selected ?? 4
+	const selected = s.selected ?? 5
 	const large = h >= 27 && w >= 41
 	const shelf = h >= 16 ? 6 : h >= 11 ? 4 : 3
 	const base = h - shelf
@@ -256,25 +256,36 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		const hasSpace = w >= 46
 		const labelWidth = hasSpace ? 14 : 0
 		const fieldStart = start + labelWidth
-		const names = ['URL or history', s.shell || (s.live ? 'Choose shell…' : 'PowerShell 7'), s.agent || (s.live ? 'Choose agent…' : 'Claude Code'), s.restore || (s.live ? 'Restore in new windows' : 'chonk.cpp')]
+		const sessFolder = s.session?.workspaceLabel || 'current folder'
+		const sessCount = Number(s.session?.count || 0)
+		const sessActive = Number(s.session?.activeCount || 0)
+		const sessSummary = `${sessFolder} · ${sessCount} ${sessCount === 1 ? 'saved session' : 'saved sessions'}${sessActive > 0 ? ` · ${sessActive} live` : ''}`
+		const names = [
+			'URL or history',
+			s.shell || (s.live ? 'Choose shell…' : 'PowerShell 7'),
+			s.agent || (s.live ? 'Choose harness…' : 'Claude Code'),
+			sessSummary,
+			s.restore || (s.live ? 'Restore in new windows' : 'chonk.cpp')
+		]
 		if (w > 57) names[0] = 'Browse history or type a URL'
 		if (s.live && !s.restoreTitle) names[0] = 'Enter URL or browse recent'
-		for (let j = 0; j < 4; j++) {
-			const active = selected === j, key = 'WSAR'[j]
-			const title = j === 3 && s.live && !s.restoreTitle ? 'Workspaces' : (j === 3 && s.restoreTitle ? s.restoreTitle : titles[j])
-			const fg = [C.blue, C.mint, C.gold, C.purple][j]
+		const cardStep = large && h >= 29 ? 2 : 1
+		for (let j = 0; j < 5; j++) {
+			const active = selected === j, key = 'WSHOR'[j]
+			const title = j === 4 && s.live && !s.restoreTitle ? 'Workspaces' : (j === 4 && s.restoreTitle ? s.restoreTitle : titles[j])
+			const fg = [C.blue, C.mint, C.gold, C.mint, C.purple][j]
 			const x = fieldStart, end = start + bodyWidth, bg = active ? '12332f' : C.field
 			if (hasSpace) put(start, y, title, active ? C.mint : C.dim)
 			put(x, y, ' '.repeat(end - x), C.ink, bg)
 			put(x + 1, y, icons[j], fg, bg, true)
-			const value = hasSpace ? names[j] : (w >= 34 && j === 1 ? 'Shell · ' + names[j] : w >= 34 && j === 2 ? 'Agent · ' + names[j] : title)
+			const value = hasSpace ? names[j] : (w >= 34 && j === 1 ? 'Shell · ' + names[j] : w >= 34 && j === 2 ? 'Harness · ' + names[j] : w >= 34 && j === 3 ? 'Sessions · ' + sessFolder : title)
 			put(x + 4, y, clip(value, end - x - 9), j === 0 && !active ? C.dim : C.ink, bg)
 			put(end - 4, y, '[' + key + ']', active ? C.mint : C.blue, bg)
 			if (active) put(x, y, '▎', C.mint, bg)
 			link(start, y, bodyWidth, actions[j])
-			y += large ? 2 : 1
+			y += cardStep
 		}
-		if (large) y++
+		if (large && y + 3 < base) y++
 		const links = bodyWidth >= 51 ? [['D', 'Dashboard', 'dashboard'], ['C', 'Configure', 'configure'], ['U', 'Check for updates', 'update']] :
 			bodyWidth >= 35 ? [['D', 'Home', 'dashboard'], ['C', 'Config', 'configure'], ['U', 'Updates', 'update']] :
 				[['U', 'Check updates', 'update']]
@@ -282,7 +293,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		let gap = max(1, min(4, floor((bodyWidth - len) / 2)))
 		let x = floor((w - len - (links.length - 1) * gap) / 2)
 		for (const [key, l, id] of links) {
-			tip(x, y, key, l, selected === 5 && id === 'update')
+			tip(x, y, key, l, selected === 6 && id === 'update')
 			link(x, y, l.length + 4, id)
 			x += l.length + 4 + gap
 		}
@@ -294,18 +305,9 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			if (y === 0) y = 1
 		}
 		const i = actions.indexOf(s.mode)
-		const title = ['Open webpane', 'Shell profile', 'Agent profile', s.live && !s.restoreTitle ? 'Restore in new windows' : 'Saved Tabs'][i]
+		const title = ['Open webpane', 'Shell profile', 'Harness profile', 'Sessions', s.live && !s.restoreTitle ? 'Restore in new windows' : 'Saved Tabs'][i]
 		putCol(y++, title, C.mint, undefined, true)
 		if (large && y < base - 3) y++
-		if (!working && s.mode === 'agent' && y < base - 2) {
-			const wsLbl = s.session?.workspaceLabel || 'current folder'
-			const sessTxt = clip(`Sessions ▾  ${wsLbl}`, max(8, bodyWidth - 10))
-			put(start, y, ' '.repeat(bodyWidth), C.ink, C.field)
-			put(start + 1, y, sessTxt, C.mint, C.field)
-			if (bodyWidth >= 24) put(start + bodyWidth - 9, y, '[Ctrl+O]', C.blue, C.field)
-			link(start, y, bodyWidth, 'sessions')
-			y++
-		}
 		if (!working && y < base - 1) {
 			const fieldLbl = s.mode === 'web' ? 'URL' : s.mode === 'restore' ? 'Name' : 'Profile'
 			const fieldPh = s.mode === 'web' ? 'https://' : s.mode === 'restore' ? 'Workspace name' : 'Pick below or type name'
@@ -334,7 +336,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		if (working) {
 			y = putLoader(y, s.busyLabel || 'Opening…')
 		} else if (s.loadingOptions && !options.length) {
-			const loadLbl = s.mode === 'agent' ? 'Detecting local & Nemesis8 agents…'
+			const loadLbl = s.mode === 'agent' ? 'Detecting local & Nemesis8 harnesses…'
 				: s.mode === 'shell' ? 'Loading shell profiles…'
 					: s.mode === 'restore' ? 'Loading saved tabs…'
 						: 'Loading…'
@@ -661,8 +663,8 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			const f = ap.fields || {}
 			const activeIdx = ap.fieldIndex ?? 0
 			const heading = isEdit
-				? (isShell ? 'Edit Shell Profile' : 'Edit Agent Profile')
-				: (isShell ? 'Add Custom Shell' : 'Add Custom Agent')
+				? (isShell ? 'Edit Shell Profile' : 'Edit Harness Profile')
+				: (isShell ? 'Add Custom Shell' : 'Add Custom Harness')
 			putCol(y++, heading, C.mint, undefined, true)
 			if (large && y < base - 2) y++
 			const rowsData = isShell ? [
@@ -721,15 +723,19 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			const sess = s.session || {}
 			const view = sess.view === 'workspaces' ? 'workspaces' : 'sessions'
 			const wsLbl = sess.workspaceLabel || 'current folder'
-			putCol(y++, view === 'workspaces' ? 'Directories' : `Sessions · ${wsLbl}`, C.mint, undefined, true)
+			const sessCount = Number(sess.count ?? (sess.sessions || []).length)
+			putCol(y++, view === 'workspaces' ? 'Switch Directory' : `Sessions · ${wsLbl} (${sessCount} saved)`, C.mint, undefined, true)
+			if (sess.workspace && y < base - 3) {
+				putCol(y++, clip(sess.workspace, bodyWidth), C.dim)
+			}
 			if (large && y < base - 3) y++
 			if (y < base - 1) {
-				y = putInlineInput(y, 'Filter', s.input || '', view === 'workspaces' ? 'Filter directories…' : 'Filter sessions…', true)
+				y = putInlineInput(y, view === 'workspaces' ? 'Dir' : 'Filter', s.input || '', view === 'workspaces' ? 'Filter or type directory path + Enter' : 'Filter sessions…', true)
 				if (y < base - 2) y++
 			}
 			if (y < base - 1) {
 				const acts = [
-					{lbl: view === 'workspaces' ? '[Tab] Sessions' : '[Tab] Directories', col: C.blue, id: 'sessions:toggle'},
+					{lbl: view === 'workspaces' ? '[Tab] Sessions' : '[Tab] Switch Dir', col: C.blue, id: 'sessions:toggle'},
 					{lbl: '[N] New session', col: C.mint, id: 'sessions:new'},
 					{lbl: '[P] Pin', col: C.dim, id: 'ws_pin'},
 					{lbl: '[F] Forget', col: C.dim, id: 'ws_forget'}
@@ -846,8 +852,8 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 	const avail = w - 2 * inset - 2 - prompt.length - (prompt ? 1 : 0)
 	put(inset, inputY, '❯', chat || picker ? C.mint : C.low, undefined, chat || picker)
 	if (picker) link(inset, inputY, w - inset * 2, 'chat')
-	if (prompt) right(inputY, prompt, selected === 4 ? C.mint : C.blue)
-	const focus = (chat || (picker && selected === 4)) && !working
+	if (prompt) right(inputY, prompt, selected === 5 ? C.mint : C.blue)
+	const focus = (chat || (picker && selected === 5)) && !working
 	const input = chat ? safe(s.input || '') : ''
 	const idx = cells(input.slice(0, s.cursor ?? input.length)).length
 	const offset = max(0, idx - avail + 1)
