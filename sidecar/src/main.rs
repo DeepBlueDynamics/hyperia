@@ -3073,6 +3073,31 @@ async fn post_perm_check(State(state): State<AppState>, body: String) -> (Status
     (StatusCode::OK, serde_json::json!({"allowed": allowed}).to_string())
 }
 
+/// POST /api/perms/enforce-cap — enforce a host capability consent gate
+/// (`host_file_read`, `host_file_write`, `host_docker`, `host_exec`) for an
+/// authenticated caller (such as built-in Ghost). Raises a Hyperia AgentToast
+/// when consent is required, waits briefly for Allow/Deny, and fails closed.
+async fn post_perm_enforce_cap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> (StatusCode, String) {
+    let p = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+    let cap = p["cap"].as_str().unwrap_or("").trim();
+    if !matches!(cap, "host_file_read" | "host_file_write" | "host_docker" | "host_exec") {
+        return (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"ok": false, "error": "Unsupported capability name"}).to_string(),
+        );
+    }
+    let purpose = p["purpose"].as_str().unwrap_or("").trim();
+    let purpose = if purpose.len() > 240 { &purpose[..240] } else { purpose };
+    match enforce_capability_with_purpose(&state, &headers, cap, purpose).await {
+        Ok(()) => (StatusCode::OK, serde_json::json!({"ok": true, "allowed": true}).to_string()),
+        Err((status, msg)) => (status, msg),
+    }
+}
+
 /// POST /api/styles/apply — apply a named style's overrides to ONE pane's
 /// appearance, live. Drive-gated like every pane write (own pane free; another
 /// pane raises the human's consent prompt). name "" / "default" / "none"
@@ -5470,6 +5495,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/pane/bind-agent", axum::routing::post(messaging::bind))
         .route("/api/msg/search", axum::routing::get(messaging::search))
         .route("/api/perms/check", axum::routing::post(post_perm_check))
+        .route("/api/perms/enforce-cap", axum::routing::post(post_perm_enforce_cap))
         .route("/api/perms/token", axum::routing::get(get_perm_token))
         .route("/api/perms/enforce", axum::routing::post(post_perm_enforce))
         .route("/api/identity/agent", axum::routing::post(post_identity_agent))

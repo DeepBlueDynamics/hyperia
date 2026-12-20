@@ -699,8 +699,17 @@ After cleanup, reply to the human and end the turn."
                     let _ = tx.send(GhostEvent::ThinkingStart { id }).await;
                 }
                 ProviderEvent::ThinkingDelta { id, text } => {
-                    text_parts.push(text.clone());
-                    let _ = tx.send(GhostEvent::ThinkingDelta { id, text }).await;
+                    let clean_delta = if text_parts.last().is_some_and(|s| s == "[Thinking: ") {
+                        let mut s = text.as_str();
+                        while let Some(rest) = s.trim_start().strip_prefix("[Thinking:") {
+                            s = rest.trim_start();
+                        }
+                        s.to_string()
+                    } else {
+                        text
+                    };
+                    text_parts.push(clean_delta.clone());
+                    let _ = tx.send(GhostEvent::ThinkingDelta { id, text: clean_delta }).await;
                 }
                 ProviderEvent::ThinkingEnd { id } => {
                     text_parts.push("]\n\n".to_string());
@@ -1194,7 +1203,10 @@ After cleanup, reply to the human and end the turn."
                 "content": full_text,
             }));
         }
-
+        if full_text.trim().is_empty() && turns > 1 && !stop_requested.load(Ordering::Relaxed) {
+            let note = "Finished the last tool step without a final reply — send \"continue\" to keep going.";
+            let _ = tx.send(GhostEvent::TextDelta { text: note.to_string() }).await;
+        }
         // Remember the exchange in Ferricula — both as semantic memory and as chat history
         let summary = format!("User: {}\nAssistant: {}", user_message, crate::util::safe_prefix(&full_text, 500));
         ferricula.remember(&summary, "ghost").await;

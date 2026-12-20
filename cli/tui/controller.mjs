@@ -4,7 +4,7 @@
 const modes = ['web', 'shell', 'agent', 'sessions', 'restore', 'chat', 'update']
 const shortcuts = {w: 'web', s: 'shell', h: 'agent', a: 'agent', o: 'sessions', r: 'restore', u: 'update', d: 'dashboard', c: 'configure'}
 const initial = {web: '', shell: 'PowerShell 7', agent: 'Claude Code', restore: '', chat: '', pick: ''}
-const warning = 'Hyperia Ghost · tools can act without confirmation'
+const warning = 'Hyperia Ghost · host file, Docker & exec tools require approval'
 const example = 'What’s blocking Antigravity?'
 const segmenter = new Intl.Segmenter(undefined, {granularity: 'grapheme'})
 
@@ -248,11 +248,12 @@ export function controller({
 		return row
 	}
 	function appendThinking(chunk, bracketed = false) {
-		const txt = clean(chunk)
+		let txt = clean(chunk)
 		let last = state.history.at(-1)
 		if (last?.kind !== 'thinking' || !last.streaming) {
 			last = record('thinking', '', {id: 't' + (++entrySeq), expanded: false, streaming: true, bracketed})
 		}
+		if (!last.text) txt = txt.replace(/^(?:\s*\[Thinking:\s*)+/i, '')
 		if (txt) last.text = (last.text + txt).slice(-32000)
 		return last
 	}
@@ -283,7 +284,7 @@ export function controller({
 		if (last?.kind !== 'assistant') {
 			const trimmedStart = txt.replace(/^\s+/, '')
 			if (trimmedStart.startsWith('[Thinking:')) {
-				const afterTag = trimmedStart.slice('[Thinking:'.length).replace(/^ /, '')
+				const afterTag = trimmedStart.replace(/^(?:\[Thinking:\s*)+/i, '')
 				const closeIdx = afterTag.indexOf(']')
 				if (closeIdx < 0) {
 					appendThinking(afterTag, true)
@@ -299,8 +300,8 @@ export function controller({
 		}
 		last.text = (last.text + txt).slice(-64000)
 		// Handle `[Thinking:` that arrived split across the first few tokens of an assistant row
-		if (last.kind === 'assistant' && /^\s*\[Thinking:/.test(last.text)) {
-			const raw = last.text.replace(/^\s*\[Thinking:\s*/, '')
+		if (last.kind === 'assistant' && /^\s*\[Thinking:/i.test(last.text)) {
+			const raw = last.text.replace(/^(?:\s*\[Thinking:\s*)+/i, '')
 			const closeIdx = raw.indexOf(']')
 			if (closeIdx < 0) {
 				last.id = last.id || ('t' + (++entrySeq))
@@ -1402,6 +1403,11 @@ export function controller({
 			if (arg === 'all' || arg === 'full' || arg === 'on') toggleHistoryView(true)
 			else if (arg === 'cleared' || arg === 'normal' || arg === 'off') toggleHistoryView(false)
 			else toggleHistoryView()
+			return true
+		}
+		if (cmd === '!help' || cmd === '/help') {
+			record('info', 'Commands: !clear (clear screen, keep memory) · !history / F4 (toggle full history) · /sessions · /cd <dir> · /provider · /config · /hertz · /services · /update')
+			onChange()
 			return true
 		}
 		if (!trimmed.startsWith('/')) return false

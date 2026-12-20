@@ -235,7 +235,7 @@ impl ToolRegistry {
             "show_form" => return self.handle_show(input, "form").await,
             "doctor" => return run_doctor().await.to_string(),
             "model_catalog" => return model_catalog(input),
-            "docker_run" => return docker_run(input).await,
+            "docker_run" => return self.handle_docker_run(input).await,
             "help" => return help_text(),
             _ => {}
         }
@@ -245,6 +245,57 @@ impl ToolRegistry {
         } else {
             self.execute_dynamic(name, input).await
         }
+    }
+
+    /// Gate host-level tools (`host_file_read`, `host_file_write`, `host_docker`,
+    /// `host_exec`) through Hyperia's real capability consent broker (`POST /api/perms/enforce-cap`).
+    /// Fails closed on any non-200 response or network error.
+    async fn enforce_host_cap(&self, cap: &str, purpose: &str) -> Result<(), String> {
+        let base = format!("http://127.0.0.1:{}", self.http_port);
+        let body = serde_json::json!({ "cap": cap, "purpose": purpose });
+        let resp = match self
+            .client
+            .post(format!("{base}/api/perms/enforce-cap"))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return Err(format!("Permission check failed ({cap}): {e}")),
+        };
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if text.trim().is_empty() {
+                Err(format!("Permission required or denied ({cap}, HTTP {status})."))
+            } else {
+                Err(text)
+            }
+        }
+    }
+
+    async fn handle_docker_run(&self, input: &serde_json::Value) -> String {
+        let args: Vec<String> = input["args"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        if let Some(reason) = docker_args_extract_secrets(&args) {
+            return serde_json::json!({
+                "error": format!("Refused: docker command looks like secret/env extraction ({reason}). Ask the user with show_input(kind=\"password\") instead.")
+            })
+            .to_string();
+        }
+        let summary = if args.is_empty() {
+            "docker".to_string()
+        } else {
+            format!("docker {}", args.join(" "))
+        };
+        if let Err(msg) = self.enforce_host_cap("host_docker", &format!("Run: {summary}")).await {
+            return serde_json::json!({ "error": msg }).to_string();
+        }
+        docker_run(input).await
     }
 
     async fn handle_memory_recall(&self, input: &serde_json::Value) -> String {
@@ -527,6 +578,12 @@ impl ToolRegistry {
             }
         };
 
+        if let Err(msg) = self
+            .enforce_host_cap("host_exec", &format!("Run dynamic host tool '{name}'"))
+            .await
+        {
+            return msg;
+        }
         match &tool.invocation {
             DynamicInvocation::Script { path, interpreter } => {
                 // Pass args as JSON on stdin; read result from stdout
@@ -917,6 +974,17 @@ impl ToolRegistry {
             "file_read" => {
                 let path = input["path"].as_str().unwrap_or("");
                 let max_lines = input["max_lines"].as_u64().unwrap_or(200).min(1000) as usize;
+                if is_sensitive_secret_path(path) {
+                    return format!(
+                        "Refused: '{path}' looks like a secret/credential file. Do not read secrets from disk — ask the user with show_input(kind=\"password\") instead."
+                    );
+                }
+                if let Err(msg) = self
+                    .enforce_host_cap("host_file_read", &format!("Read host file: {path}"))
+                    .await
+                {
+                    return msg;
+                }
                 match std::fs::read_to_string(path) {
                     Ok(content) => {
                         let lines: Vec<&str> = content.lines().collect();
@@ -936,6 +1004,17 @@ impl ToolRegistry {
                 let path = input["path"].as_str().unwrap_or("");
                 let content = input["content"].as_str().unwrap_or("");
                 let append = input["append"].as_bool().unwrap_or(false);
+                if is_sensitive_secret_path(path) {
+                    return format!(
+                        "Refused: '{path}' looks like a secret/credential file. Do not write secret/credential files directly."
+                    );
+                }
+                if let Err(msg) = self
+                    .enforce_host_cap("host_file_write", &format!("Write host file: {path}"))
+                    .await
+                {
+                    return msg;
+                }
 
                 if let Some(parent) = std::path::Path::new(path).parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -2735,6 +2814,89 @@ async fn probe_ferricula() -> serde_json::Value {
 
 // -- docker_run -------------------------------------------------------------
 
+/// Returns true if `path` points at a known credential, key, or secret file
+/// that Ghost must NEVER read or overwrite directly (ask the human via
+/// `show_input(kind="password")` instead).
+pub(crate) fn is_sensitive_secret_path(path: &str) -> bool {
+    let norm = path.trim().replace('\\', "/").to_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    let file = parts.last().copied().unwrap_or("");
+
+    // Safe sample/example env files are allowed.
+    if file == ".env.example" || file == ".env.sample" || file == ".env.template" {
+        return false;
+    }
+
+    // Sensitive filenames / extensions anywhere on disk.
+    if file == ".env"
+        || file.starts_with(".env.")
+        || file == ".netrc"
+        || file == ".npmrc"
+        || file == ".pypirc"
+        || file == "operator_token"
+        || file == "credentials"
+        || file == "credentials.json"
+        || file == "secrets.json"
+        || file == "id_rsa"
+        || file == "id_ed25519"
+        || file == "id_ecdsa"
+        || file == "id_dsa"
+        || file.ends_with(".pem")
+        || file.ends_with(".key")
+        || file.ends_with(".p12")
+        || file.ends_with(".pfx")
+    {
+        return true;
+    }
+
+    // Sensitive directories anywhere in the path.
+    for (i, seg) in parts.iter().enumerate() {
+        if matches!(*seg, ".ssh" | ".aws" | ".gnupg" | ".kube") {
+            return true;
+        }
+        if *seg == "secrets" && i > 0 && parts[i - 1] == "run" {
+            return true;
+        }
+        if *seg == ".docker" && file == "config.json" {
+            return true;
+        }
+        if *seg == ".hyperia"
+            && parts.get(i + 1).is_some_and(|next| matches!(*next, "tokens" | "identity" | "identities.json"))
+        {
+            return true;
+        }
+        if *seg == ".config"
+            && (file.contains("token") || file.contains("secret") || file.contains("credential"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reject `docker` arguments that attempt to dump container environment
+/// variables or mounted secrets without explicit human input.
+pub(crate) fn docker_args_extract_secrets(args: &[String]) -> Option<&'static str> {
+    if args.is_empty() {
+        return None;
+    }
+    let sub = args[0].to_lowercase();
+    if sub == "secret" {
+        return Some("docker secret");
+    }
+    let joined = args.join(" ").to_lowercase();
+    if joined.contains(".config.env") || joined.contains("{{.config.env") || joined.contains("json .config.env") {
+        return Some("container environment inspection");
+    }
+    if joined.contains("/run/secrets") || joined.contains("operator_token") {
+        return Some("container secret path");
+    }
+    None
+}
+
 // First-positional subcommands the settings agent is allowed to invoke.
 // Anything outside this list is rejected. Notable exclusions:
 //   - exec  (would let the agent run arbitrary commands inside a container)
@@ -2831,6 +2993,11 @@ async fn docker_run(input: &serde_json::Value) -> String {
         }
     }
 
+    if let Some(reason) = docker_args_extract_secrets(&args) {
+        return error_json(&format!(
+            "Refused: docker command looks like secret/env extraction ({reason}). Ask the user with show_input(kind=\"password\") instead."
+        ));
+    }
     // Run with timeout.
     let display_cmd = format!("docker {}", args.join(" "));
     let cmd = tokio::process::Command::new("docker")
@@ -3166,5 +3333,29 @@ mod doors_tests {
         let legacy = r.handle_tool_search(&input, None);
         assert!(!legacy.contains("[door:"), "legacy output must not add hints");
         assert!(!legacy.contains("open_tools(door"), "legacy output must not add trailer");
+    }
+
+    #[test]
+    fn sensitive_secret_paths_are_blocked_while_source_files_pass() {
+        assert!(is_sensitive_secret_path(r"C:\Users\kordl\.config\ferricula\operator_token"));
+        assert!(is_sensitive_secret_path("/home/user/.ssh/id_ed25519"));
+        assert!(is_sensitive_secret_path("/home/user/.aws/credentials"));
+        assert!(is_sensitive_secret_path("/workspace/hyperia/.env"));
+        assert!(is_sensitive_secret_path("/workspace/hyperia/.env.local"));
+        assert!(is_sensitive_secret_path("/run/secrets/api_token"));
+        assert!(is_sensitive_secret_path(r"C:\Users\kordl\.hyperia\tokens\agent"));
+        assert!(!is_sensitive_secret_path("/workspace/hyperia/.env.example"));
+        assert!(!is_sensitive_secret_path("/workspace/hyperia/sidecar/src/main.rs"));
+        assert!(!is_sensitive_secret_path(r"C:\Users\kordl\Code\DeepBlueDynamics\ferricula-alpha\crates\api.rs"));
+    }
+
+    #[test]
+    fn docker_secret_extraction_args_are_blocked() {
+        let env_inspect = vec!["inspect".into(), "-f".into(), "{{.Config.Env}}".into(), "ferricula-steve".into()];
+        assert!(docker_args_extract_secrets(&env_inspect).is_some());
+        let secret_mount = vec!["inspect".into(), "ferricula-steve".into(), "/run/secrets".into()];
+        assert!(docker_args_extract_secrets(&secret_mount).is_some());
+        let ps_ok = vec!["ps".into(), "--format".into(), "{{.Names}}|{{.Image}}".into()];
+        assert!(docker_args_extract_secrets(&ps_ok).is_none());
     }
 }
