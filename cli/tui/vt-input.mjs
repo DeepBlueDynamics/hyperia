@@ -16,6 +16,7 @@ const CSI_MAP = {
 	'6~': 'pagedown',
 	'12~': 'f2',
 	'13~': 'f3',
+	'14~': 'f4',
 	'200~': 'paste-start',
 	'201~': 'paste-end'
 }
@@ -28,7 +29,8 @@ const SS3_MAP = {
 	H: 'home',
 	F: 'end',
 	Q: 'f2',
-	R: 'f3'
+	R: 'f3',
+	S: 'f4'
 }
 
 const MAX_PENDING = 256

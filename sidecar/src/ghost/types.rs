@@ -34,7 +34,12 @@ pub enum GhostEvent {
         height: u32,
     },
     #[serde(rename = "watercooler")]
-    Watercooler { summary: String, tool_calls: usize },
+    Watercooler {
+        summary: String,
+        tool_calls: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     #[serde(rename = "retrying")]
     Retrying { attempt: u32, wait_secs: u64 },
     #[serde(rename = "done")]

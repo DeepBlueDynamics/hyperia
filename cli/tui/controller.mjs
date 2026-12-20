@@ -160,6 +160,7 @@ export function controller({
 		inPane: false,
 		waiting: false,
 		widget: null,
+		showAllHistory: false,
 		notice: live ? warning : '',
 		motion,
 		menuAlign: 'left',
@@ -238,11 +239,155 @@ export function controller({
 	state.session.workspace = currentWs()
 	state.session.workspaceLabel = folderLabel(state.session.workspace)
 	let past = [], recall = 0, draft = '', savedChat = '', active = null, widget = null, paste = false, probe = 0
-	let generation = 0, readyNotice = live ? warning : ''
+	let generation = 0, readyNotice = live ? warning : '', entrySeq = 0, watercoolerNotice = ''
 
-	function record(kind, text) {
-		state.history.push({kind, text: clean(text)})
-		if (state.history.length > 160) state.history.splice(0, state.history.length - 160)
+	function record(kind, text, extra = null) {
+		const row = extra ? {kind, text: clean(text), ...extra} : {kind, text: clean(text)}
+		state.history.push(row)
+		if (state.history.length > 400) state.history.splice(0, state.history.length - 400)
+		return row
+	}
+	function appendThinking(chunk, bracketed = false) {
+		const txt = clean(chunk)
+		let last = state.history.at(-1)
+		if (last?.kind !== 'thinking' || !last.streaming) {
+			last = record('thinking', '', {id: 't' + (++entrySeq), expanded: false, streaming: true, bracketed})
+		}
+		if (txt) last.text = (last.text + txt).slice(-32000)
+		return last
+	}
+	function endThinking() {
+		const last = state.history.at(-1)
+		if (last?.kind === 'thinking') last.streaming = false
+	}
+	function appendAssistantChunk(chunk) {
+		const txt = clean(chunk)
+		if (!txt) return
+		let last = state.history.at(-1)
+		// If currently filling an inline [Thinking: ...] block from text_delta, keep routing until closing ']'
+		if (last?.kind === 'thinking' && last.streaming && last.bracketed) {
+			const closeIdx = txt.indexOf(']')
+			if (closeIdx < 0) {
+				last.text = (last.text + txt).slice(-32000)
+				return
+			}
+			const inside = txt.slice(0, closeIdx)
+			if (inside) last.text = (last.text + inside).slice(-32000)
+			last.streaming = false
+			last.bracketed = false
+			const rest = txt.slice(closeIdx + 1).replace(/^\s*\n?/, '')
+			if (rest) appendAssistantChunk(rest)
+			return
+		}
+		// Detect inline `[Thinking: ...]` blocks emitted inside plain assistant text
+		if (last?.kind !== 'assistant') {
+			const trimmedStart = txt.replace(/^\s+/, '')
+			if (trimmedStart.startsWith('[Thinking:')) {
+				const afterTag = trimmedStart.slice('[Thinking:'.length).replace(/^ /, '')
+				const closeIdx = afterTag.indexOf(']')
+				if (closeIdx < 0) {
+					appendThinking(afterTag, true)
+					return
+				}
+				const tRow = appendThinking(afterTag.slice(0, closeIdx), false)
+				tRow.streaming = false
+				const rest = afterTag.slice(closeIdx + 1).replace(/^\s*\n?/, '')
+				if (rest) appendAssistantChunk(rest)
+				return
+			}
+			last = record('assistant', '')
+		}
+		last.text = (last.text + txt).slice(-64000)
+		// Handle `[Thinking:` that arrived split across the first few tokens of an assistant row
+		if (last.kind === 'assistant' && /^\s*\[Thinking:/.test(last.text)) {
+			const raw = last.text.replace(/^\s*\[Thinking:\s*/, '')
+			const closeIdx = raw.indexOf(']')
+			if (closeIdx < 0) {
+				last.id = last.id || ('t' + (++entrySeq))
+				last.kind = 'thinking'
+				last.expanded = false
+				last.streaming = true
+				last.bracketed = true
+				last.text = raw.slice(-32000)
+			} else {
+				const thought = raw.slice(0, closeIdx).trim()
+				const rest = raw.slice(closeIdx + 1).replace(/^\s*\n?/, '')
+				last.id = last.id || ('t' + (++entrySeq))
+				last.kind = 'thinking'
+				last.expanded = false
+				last.streaming = false
+				last.bracketed = false
+				last.text = thought.slice(-32000)
+				if (rest) record('assistant', rest)
+			}
+		}
+	}
+	function recordHydrated(kind, text) {
+		if (kind !== 'assistant' || !text.includes('[Thinking:')) {
+			record(kind, text, kind === 'thinking' ? {id: 't' + (++entrySeq), expanded: false, streaming: false} : null)
+			return
+		}
+		let rem = clean(text)
+		while (rem.length) {
+			const startIdx = rem.indexOf('[Thinking:')
+			if (startIdx < 0) {
+				const tail = rem.trim()
+				if (tail) record('assistant', tail)
+				break
+			}
+			const before = rem.slice(0, startIdx).trim()
+			if (before) record('assistant', before)
+			const afterTag = rem.slice(startIdx + '[Thinking:'.length)
+			const endIdx = afterTag.indexOf(']')
+			if (endIdx < 0) {
+				record('thinking', afterTag.trim(), {id: 't' + (++entrySeq), expanded: false, streaming: false})
+				break
+			}
+			record('thinking', afterTag.slice(0, endIdx).trim(), {id: 't' + (++entrySeq), expanded: false, streaming: false})
+			rem = afterTag.slice(endIdx + 1)
+		}
+	}
+	function handleWatercooler(ev) {
+		endThinking()
+		const summary = single(ev?.summary || '')
+		const calls = Number(ev?.tool_calls || 0)
+		const why = single(
+			ev?.reason
+			|| (calls > 0
+				? `Checked in after ${calls} tool ${calls === 1 ? 'call' : 'calls'}`
+				: 'Agent paused to check in with you')
+		)
+		const body = summary && summary.toLowerCase() !== why.toLowerCase()
+			? `${why} — ${summary}`
+			: (summary || why)
+		record('watercooler', body)
+		watercoolerNotice = `☕ Watercooler: ${why} · Reply to continue or Esc for picker`
+		state.notice = watercoolerNotice
+	}
+	function toggleThink(id) {
+		if (!id) return
+		const row = state.history.find(m => m.id === id && m.kind === 'thinking')
+		if (!row) return
+		row.expanded = !row.expanded
+		onChange()
+	}
+	function toggleHistoryView(force = null) {
+		const next = typeof force === 'boolean' ? force : !state.showAllHistory
+		state.showAllHistory = next
+		state.scroll = 0
+		const hasClears = state.history.some(m => m.kind === 'clear')
+		state.notice = next
+			? (hasClears ? 'Showing full history (clears marked) · F4 or !history to return' : 'Showing full history · F4 or !history to toggle')
+			: (hasClears ? 'Showing cleared view (after last !clear) · F4 or !history for full history' : readyNotice)
+		onChange()
+	}
+	function clearScreenPreservingSession() {
+		record('clear', 'Screen cleared', {ts: Date.now()})
+		state.showAllHistory = false
+		state.scroll = 0
+		watercoolerNotice = ''
+		state.notice = 'Screen cleared (session memory preserved) · F4 or !history for full history'
+		onChange()
 	}
 	function set(text, at = text.length) {
 		state.input = text
@@ -259,7 +404,8 @@ export function controller({
 		state.loadingOptions = false
 		state.scroll = 0
 		state.config.promptKind = ''
-		state.notice = mode === 'chat' || mode === 'pick' ? readyNotice : ''
+		if (mode !== 'chat') watercoolerNotice = ''
+		state.notice = mode === 'chat' ? (watercoolerNotice || readyNotice) : mode === 'pick' ? readyNotice : ''
 		set(mode === 'chat' ? savedChat : (initial[mode] ?? ''))
 	}
 	async function fetchApi(path, opts = {}) {
@@ -420,9 +566,9 @@ export function controller({
 				state.session.workspaceLabel = folderLabel(data.session.workspace_path)
 			}
 			if (hydrateHistory && Array.isArray(data.history) && data.history.length && !state.history.length) {
-				for (const item of data.history.slice(-160)) {
+				for (const item of data.history.slice(-400)) {
 					if (item && typeof item.kind === 'string' && typeof item.text === 'string') {
-						record(item.kind, item.text)
+						recordHydrated(item.kind, item.text)
 					}
 				}
 			}
@@ -453,20 +599,32 @@ export function controller({
 			if (!response.headers.get('content-type')?.includes('text/event-stream')) return
 			for await (const ev of events(response.body)) {
 				if (job !== active || job.abort.signal.aborted) return
-				if (ev.type === 'text_delta') {
+				if (ev.type === 'thinking_start') {
+					state.busyLabel = 'Thinking…'
+					appendThinking('')
+				} else if (ev.type === 'thinking_delta') {
+					state.busyLabel = 'Thinking…'
+					appendThinking(ev.text || '')
+				} else if (ev.type === 'thinking_end') {
+					endThinking()
+					state.busyLabel = 'Answering…'
+				} else if (ev.type === 'text_delta') {
 					state.busyLabel = ''
-					if (state.history.at(-1)?.kind !== 'assistant') record('assistant', '')
-					const last = state.history.at(-1)
-					last.text = (last.text + clean(ev.text)).slice(-64000)
+					appendAssistantChunk(ev.text || '')
 				} else if (ev.type === 'tool_start') {
+					endThinking()
 					state.busyLabel = 'Running ' + single(ev.name).slice(0, 40) + '…'
 					record('tool', single(ev.name).slice(0, 120))
+				} else if (ev.type === 'watercooler') {
+					handleWatercooler(ev)
 				} else if (ev.type === 'status') {
 					state.busyLabel = single(ev.text || 'Working…').slice(0, 80)
 				} else if (ev.type === 'error') {
+					endThinking()
 					record('error', single(ev.message || 'Ghost error.').slice(0, 260))
 					return
 				} else if (ev.type === 'done') {
+					endThinking()
 					if (ev.stop_reason === 'error') {
 						record('error', single(ev.message || 'Ghost turn ended with an error.').slice(0, 260))
 					}
@@ -1229,13 +1387,24 @@ export function controller({
 		}
 	}
 
-	// Returns true when a chat slash command was handled locally (zero LLM call).
+	// Returns true when a chat slash or bang command was handled locally (zero LLM call).
 	function handleSlashCommand(message) {
 		const trimmed = message.trim()
-		if (!trimmed.startsWith('/')) return false
+		if (!trimmed.startsWith('/') && !trimmed.startsWith('!')) return false
 		const [rawCmd, ...rest] = trimmed.split(/\s+/)
 		const cmd = rawCmd.toLowerCase()
 		const arg = rest.join(' ').trim().toLowerCase()
+		if (cmd === '!clear' || cmd === '/clear') {
+			clearScreenPreservingSession()
+			return true
+		}
+		if (cmd === '!history' || cmd === '/history') {
+			if (arg === 'all' || arg === 'full' || arg === 'on') toggleHistoryView(true)
+			else if (arg === 'cleared' || arg === 'normal' || arg === 'off') toggleHistoryView(false)
+			else toggleHistoryView()
+			return true
+		}
+		if (!trimmed.startsWith('/')) return false
 		if (cmd === '/config' || cmd === '/settings') {
 			void openConfigHub('chat')
 			return true
@@ -1278,7 +1447,7 @@ export function controller({
 			return true
 		}
 		if (cmd === '/help') {
-			record('info', 'Slash commands: /sessions (workspace sessions) · /cd <dir> (switch directory) · /provider · /config · /hertz · /services · /update')
+			record('info', 'Commands: !clear (clear screen, keep memory) · !history / F4 (toggle full history) · /sessions · /cd <dir> · /provider · /config · /hertz · /services · /update')
 			onChange()
 			return true
 		}
@@ -1491,28 +1660,25 @@ export function controller({
 				break
 			case 'thinking_start':
 				state.busyLabel = 'Thinking…'
+				appendThinking('')
 				break
 			case 'thinking_delta': {
-				const snip = single(ev.text || '').trim()
-				if (!state.busyLabel || state.busyLabel.startsWith('Loading') || state.busyLabel.startsWith('Connecting')) {
-					state.busyLabel = 'Thinking…'
-				} else if (snip) {
-					state.busyLabel = 'Thinking…'
-				}
+				state.busyLabel = 'Thinking…'
+				appendThinking(ev.text || '')
 				break
 			}
 			case 'thinking_end':
+				endThinking()
 				state.busyLabel = 'Answering…'
 				break
 			case 'text_delta': {
 				sawText = true
 				state.busyLabel = ''
-				if (state.history.at(-1)?.kind !== 'assistant') record('assistant', '')
-				const last = state.history.at(-1)
-				last.text = (last.text + clean(ev.text)).slice(-64000)
+				appendAssistantChunk(ev.text || '')
 				break
 			}
 			case 'tool_start':
+				endThinking()
 				state.busyLabel = 'Running ' + single(ev.name).slice(0, 40) + '…'
 				record('tool', single(ev.name).slice(0, 120))
 				break
@@ -1555,13 +1721,18 @@ export function controller({
 				record('info', 'Provider retrying…')
 				break
 			case 'watercooler':
-				record('info', 'Ghost paused.')
+				sawText = true
+				handleWatercooler(ev)
 				break
 			case 'error':
+				endThinking()
 				throw new PublicError(single(ev.message || 'Ghost reported an error. Run /provider to check your config.').slice(0, 260))
 			case 'done':
+				endThinking()
 				if (ev.stop_reason === 'error') {
 					record('error', single(ev.message || 'Ghost turn ended with an error.').slice(0, 260))
+				} else if (ev.stop_reason === 'watercooler') {
+					if (!watercoolerNotice) handleWatercooler({summary: ev.message || 'Paused to check in with you'})
 				} else if (!sawText && state.history.at(-1)?.kind !== 'error') {
 					record('info', 'Completed with no text output.')
 				}
@@ -1580,6 +1751,7 @@ export function controller({
 			savedChat = ''
 			if (handleSlashCommand(message)) return
 		}
+		watercoolerNotice = ''
 		past.push(message)
 		if (past.length > 75) past.shift()
 		recall = past.length
@@ -1603,6 +1775,7 @@ export function controller({
 		}
 	}
 	function finish() {
+		endThinking()
 		active = null
 		widget = null
 		state.widget = null
@@ -1610,7 +1783,7 @@ export function controller({
 		set('')
 		state.busy = false
 		state.busyLabel = ''
-		state.notice = readyNotice
+		state.notice = watercoolerNotice || readyNotice
 		onChange()
 	}
 	function detach() {
@@ -1815,6 +1988,14 @@ export function controller({
 		onChange()
 	}
 	async function activate(mode) {
+		if (typeof mode === 'string' && mode.startsWith('toggle_think:')) {
+			toggleThink(mode.slice(13))
+			return
+		}
+		if (mode === 'toggle_history') {
+			toggleHistoryView()
+			return
+		}
 		if (widget && !paste && typeof mode === 'string' && mode.startsWith('widget:')) {
 			if (mode === 'widget:dismiss') return respond(true)
 			if (mode === 'widget:confirm' && widget.kind === 'button') return respond(false)
@@ -2101,6 +2282,7 @@ export function controller({
 		}
 		if (name === 'f2') { state.motion = !state.motion; return }
 		if (name === 'f3') { state.menuAlign = state.menuAlign === 'center' ? 'left' : 'center'; return }
+		if (name === 'f4' && state.mode === 'chat') { toggleHistoryView(); return }
 		if (state.mode === 'chat' && (name === 'pageup' || name === 'pagedown')) {
 			state.scroll = Math.max(0, state.scroll + (name === 'pageup' ? page : -page))
 			return

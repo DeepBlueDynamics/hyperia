@@ -261,3 +261,93 @@ test('Inline Ghost widgets support password show_input (masked), show_form, arro
 		globalThis.fetch = origFetch
 	}
 })
+
+test('Thinking fills in with 🧠 collapsed to 2 lines (click expands), tool calls show ⚙️ + emoji, watercooler explains reason, and !clear preserves memory with F4 full-history view', async () => {
+	const resetCalls = []
+	let activeWriter = null
+	const origFetch = globalThis.fetch
+	globalThis.fetch = async (url) => {
+		const u = String(url)
+		if (u.includes('/api/ghost/reset')) { resetCalls.push(u); return Response.json({ok: true}) }
+		if (u.includes('/api/ghost/debug')) {
+			return Response.json({state: 'idle', provider: 'ollama', model: 'test-model', ollama_reachable: true, model_installed: true})
+		}
+		if (u.includes('/api/ghost/chat')) {
+			const stream = new ReadableStream({
+				start(ctrl) {
+					activeWriter = {
+						send(obj) { ctrl.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`)) },
+						close() { ctrl.close() }
+					}
+				}
+			})
+			return new Response(stream, {status: 200, headers: {'content-type': 'text/event-stream'}})
+		}
+		return Response.json({})
+	}
+	try {
+		const app = controller({live: true, sidecarOrigin: 'http://127.0.0.1:9800', motion: false})
+		await app.activate('chat')
+		for (const ch of 'crawl hn') await app.key(ch, {name: ch})
+		const turn = enter(app)
+		for (let i = 0; i < 40 && !activeWriter; i++) await new Promise(r => setTimeout(r, 5))
+		assert.ok(activeWriter)
+
+		// Stream multi-line thinking into a collapsible 🧠 section
+		activeWriter.send({type: 'thinking_start', id: 't1'})
+		activeWriter.send({type: 'thinking_delta', id: 't1', text: 'First thought line about the crawler.\nSecond thought line checking links.\nThird thought line hidden while collapsed.\nFourth thought line also hidden.'})
+		activeWriter.send({type: 'thinking_end', id: 't1'})
+		// Stream a web tool call + a watercooler event with explicit reason
+		activeWriter.send({type: 'tool_start', id: 'call1', name: 'web_pane_content'})
+		activeWriter.send({type: 'tool_result', id: 'call1', name: 'web_pane_content', input: {url: 'https://news.ycombinator.com/'}, output: 'ok'})
+		activeWriter.send({type: 'watercooler', summary: 'Fetched top stories, waiting on your go-ahead', tool_calls: 17, reason: 'High tool call volume (17 tool calls — pausing to sync up)'})
+		activeWriter.send({type: 'done', stop_reason: 'watercooler', turns: 17})
+		activeWriter.close()
+		await turn
+
+		// 1. Collapsed thinking shows 🧠, only 2 lines + expand hint, and click opens all 4 lines
+		const collapsed = frame(app.state, 96, 30, 0)
+		const collapsedText = collapsed.grid.map(chars).join('\n')
+		assert.ok(collapsedText.includes('🧠'), 'thinking must show brain emoji')
+		assert.ok(collapsedText.includes('First thought line'), 'line 1 visible when collapsed')
+		assert.ok(collapsedText.includes('Second thought line'), 'line 2 visible when collapsed')
+		assert.ok(!collapsedText.includes('Third thought line'), 'line 3 hidden while collapsed')
+		assert.ok(collapsedText.includes('+2 lines'), 'collapsed thinking shows hidden line count')
+
+		// Click the thinking block hit target to expand it
+		const thinkHit = collapsed.hits.find(h => h.id.startsWith('toggle_think:'))
+		assert.ok(thinkHit, 'thinking block must expose clickable toggle_think hit')
+		await app.activate(thinkHit.id)
+		const expandedText = frame(app.state, 96, 30, 0).grid.map(chars).join('\n')
+		assert.ok(expandedText.includes('Third thought line'), 'clicking thinking expands hidden lines')
+		assert.ok(expandedText.includes('Fourth thought line'), 'all thinking lines visible when expanded')
+		assert.ok(expandedText.includes('collapse'), 'expanded thinking shows collapse hint')
+
+		// 2. Tool call uses ⚙️ gears + 🌐 globe for web tools
+		assert.ok(collapsedText.includes('⚙️') || collapsedText.includes('⚙'), 'tool call uses gears tag')
+		assert.ok(collapsedText.includes('🌐'), 'web tool call shows globe emoji')
+
+		// 3. Watercooler clarifies why it paused and preserves reason in notice
+		assert.ok(collapsedText.includes('☕'), 'watercooler uses coffee icon')
+		assert.ok(collapsedText.includes('High tool call volume'), 'watercooler displays why it paused')
+		assert.ok(app.state.notice.includes('High tool call volume'), 'watercooler notice stays visible waiting on user')
+
+		// 4. !clear clears visible screen WITHOUT calling /api/ghost/reset (session memory preserved)
+		for (const ch of '!clear') await app.key(ch, {name: ch})
+		await enter(app)
+		assert.equal(resetCalls.length, 0, '!clear must NOT reset sidecar session memory')
+		const clearedFrame = frame(app.state, 96, 30, 0)
+		const clearedText = clearedFrame.grid.map(chars).join('\n')
+		assert.ok(!clearedText.includes('crawl hn'), 'cleared view hides prior messages')
+		assert.ok(clearedFrame.hits.some(h => h.id === 'toggle_history'), 'cleared view exposes clickable F4 full history toggle')
+
+		// 5. F4 toggles alternate full-history view showing prior messages + marked clear divider
+		await app.key('', {name: 'f4'})
+		assert.equal(app.state.showAllHistory, true)
+		const fullText = frame(app.state, 96, 30, 0).grid.map(chars).join('\n')
+		assert.ok(fullText.includes('crawl hn'), 'full history view restores pre-clear messages')
+		assert.ok(fullText.includes('Screen cleared'), 'full history view marks !clear divider')
+	} finally {
+		globalThis.fetch = origFetch
+	}
+})

@@ -1158,10 +1158,18 @@ After cleanup, reply to the human and end the turn."
                     .and_then(|v| v["message"].as_str().map(|s| s.to_string()))
                     .unwrap_or_else(|| "Checking in".into());
 
+                let wc_reason = match throttle_tier {
+                    3.. => format!("Tool budget limit reached ({tool_call_count} tool calls — pausing for your direction)"),
+                    2 => format!("Terminal tool budget reached ({tool_call_count} tool calls — checking in before continuing)"),
+                    1 => format!("High tool call volume ({tool_call_count} tool calls — pausing to sync up)"),
+                    _ => format!("Agent check-in after {turns} turn(s)"),
+                };
+
                 let _ = tx
                     .send(GhostEvent::Watercooler {
                         summary: wc_msg,
-                        tool_calls: turns,
+                        tool_calls: tool_call_count.max(turns),
+                        reason: Some(wc_reason),
                     })
                     .await;
 

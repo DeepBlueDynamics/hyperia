@@ -32,7 +32,44 @@ export function providerLabel(provider) {
 	return PROVIDER_LABELS[key] || key.charAt(0).toUpperCase() + key.slice(1)
 }
 const safe = str => String(str ?? '').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/gu, '')
-const cells = s => Array.from(safe(s).replace(/\p{Mark}/gu, '').replace(/[\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7af\uf900-\ufaff\uff01-\uff60]/gu, c => /[✳✦⚡]/.test(c) ? c : c + '\x00'))
+function cells(s) {
+	const out = []
+	for (const c of Array.from(safe(s))) {
+		if (c === '\uFE0F') {
+			if (out.length) {
+				const lastIdx = out[out.length - 1] === '\x00' ? out.length - 2 : out.length - 1
+				if (lastIdx >= 0) {
+					out[lastIdx] += '\uFE0F'
+					if (out[out.length - 1] !== '\x00') out.push('\x00')
+				}
+			}
+			continue
+		}
+		if (/\p{Mark}/u.test(c)) continue
+		out.push(c)
+		if (/[\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7af\uf900-\ufaff\uff01-\uff60]/u.test(c) && !/[✳✦⚡]/.test(c)) {
+			out.push('\x00')
+		}
+	}
+	return out
+}
+export function toolEmoji(toolText) {
+	const name = String(toolText || '').trim().split(/[\s→]+/)[0].toLowerCase()
+	if (!name) return '🔧'
+	if (/^(web_|open_web|open_in_browser|crawl|fetch|http|url|bookmark)/.test(name) || name.includes('web') || name.includes('crawl')) return '🌐'
+	if (/^(terminal_|pane_|shell_|run_)/.test(name)) return '💻'
+	if (/^(msg_|delivery_|radio_)/.test(name)) return '✉️'
+	if (/^(change_directory|file_|list_dir|read_|write_|nuts_)/.test(name)) return '📂'
+	if (/^(lume_|audit_|ti_|shivvr_|search|find)/.test(name) || name.includes('search')) return '🔍'
+	if (/^(memory_|ferricula|recall|remember|dream)/.test(name)) return '🧠'
+	if (/^(hyperia_spoken_summary|audio_|tts)/.test(name)) return '🔊'
+	if (/^(open_tools|show_|tool_mount|create_tool|tool_|dashboard_|render)/.test(name)) return '🧩'
+	if (/^sticky_note/.test(name)) return '📌'
+	if (/^(workspace_|tab_|window_)/.test(name)) return '🪟'
+	if (/^(settings_|doctor|bug_log|report_bug|consent_|whoami|hyperia_version|agent_|style_|telemetry_|sidecar_)/.test(name)) return '🛠️'
+	if (name === 'watercooler') return '☕'
+	return '🔧'
+}
 function clip(str, n) {
 	const a = cells(str)
 	if (a.length > n) {
@@ -780,7 +817,26 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		if (h >= 14) {
 			put(inset, 0, '‹ Esc  Picker', C.dim)
 			link(inset, 0, 13, 'pick')
-			if (w >= 47) right(0, 'Hyperia  /  Ghost', C.dim)
+			const histAll = s.history || []
+			let lastClearIdx = -1
+			for (let i = histAll.length - 1; i >= 0; i--) {
+				if (histAll[i]?.kind === 'clear') { lastClearIdx = i; break }
+			}
+			const hasClears = lastClearIdx >= 0
+			if ((hasClears || s.showAllHistory) && w >= 42) {
+				const hiddenCount = lastClearIdx >= 0 ? histAll.slice(0, lastClearIdx).filter(m => m.kind !== 'clear').length : 0
+				const histLbl = s.showAllHistory
+					? (hasClears ? '[F4] Full history (clears marked)' : '[F4] Full history')
+					: `[F4] Show full history (+${hiddenCount})`
+				const hx = inset + 16
+				const maxHistW = w - inset - hx - (w >= 76 ? 20 : 1)
+				if (maxHistW >= 14) {
+					const clippedHist = clip(histLbl, maxHistW)
+					put(hx, 0, clippedHist, s.showAllHistory ? C.gold : C.blue)
+					link(hx, 0, cells(clippedHist).length, 'toggle_history')
+				}
+			}
+			if (w >= (hasClears || s.showAllHistory ? 76 : 47)) right(0, 'Hyperia  /  Ghost', C.dim)
 			y = 1
 		} else y = 0
 	}
@@ -910,15 +966,67 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 	}
 	const transcript = []
 	if (chat) {
-		const history = s.history || []
+		const fullHistory = s.history || []
+		let lastClearIdx = -1
+		for (let i = fullHistory.length - 1; i >= 0; i--) {
+			if (fullHistory[i]?.kind === 'clear') { lastClearIdx = i; break }
+		}
+		const history = (!s.showAllHistory && lastClearIdx >= 0) ? fullHistory.slice(lastClearIdx + 1) : fullHistory
+		const textW = max(8, w - inset * 2 - 3)
 		for (const message of history) {
 			const {kind} = message
+			if (kind === 'clear') {
+				if (transcript.length) transcript.push(null)
+				let timeStr = ''
+				if (typeof message.ts === 'number' && Number.isFinite(message.ts)) {
+					try {
+						const d = new Date(message.ts)
+						timeStr = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+					} catch { /* ignore invalid ts */ }
+				}
+				const lbl = `🧹 ${safe(message.text || 'Screen cleared')}${timeStr ? ' · ' + timeStr : ''}`
+				transcript.push({divider: lbl})
+				continue
+			}
+			if (kind === 'thinking') {
+				if (transcript.length) transcript.push(null)
+				const rawText = message.text || (message.streaming ? 'Thinking…' : '')
+				const allLines = messageLines({text: rawText}, textW)
+				const expanded = Boolean(message.expanded)
+				const hidden = max(0, allLines.length - 2)
+				const shownLines = expanded || allLines.length <= 2
+					? allLines
+					: (message.streaming ? allLines.slice(-2) : allLines.slice(0, 2))
+				const hitId = message.id ? ('toggle_think:' + message.id) : ''
+				for (let i = 0; i < shownLines.length; i++) {
+					const isLast = i === shownLines.length - 1
+					const hintText = expanded && i === 0 && allLines.length > 2
+						? '▾ collapse'
+						: (!expanded && isLast && hidden > 0 ? `▸ +${hidden} lines` : '')
+					transcript.push({
+						tag: i === 0 ? '🧠' : '',
+						fg: C.purple,
+						line: shownLines[i],
+						content: i === 0 ? C.dim : C.low,
+						hint: hintText,
+						hitId
+					})
+				}
+				continue
+			}
 			const [tag, fg, content] = ({
-				user: ['❯', C.mint, C.ink], tool: ['↳', C.blue, C.dim], assistant: ['◆', C.mint, C.ink],
-				error: ['!', C.red, C.red], info: ['·', C.purple, C.dim]
+				user: ['❯', C.mint, C.ink],
+				tool: ['⚙️', C.blue, C.dim],
+				assistant: ['◆', C.mint, C.ink],
+				watercooler: ['☕', C.gold, C.gold],
+				error: ['!', C.red, C.red],
+				info: ['·', C.purple, C.dim]
 			})[kind] || ['·', C.low, C.dim]
 			if (transcript.length && kind !== 'tool') transcript.push(null)
-			for (const [i, line] of messageLines(message, w - inset * 2 - 3).entries()) transcript.push({tag: i ? '' : tag, fg, line, content})
+			const displayLines = kind === 'tool'
+				? words(`${toolEmoji(message.text)} ${message.text}`, textW)
+				: messageLines(message, textW)
+			for (const [i, line] of displayLines.entries()) transcript.push({tag: i ? '' : tag, fg, line, content})
 		}
 		if (working) {
 			transcript.push({tag: Array.from('⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏')[s.motion === false ? 0 : floor(t * 10) % 10], fg: C.mint, line: s.busyLabel || 'Working…', content: C.mint})
@@ -932,13 +1040,33 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		bottom -= lines.length
 		lines.forEach((row, i) => {
 			if (!row) return
+			const rowY = bottom + i
 			if (row.bar) {
 				const barW = max(8, min(w - inset * 2 - 4, 34))
-				putBar(inset + 3, bottom + i, barW)
+				putBar(inset + 3, rowY, barW)
 				return
 			}
-			put(inset, bottom + i, row.tag, row.fg)
-			put(inset + 3, bottom + i, row.line, row.content)
+			if (row.divider) {
+				const spanW = max(8, w - inset * 2)
+				const centerText = ` ${clip(row.divider, max(4, spanW - 6))} `
+				const centerW = cells(centerText).length
+				const sideW = max(1, floor((spanW - centerW) / 2))
+				const rightW = max(0, spanW - sideW - centerW)
+				put(inset, rowY, '─'.repeat(sideW), C.line)
+				put(inset + sideW, rowY, centerText, C.gold)
+				if (rightW > 0) put(inset + sideW + centerW, rowY, '─'.repeat(rightW), C.line)
+				return
+			}
+			put(inset, rowY, row.tag, row.fg)
+			if (row.hint && textW >= cells(row.hint).length + 8) {
+				const hW = cells(row.hint).length
+				const lineMax = max(1, textW - hW - 2)
+				put(inset + 3, rowY, clip(row.line, lineMax), row.content)
+				put(w - inset - hW, rowY, row.hint, C.blue)
+			} else {
+				put(inset + 3, rowY, row.line, row.content)
+			}
+			if (row.hitId) link(inset, rowY, max(1, w - inset * 2), row.hitId)
 		})
 		if (scroll && h >= 14) right(0, '↑ ' + scroll + ' lines', C.gold)
 	}
@@ -1005,7 +1133,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 													: s.widget?.masked ? 'Masked input   Enter submit   Esc dismiss'
 														: 'Enter submit   Esc dismiss'
 									)
-									: 'Enter send   /provider   /config   Esc picker'
+									: 'Enter send   !clear   F4 history   /config   Esc picker'
 	const side = s.motion === false ? 'F2 effects off' : 'F2 effects on'
 	const alignLabel = (edit || cfgMode) ? (centeredText ? 'F3 align: center' : 'F3 align: left') : ''
 	let rightEdge = w - inset
