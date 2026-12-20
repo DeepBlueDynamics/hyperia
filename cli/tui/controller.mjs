@@ -188,6 +188,14 @@ export function controller({
 			hertzSsh: '',
 			services: null
 		},
+		// In-TUI Add Custom Agent / Shell form state
+		addProfile: {
+			kind: 'agent',
+			returnMode: 'agent',
+			fieldIndex: 0,
+			fields: {name: '', executable: '', args: '', env: ''},
+			defaultBaseShell: ''
+		},
 		...initialState
 	}
 	const resolveOrigin = () => (typeof sidecarOrigin === 'function' ? sidecarOrigin() : sidecarOrigin)
@@ -1102,12 +1110,115 @@ export function controller({
 		})()
 		return job.stopping
 	}
+	const ADD_PROFILE_KEYS = ['name', 'executable', 'args', 'env']
+	function syncAddField() {
+		const ap = state.addProfile
+		const k = ADD_PROFILE_KEYS[ap.fieldIndex]
+		if (k) ap.fields[k] = state.input
+	}
+	function focusAddField(idx) {
+		syncAddField()
+		const next = ((idx % ADD_PROFILE_KEYS.length) + ADD_PROFILE_KEYS.length) % ADD_PROFILE_KEYS.length
+		state.addProfile.fieldIndex = next
+		set(state.addProfile.fields[ADD_PROFILE_KEYS[next]] || '')
+		onChange()
+	}
+	function openAddProfile(kind = 'agent', defaultBaseShell = '') {
+		const k = kind === 'shell' ? 'shell' : 'agent'
+		switchTo('add_profile')
+		state.addProfile = {
+			kind: k,
+			returnMode: k,
+			fieldIndex: 0,
+			fields: {
+				name: '',
+				executable: k === 'shell' ? single(defaultBaseShell || '') : '',
+				args: '',
+				env: ''
+			},
+			defaultBaseShell: k === 'shell' ? single(defaultBaseShell || '') : ''
+		}
+		set('')
+		state.notice = k === 'agent'
+			? 'Enter name + executable · ↑↓/Tab switches fields · Enter saves'
+			: 'Enter name + shell/command · ↑↓/Tab switches fields · Enter saves'
+		onChange()
+	}
+	async function submitAddProfile() {
+		syncAddField()
+		const ap = state.addProfile
+		const name = (ap.fields.name || '').trim()
+		const executable = (ap.fields.executable || '').trim()
+		const args = (ap.fields.args || '').trim()
+		const envRaw = (ap.fields.env || '').trim()
+		if (!name) {
+			focusAddField(0)
+			state.notice = 'Profile name is required.'
+			onChange()
+			return
+		}
+		if (!executable) {
+			focusAddField(1)
+			state.notice = ap.kind === 'agent'
+				? 'Command or executable path is required (e.g. claude, agy, aider).'
+				: 'Shell executable path is required.'
+			onChange()
+			return
+		}
+		const env = {}
+		if (envRaw) {
+			for (const entry of envRaw.split(/[,;\n]+/)) {
+				const trimmed = entry.trim()
+				if (!trimmed) continue
+				const eq = trimmed.indexOf('=')
+				if (eq <= 0) {
+					focusAddField(3)
+					state.notice = 'Env vars must be KEY=VALUE (comma-separated).'
+					onChange()
+					return
+				}
+				const ek = trimmed.slice(0, eq).trim()
+				const ev = trimmed.slice(eq + 1).trim()
+				if (!ek) {
+					focusAddField(3)
+					state.notice = 'Env vars must be KEY=VALUE (comma-separated).'
+					onChange()
+					return
+				}
+				env[ek] = ev
+			}
+		}
+		const payload = {
+			kind: ap.kind,
+			name,
+			executable,
+			args,
+			env,
+			defaultBaseShell: ap.defaultBaseShell || ''
+		}
+		state.busy = true
+		state.notice = 'Saving…'
+		onChange()
+		try {
+			const res = await open('add_profile', JSON.stringify(payload), live)
+			state.busy = false
+			await activate(ap.returnMode || ap.kind)
+			state.notice = single(res || `Saved ${ap.kind} "${name}".`)
+		} catch (error) {
+			state.busy = false
+			state.notice = single(error?.message || `Could not save ${ap.kind}.`)
+		}
+		onChange()
+	}
 	async function activate(mode) {
 		if (!mode || state.busy || widget || paste) return
 		if (mode === 'pick') return switchTo('pick')
 		if (mode === 'motion') { state.motion = !state.motion; return }
 		if (mode === 'align') { state.menuAlign = state.menuAlign === 'center' ? 'left' : 'center'; return }
 		if (mode === 'back') {
+			if (state.mode === 'add_profile') {
+				return activate(state.addProfile.returnMode || 'pick')
+			}
 			if (state.mode === 'provider' && state.config.providerStep === 'models') {
 				state.config.providerStep = 'providers'
 				state.config.promptKind = ''
@@ -1120,6 +1231,10 @@ export function controller({
 			if (ret === 'config') return openConfigHub('pick')
 			return switchTo(ret)
 		}
+		if (mode === 'add_agent') return openAddProfile('agent')
+		if (mode === 'add_shell') return openAddProfile('shell', state.addProfile.defaultBaseShell || '')
+		if (mode.startsWith('addfield:')) return focusAddField(Number(mode.slice(9)))
+		if (mode === 'save_add_profile') return submitAddProfile()
 		if (mode === 'config') return openConfigHub(state.mode === 'chat' ? 'chat' : 'pick')
 		if (mode === 'provider') return openProviderConfig('')
 		if (mode === 'hertz') return openHertzConfig()
@@ -1164,7 +1279,7 @@ export function controller({
 			if (inlineConfig) return openConfigHub(state.mode === 'chat' ? 'chat' : 'pick')
 			return choose('configure', '')
 		}
-		if (state.mode !== 'pick' && state.mode !== 'chat' && !['config', 'provider', 'hertz', 'services'].includes(state.mode)) {
+		if (state.mode !== 'pick' && state.mode !== 'chat' && !['config', 'provider', 'hertz', 'services', 'add_profile'].includes(state.mode)) {
 			if (mode === 'submit') return choose()
 			if (mode.startsWith('option:')) {
 				const n = Number(mode.slice(7))
@@ -1232,7 +1347,7 @@ export function controller({
 		try {
 			const result = await open(mode, value, live)
 			if (update) record('assistant', result)
-			else {
+			else if (state.mode !== 'add_profile') {
 				if (mode === 'shell' || mode === 'agent') state[mode] = value
 				if (mode === 'restore') state.restore = value
 				if (result !== null && result !== undefined) {
@@ -1290,7 +1405,9 @@ export function controller({
 			if (state.mode === 'pick') switchTo('chat')
 			if (enter || name === 'tab') edit(' ')
 			else if (!ctrl && !meta && ch && !ch.includes('\x1b')) edit(single(ch))
-			if (state.mode === 'provider' && !state.config.promptKind) {
+			if (state.mode === 'add_profile') {
+				syncAddField()
+			} else if (state.mode === 'provider' && !state.config.promptKind) {
 				computeProviderModels(state.config.provider, state.input)
 				updateProviderNotice()
 			} else {
@@ -1405,6 +1522,38 @@ export function controller({
 			return
 		}
 
+		// ── In-TUI Add Custom Agent / Shell form ─────────────────────────────
+		if (state.mode === 'add_profile') {
+			const ap = state.addProfile
+			if (name === 'escape') return activate('back')
+			if (ctrl && name === 's') return submitAddProfile()
+			if (name === 'down' || (name === 'tab' && !k.shift)) {
+				focusAddField(ap.fieldIndex + 1)
+				return
+			}
+			if (name === 'up' || (name === 'tab' && k.shift)) {
+				focusAddField(ap.fieldIndex - 1)
+				return
+			}
+			if (enter) {
+				syncAddField()
+				if (!ap.fields.name.trim()) {
+					focusAddField(0)
+					state.notice = 'Profile name is required.'
+					onChange()
+					return
+				}
+				if (ap.fieldIndex === 0) {
+					focusAddField(1)
+					return
+				}
+				return submitAddProfile()
+			}
+			edit(text, name, ctrl)
+			syncAddField()
+			return
+		}
+
 		if (name === 'escape') {
 			if (widget) return respond(true)
 			switchTo('pick')
@@ -1434,5 +1583,5 @@ export function controller({
 		}
 		if (changed) onChange()
 	}
-	return {state, key, connect, stop, activate, setDefaults}
+	return {state, key, connect, stop, activate, setDefaults, openAddProfile}
 }

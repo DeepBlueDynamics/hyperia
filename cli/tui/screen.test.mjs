@@ -9,7 +9,7 @@ function asText(grid) {
 
 test('Picker, fields and prompt stay within the actual cell grid', () => {
 	for (const [cols, rows] of [[21, 6], [22, 8], [24, 10], [37, 12], [45, 17], [48, 66], [54, 24], [86, 44], [120, 90], [176, 15]]) {
-		for (const mode of ['pick', 'shell', 'chat', 'restore', 'web', 'agent']) {
+		for (const mode of ['pick', 'shell', 'chat', 'restore', 'web', 'agent', 'add_profile']) {
 			const state = {...controller().state, mode, notice: 'Shared Ghost · tools can act without confirmation', choices: ['One', 'Two']}
 			for (const t of [0, 1.2, 6.7]) {
 				const {grid, hits} = frame(state, cols, rows, t)
@@ -83,13 +83,13 @@ test('Redraws are incremental, scrolling is bounded, resizes repaint', () => {
 	s.scroll = 0
 	assert.match(asText(frame(s, 60, 30).grid), /Last line/)
 })
-test('Grouped agent options render metal vs container sections and hit exact option indices', async () => {
+test('Grouped agent options render metal vs container sections without Built-in Hyperia', async () => {
 	const a = controller({
 		options: async () => [
 			{value: 'Claude Code', label: 'Claude Code', group: 'Local (metal)', badge: '[metal]'},
 			{value: 'Antigravity', label: 'Antigravity', group: 'Local (metal)', badge: '[metal]'},
 			{value: 'n8: opencode2', label: 'n8: opencode2', group: 'Nemesis8 (container)', badge: '[container]'},
-			{value: 'Hyperia', label: 'Hyperia', group: 'Built-in', badge: '[built-in]'}
+			{value: '+ add an agent', label: '+ add an agent', group: 'Custom', badge: ''}
 		]
 	})
 	await a.activate('agent')
@@ -97,6 +97,8 @@ test('Grouped agent options render metal vs container sections and hit exact opt
 	const text = asText(grid)
 	assert.match(text, /LOCAL \(METAL\)/)
 	assert.match(text, /NEMESIS8 \(CONTAINER\)/)
+	assert.match(text, /CUSTOM/)
+	assert.doesNotMatch(text, /BUILT-IN/)
 	assert.match(text, /\[metal\]/)
 	assert.match(text, /\[container\]/)
 	const opt2 = hits.find(h => h.id === 'option:2')
@@ -105,6 +107,64 @@ test('Grouped agent options render metal vs container sections and hit exact opt
 	assert.equal(hitTest(a.state, 86, 36, opt2.x + 2, opt2.y - 1), null)
 	await a.activate(hitTest(a.state, 86, 36, opt2.x + 2, opt2.y))
 	assert.equal(a.state.input, 'n8: opencode2')
+})
+test('In-TUI Add Custom Agent form collects fields, validates, and saves without HTML modal', async () => {
+	const saved = []
+	const a = controller({
+		options: async () => [
+			{value: 'Claude Code', label: 'Claude Code', group: 'Local (metal)', badge: '[metal]'},
+			...saved.map(s => ({value: s.name, label: s.name, group: 'Local (metal)', badge: '[metal]'})),
+			{value: '+ add an agent', label: '+ add an agent', group: 'Custom', badge: ''}
+		],
+		open: async (mode, value) => {
+			if (mode === 'agent' && value === '+ add an agent') {
+				a.openAddProfile('agent')
+				return null
+			}
+			if (mode === 'add_profile') {
+				const payload = JSON.parse(value)
+				saved.push(payload)
+				return `Saved agent "${payload.name}".`
+			}
+			return null
+		}
+	})
+	await a.activate('agent')
+	// Select "+ add an agent" and press Enter
+	await a.activate('option:1')
+	await a.activate('submit')
+	assert.equal(a.state.mode, 'add_profile')
+	assert.equal(a.state.addProfile.kind, 'agent')
+	assert.match(asText(frame(a.state, 86, 36).grid), /Add Custom Agent/)
+
+	// Type name -> Enter advances to Executable
+	for (const ch of 'Aider') a.key(ch, {name: ch.toLowerCase()})
+	await a.key('\r', {name: 'return'})
+	assert.equal(a.state.addProfile.fieldIndex, 1)
+
+	// Type executable -> Tab to Arguments -> type args -> Tab to Env -> type KEY=VAL
+	for (const ch of 'aider') a.key(ch, {name: ch.toLowerCase()})
+	a.key('\t', {name: 'tab'})
+	assert.equal(a.state.addProfile.fieldIndex, 2)
+	for (const ch of '--model, sonnet') a.key(ch, {name: ch.toLowerCase()})
+	a.key('\t', {name: 'tab'})
+	assert.equal(a.state.addProfile.fieldIndex, 3)
+	for (const ch of 'FOO=bar') a.key(ch, {name: ch.toLowerCase()})
+
+	// Save via Enter -> returns to agent list with saved profile
+	await a.key('\r', {name: 'return'})
+	assert.equal(saved.length, 1)
+	assert.deepEqual(saved[0], {
+		kind: 'agent',
+		name: 'Aider',
+		executable: 'aider',
+		args: '--model, sonnet',
+		env: {FOO: 'bar'},
+		defaultBaseShell: ''
+	})
+	assert.equal(a.state.mode, 'agent')
+	assert.match(a.state.notice, /Saved agent "Aider"/)
+	assert.ok(a.state.choices.includes('Aider'))
 })
 test('Background renders waves without ghost sprite and stars across full height', () => {
 	const s = controller().state

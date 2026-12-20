@@ -108,6 +108,15 @@ const compareSemver = (running: string, latest: string): number => {
   return 0;
 };
 
+export interface CustomProfilePayload {
+  kind: 'shell' | 'agent';
+  name: string;
+  executable: string;
+  args: string;
+  env: Record<string, string>;
+  defaultBaseShell?: string;
+}
+
 export interface PickerTuiHostCallbacks {
   getProfiles: () => any[];
   getDefaultProfile: () => string | undefined;
@@ -117,7 +126,8 @@ export interface PickerTuiHostCallbacks {
   runTerminalCommand: (command: string) => void;
   submitUrl: (url: string) => void;
   openUrlInPane: (url: string) => void;
-  openCustomModal: (kind: 'shell' | 'agent') => void;
+  getDefaultBaseShell: () => string;
+  saveCustomProfile: (payload: CustomProfilePayload) => void;
 }
 
 export class PickerTuiHost {
@@ -134,6 +144,7 @@ export class PickerTuiHost {
   private n8Providers: string[] = [];
   private n8Path = '';
   private localAgents: LocalAgentEntry[] = [];
+  private pendingCustom: Array<{kind: 'shell' | 'agent'; name: string}> = [];
   private onWsList: (payload: {rows?: Array<{name: string; updatedAt?: string}>}) => void;
   private downPos: {x: number; y: number} | null = null;
   private boundEl: HTMLElement | null = null;
@@ -293,7 +304,15 @@ export class PickerTuiHost {
   }
 
   private shellNames(): string[] {
-    return pickerShellProfiles(this.cb.getProfiles() || []).map((p: any) => String(p.name));
+    const names = pickerShellProfiles(this.cb.getProfiles() || []).map((p: any) => String(p.name));
+    const seen = new Set(names.map((n) => n.toLowerCase()));
+    for (const item of this.pendingCustom) {
+      if (item.kind === 'shell' && !seen.has(item.name.toLowerCase())) {
+        seen.add(item.name.toLowerCase());
+        names.push(item.name);
+      }
+    }
+    return names;
   }
 
   private agentEntries(): PickerChoiceOption[] {
@@ -342,10 +361,16 @@ export class PickerTuiHost {
       }
     }
 
-    const builtIn: PickerChoiceOption[] = [
-      {value: 'Hyperia', label: 'Hyperia', group: 'Built-in', badge: '[built-in]'}
-    ];
-    return [...metal, ...container, ...builtIn];
+    for (const item of this.pendingCustom) {
+      if (item.kind === 'agent') {
+        const lower = item.name.toLowerCase();
+        if (!seenMetal.has(lower)) {
+          seenMetal.add(lower);
+          metal.push({value: item.name, label: item.name, group: 'Local (metal)', badge: '[metal]'});
+        }
+      }
+    }
+    return [...metal, ...container];
   }
 
   private agentNames(): string[] {
@@ -361,7 +386,7 @@ export class PickerTuiHost {
 
     const agents = this.agentNames();
     const lastAgent = readStore(LS_DEFAULT_AGENT);
-    const agent = (lastAgent && agents.includes(lastAgent) ? lastAgent : agents[0]) || 'Hyperia';
+    const agent = (lastAgent && agents.includes(lastAgent) ? lastAgent : agents[0]) || 'Choose agent…';
 
     const lastSession = readStore(LS_DEFAULT_SESSION);
     const savedNames = this.savedWorkspaces.map((w) => w.name);
@@ -372,6 +397,8 @@ export class PickerTuiHost {
 
   syncDefaults() {
     if (this.disposed) return;
+    const loadedNames = new Set((this.cb.getProfiles() || []).map((p: any) => String(p?.name || '').toLowerCase()));
+    this.pendingCustom = this.pendingCustom.filter((item) => !loadedNames.has(item.name.toLowerCase()));
     const d = this.computeDefaults();
     this.app.setDefaults({
       shell: d.shell,
@@ -390,7 +417,7 @@ export class PickerTuiHost {
     if (mode === 'agent') {
       return this.refreshN8Providers().then(() => [
         ...this.agentEntries(),
-        {value: ADD_AGENT_LABEL, label: ADD_AGENT_LABEL, group: 'Built-in', badge: ''}
+        {value: ADD_AGENT_LABEL, label: ADD_AGENT_LABEL, group: 'Custom', badge: ''}
       ]);
     }
     if (mode === 'restore') {
@@ -427,9 +454,26 @@ export class PickerTuiHost {
       this.cb.submitUrl(target);
       return null;
     }
+    if (mode === 'add_profile') {
+      const payload = JSON.parse(value) as CustomProfilePayload;
+      this.cb.saveCustomProfile(payload);
+      if (
+        !this.pendingCustom.some((x) => x.kind === payload.kind && x.name.toLowerCase() === payload.name.toLowerCase())
+      ) {
+        this.pendingCustom.push({kind: payload.kind, name: payload.name});
+      }
+      if (payload.kind === 'agent') {
+        writeStore(LS_DEFAULT_AGENT, payload.name);
+      } else {
+        writeStore(LS_LAST_SHELL, payload.name);
+        reportLastUsedShell(payload.name);
+      }
+      this.syncDefaults();
+      return `Saved ${payload.kind} "${payload.name}".`;
+    }
     if (mode === 'shell') {
       if (value === ADD_SHELL_LABEL) {
-        this.cb.openCustomModal('shell');
+        this.app.openAddProfile('shell', this.cb.getDefaultBaseShell());
         return null;
       }
       writeStore(LS_LAST_SHELL, value);
@@ -439,12 +483,7 @@ export class PickerTuiHost {
     }
     if (mode === 'agent') {
       if (value === ADD_AGENT_LABEL) {
-        this.cb.openCustomModal('agent');
-        return null;
-      }
-      if (value.toLowerCase() === 'hyperia') {
-        writeStore(LS_DEFAULT_AGENT, 'Hyperia');
-        void this.app.activate('chat');
+        this.app.openAddProfile('agent');
         return null;
       }
       if (value.startsWith('n8: ')) {
@@ -531,7 +570,7 @@ export class PickerTuiHost {
           void this.app.key('', {name: ev.button === 64 ? 'pageup' : 'pagedown'}, 3);
         }
       } else {
-        const key = (ev.key || {}) as {name?: string; ctrl?: boolean; meta?: boolean};
+        const key = (ev.key || {}) as {name?: string; ctrl?: boolean; meta?: boolean; shift?: boolean};
         if (key.ctrl && key.name === 'c' && this.app.state.busy) {
           void this.app.stop();
         } else {

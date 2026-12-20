@@ -151,7 +151,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		return {grid, hits}
 	}
 	const picker = s.mode === 'pick', chat = s.mode === 'chat'
-	const cfgMode = s.mode === 'config' || s.mode === 'provider' || s.mode === 'hertz' || s.mode === 'services'
+	const cfgMode = s.mode === 'config' || s.mode === 'provider' || s.mode === 'hertz' || s.mode === 'services' || s.mode === 'add_profile'
 	const edit = !chat && !picker && !cfgMode
 	const selected = s.selected ?? 4
 	const large = h >= 27 && w >= 41
@@ -274,12 +274,14 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 	} else if (cfgMode) {
 		const c = s.config || {}
 		const backLabel = s.mode === 'config' ? '‹ Esc  Picker'
-			: (s.mode === 'provider' && c.providerStep === 'models') ? '‹ Esc  Providers'
-				: (c.returnMode === 'config' ? '‹ Esc  Config' : '‹ Esc  Back')
+			: s.mode === 'add_profile' ? (s.addProfile?.kind === 'shell' ? '‹ Esc  Shells' : '‹ Esc  Agents')
+				: (s.mode === 'provider' && c.providerStep === 'models') ? '‹ Esc  Providers'
+					: (c.returnMode === 'config' ? '‹ Esc  Config' : '‹ Esc  Back')
 		const rightTitle = s.mode === 'config' ? 'Hyperia  /  Config'
-			: s.mode === 'provider' ? 'Hyperia  /  Ghost Provider'
-				: s.mode === 'hertz' ? 'Hyperia  /  Hertz Pi'
-					: 'Hyperia  /  Services'
+			: s.mode === 'add_profile' ? (s.addProfile?.kind === 'shell' ? 'Hyperia  /  Add Shell' : 'Hyperia  /  Add Agent')
+				: s.mode === 'provider' ? 'Hyperia  /  Ghost Provider'
+					: s.mode === 'hertz' ? 'Hyperia  /  Hertz Pi'
+						: 'Hyperia  /  Services'
 		if (h >= 14) {
 			put(inset, 0, backLabel, C.dim)
 			link(inset, 0, backLabel.length, 'back')
@@ -483,6 +485,54 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					y++
 				}
 			}
+		} else if (s.mode === 'add_profile') {
+			const ap = s.addProfile || {}
+			const isShell = ap.kind === 'shell'
+			const f = ap.fields || {}
+			const activeIdx = ap.fieldIndex ?? 0
+			putCol(y++, isShell ? 'Add Custom Shell' : 'Add Custom Agent', C.mint, undefined, true)
+			if (large && y < base - 2) y++
+			const rowsData = isShell ? [
+				{key: 'name', label: 'Name', placeholder: 'e.g. SSH Prod, WSL Ubuntu', req: true},
+				{key: 'executable', label: 'Shell path', placeholder: 'e.g. pwsh.exe or /bin/zsh', req: true},
+				{key: 'args', label: 'Command / Args', placeholder: 'optional startup cmd or comma args', req: false},
+				{key: 'env', label: 'Env vars', placeholder: 'optional, KEY=VAL, KEY2=VAL2', req: false}
+			] : [
+				{key: 'name', label: 'Name', placeholder: 'e.g. Aider, Claude (Work)', req: true},
+				{key: 'executable', label: 'Executable', placeholder: 'e.g. aider, claude, C:\\...\\agent.exe', req: true},
+				{key: 'args', label: 'Arguments', placeholder: 'optional, comma-separated', req: false},
+				{key: 'env', label: 'Env vars', placeholder: 'optional, KEY=VAL, KEY2=VAL2', req: false}
+			]
+			for (let i = 0; i < rowsData.length && y < base - 2; i++) {
+				const rd = rowsData[i]
+				const curr = i === activeIdx
+				const val = safe(curr ? (s.input ?? f[rd.key] ?? '') : (f[rd.key] || ''))
+				const prefix = (curr ? '› ' : '  ') + rd.label + ': '
+				const shown = val || ('(' + rd.placeholder + ')')
+				const fg = curr ? C.mint : val ? C.ink : C.dim
+				const bg = curr ? '12332f' : undefined
+				putCol(y, prefix + shown, fg, bg, curr)
+				link(start, y, bodyWidth, 'addfield:' + i)
+				y++
+			}
+			if (y < base - 1) {
+				y++
+				const canSave = !!(String(activeIdx === 0 ? s.input : (f.name || '')).trim() && String(activeIdx === 1 ? s.input : (f.executable || '')).trim())
+				const saveLbl = '[Ctrl+S] Save'
+				const cancelLbl = '[Esc] Cancel'
+				const totalW = saveLbl.length + 3 + cancelLbl.length
+				let ax = centeredText && totalW <= bodyWidth ? start + floor((bodyWidth - totalW) / 2) : start
+				if (y < base - 1) {
+					put(ax, y, saveLbl, canSave ? C.mint : C.dim, undefined, canSave)
+					link(ax, y, saveLbl.length, 'save_add_profile')
+					ax += saveLbl.length + 3
+					if (ax + cancelLbl.length <= w - inset) {
+						put(ax, y, cancelLbl, C.dim)
+						link(ax, y, cancelLbl.length, 'back')
+					}
+					y++
+				}
+			}
 		}
 	} else {
 		if (h >= 14) {
@@ -541,21 +591,31 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		}
 	}
 	const cfgPromptKind = s.config?.promptKind || ''
+	const addProfileHint = (() => {
+		const isShell = s.addProfile?.kind === 'shell'
+		const idx = s.addProfile?.fieldIndex ?? 0
+		if (idx === 0) return isShell ? 'Profile name (e.g. SSH Prod)' : 'Agent name (e.g. Aider)'
+		if (idx === 1) return isShell ? 'Shell executable path (e.g. pwsh.exe)' : 'Command or path (e.g. aider, claude)'
+		if (idx === 2) return isShell ? 'Startup command or comma-separated args (optional)' : 'Arguments, comma-separated (optional)'
+		return 'Env vars: KEY=VAL, KEY2=VAL2 (optional)'
+	})()
 	const hint = picker ? 'Ask Hyperia about this tab…'
 		: chat ? 'Ask Hyperia… (/provider, /config, /help)'
-			: s.mode === 'config' ? 'Pick 1–4 or click a section'
-				: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? 'Pick a provider (↑↓ + Enter or 1–9)' : (cfgPromptKind === 'port' ? '11434' : 'Filter models or type any model ID…'))
-					: s.mode === 'hertz' ? (cfgPromptKind === 'hertz_url' ? 'http://192.168.1.50:8770' : 'M mint · R rotate · B toggle bind · U set URL')
-						: s.mode === 'services' ? 'R refresh · Esc back'
-							: s.mode === 'web' ? 'https://' : s.mode === 'restore' ? 'Workspace name' : 'Profile name'
-	const prompt = picker ? '[Tab]' : (edit || (s.mode === 'provider' && s.config?.providerStep === 'models' && !working) || cfgPromptKind) ? '[Enter]' : ''
+			: s.mode === 'add_profile' ? addProfileHint
+				: s.mode === 'config' ? 'Pick 1–4 or click a section'
+					: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? 'Pick a provider (↑↓ + Enter or 1–9)' : (cfgPromptKind === 'port' ? '11434' : 'Filter models or type any model ID…'))
+						: s.mode === 'hertz' ? (cfgPromptKind === 'hertz_url' ? 'http://192.168.1.50:8770' : 'M mint · R rotate · B toggle bind · U set URL')
+							: s.mode === 'services' ? 'R refresh · Esc back'
+								: s.mode === 'web' ? 'https://' : s.mode === 'restore' ? 'Workspace name' : 'Profile name'
+	const prompt = picker ? '[Tab]' : s.mode === 'add_profile' ? ((s.addProfile?.fieldIndex ?? 0) === 0 ? '[Next]' : '[Save]') : (edit || (s.mode === 'provider' && s.config?.providerStep === 'models' && !working) || cfgPromptKind) ? '[Enter]' : ''
 	const avail = w - 2 * inset - 2 - prompt.length - (prompt ? 1 : 0)
 	put(inset, inputY, '❯', C.mint, undefined, true)
 	if (picker) link(inset, inputY, w - inset * 2, 'chat')
 	if (prompt) right(inputY, prompt, selected === 4 ? C.mint : C.blue)
 	if (edit) link(w - inset - 7, inputY, 7, 'submit')
+	if (s.mode === 'add_profile') link(w - inset - prompt.length, inputY, prompt.length, 'save_add_profile')
 	if (s.mode === 'provider' && s.config?.providerStep === 'models') link(w - inset - 7, inputY, 7, 'save_provider')
-	const canType = chat || edit || (s.mode === 'provider' && s.config?.providerStep === 'models') || !!cfgPromptKind
+	const canType = chat || edit || s.mode === 'add_profile' || (s.mode === 'provider' && s.config?.providerStep === 'models') || !!cfgPromptKind
 	const focus = ((!picker && canType) || selected === 4) && !working
 	const rawInput = (picker || !canType) ? '' : safe(s.input || '')
 	const input = cfgPromptKind === 'apikey' ? '•'.repeat(cells(rawInput).length) : rawInput
@@ -571,7 +631,8 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 	const foot = w < 37
 		? (picker ? '↑↓ pick   Tab ask' : cfgMode ? 'Enter save  Esc back' : edit ? 'Enter open  Esc back' : working ? 'Esc stop' : 'Enter send  Esc back')
 		: picker ? '↑↓ select   Enter open   Tab ask'
-			: s.mode === 'config' ? '↑↓ select   1-4 jump   Esc picker'
+			: s.mode === 'add_profile' ? '↑↓/Tab field   Enter next/save   Ctrl+S save   Esc back'
+				: s.mode === 'config' ? '↑↓ select   1-4 jump   Esc picker'
 				: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? '↑↓ provider   Enter open   1-9 jump   Esc back' : '↑↓ model   L level   P/B pull·build   Enter save   Esc providers')
 					: s.mode === 'hertz' ? 'M mint   R rotate   B bind   U url   Esc back'
 						: s.mode === 'services' ? 'R refresh   Esc back'

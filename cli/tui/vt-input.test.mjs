@@ -3,12 +3,13 @@ import assert from 'node:assert/strict'
 import {decodeVtInput} from './vt-input.mjs'
 
 test('decodeVtInput parses navigation, F2, ctrl, and printable Unicode', () => {
-	assert.deepEqual(decodeVtInput('\x1b[A\x1b[B\x1bOQ\x1b[5~\x1b[6~'), [
+	assert.deepEqual(decodeVtInput('\x1b[A\x1b[B\x1bOQ\x1b[5~\x1b[6~\x1b[Z'), [
 		{type: 'key', ch: '', key: {name: 'up'}},
 		{type: 'key', ch: '', key: {name: 'down'}},
 		{type: 'key', ch: '', key: {name: 'f2'}},
 		{type: 'key', ch: '', key: {name: 'pageup'}},
-		{type: 'key', ch: '', key: {name: 'pagedown'}}
+		{type: 'key', ch: '', key: {name: 'pagedown'}},
+		{type: 'key', ch: '', key: {name: 'tab', shift: true}}
 	])
 	assert.deepEqual(decodeVtInput('\x01\x05\x15\x7f\r\t\x1b'), [
 		{type: 'key', ch: '', key: {name: 'a', ctrl: true}},

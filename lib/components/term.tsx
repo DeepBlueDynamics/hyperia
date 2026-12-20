@@ -386,20 +386,36 @@ export default class Term extends React.PureComponent<
         rpc.emit('exit', {uid: this.props.uid});
         setWebPaneUrl(groupUid, url);
       },
-      openCustomModal: (kind: 'shell' | 'agent') => {
-        this.setState({
-          isCustomModalOpen: true,
-          customKind: kind,
-          editingOriginalName: undefined,
-          profileName: '',
-          shellPath: '',
-          shellArgs: '',
-          baseShell: kind === 'shell' ? this.defaultBaseShellPath() : '',
-          command: '',
-          envVars: [],
-          newEnvKey: '',
-          newEnvVal: ''
+      getDefaultBaseShell: () => this.defaultBaseShellPath(),
+      saveCustomProfile: (payload) => {
+        const pName = payload.name.trim();
+        const execPath = payload.executable.trim();
+        if (!pName || !execPath) return;
+        const baseShells = this.baseShellOptions();
+        const isBaseShell =
+          payload.kind === 'shell' && baseShells.some((b) => b.shell.toLowerCase() === execPath.toLowerCase());
+        const rawArgs = (payload.args || '').trim();
+        const shellArgs = isBaseShell
+          ? []
+          : rawArgs
+              .split(',')
+              .map((a) => a.trim())
+              .filter(Boolean);
+        ipcRenderer.send('add-profile', {
+          name: pName,
+          shell: execPath,
+          shellArgs,
+          env: payload.env || {},
+          kind: payload.kind,
+          baseShell: isBaseShell ? execPath : '',
+          command: isBaseShell ? rawArgs : ''
         });
+        try {
+          const lsKey = payload.kind === 'agent' ? 'hyperia.picker.defaultAgent' : 'hyperia.picker.defaultShell';
+          window.localStorage.setItem(lsKey, pName);
+        } catch {
+          /* storage unavailable */
+        }
       }
     });
   };

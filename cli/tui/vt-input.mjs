@@ -67,6 +67,11 @@ export function decodeVtInput(chunk) {
 				const m = /^\x1b\[([0-9;]*[A-Za-z~])/.exec(data.slice(i))
 				if (m) {
 					const body = m[1]
+					if (body === 'Z') {
+						events.push({type: 'key', ch: '', key: {name: 'tab', shift: true}})
+						i += m[0].length
+						continue
+					}
 					// Strip modifier prefix like "1;2A" -> "A" for simple nav keys
 					const direct = CSI_MAP[body]
 					if (direct) {
