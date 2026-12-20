@@ -5430,8 +5430,6 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/ghost/asset/{id}", axum::routing::get(ghost::api::ghost_asset_get))
         .route("/api/ghost/assets", axum::routing::get(ghost::api::ghost_asset_list))
-        // Static page: the agentic shell pane's HTML.
-        .route("/shell", axum::routing::get(ghost::api::ghost_shell_page))
         .route("/guide", axum::routing::get(ghost::api::guide_page))
         .route(
             "/api/agent/config",

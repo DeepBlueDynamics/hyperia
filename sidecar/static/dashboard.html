@@ -37,7 +37,7 @@
   .ghost.on{background:var(--violet);color:#0a0e15;border-color:var(--violet);font-weight:600}
 
   /* shell */
-  .shell{display:grid;grid-template-columns:1fr auto auto;gap:16px;padding:16px 18px;flex:1;align-items:start}
+  .shell{display:grid;grid-template-columns:1fr auto;gap:16px;padding:16px 18px;flex:1;align-items:start}tems:start}
   /* services strip — status lights only; detail lives in the tooltip */
   .svcbar{display:flex;align-items:center;gap:18px;padding:7px 18px;border-bottom:1px solid var(--line);flex-wrap:wrap}
   .si{display:inline-flex;align-items:center;gap:7px;font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;
@@ -495,15 +495,6 @@
     </section>
   </div>
 
-  <div class="chatcol closed-rail" id="chatcol">
-    <section class="card">
-      <div class="chat-head" onclick="toggleChat()">
-        <span class="panel-t">Agent Chat</span>
-        <span class="eyebrow" id="chat-caret">◂</span>
-      </div>
-      <iframe id="chat-frame" title="Hyperia Agent"></iframe>
-    </section>
-  </div>
 </div>
 
 <div class="botbar">
@@ -793,30 +784,8 @@ function toggleFiles(auto){
   $("files-caret").textContent = col.classList.contains("closed-rail") ? "◂" : "▸";
   if(!auto) try{ localStorage.setItem("deck.files", col.classList.contains("closed-rail")?"0":"1"); }catch(_e){}
 }
-async function loadChatFrame(){
-  const f=$("chat-frame");
-  if(f.dataset.loaded) return;
-  f.dataset.loaded="1";
-  // The shell's input has `autofocus`, which yanks Electron's focus to this web
-  // pane on every live-edit reload (focus-steal). Load a fetched copy with the
-  // attribute stripped instead of pointing src at /shell.
-  try{
-    const html=await (await fetch("/shell")).text();
-    f.srcdoc=html.replace(/\sautofocus\b/g,"");
-  }catch(_e){ f.src="/shell"; }
-}
-function toggleChat(){
-  const col=$("chatcol"); const open=col.classList.contains("closed-rail");
-  col.classList.toggle("closed-rail",!open); col.classList.toggle("open",open);
-  $("chat-caret").textContent = open ? "▸" : "◂";
-  if(open) loadChatFrame();   // lazy-load: never render the shell while hidden
-  try{ localStorage.setItem("deck.chat", open?"1":"0"); }catch(_e){}
-}
-// restore persisted states
 try{
-  if(localStorage.getItem("deck.chat")==="1") toggleChat();
-  if(localStorage.getItem("deck.files")==="1") toggleFiles(true);
-}catch(_e){}
+  if(localStorage.getItem("deck.files")==="1") toggleFiles(true);}catch(_e){}
 
 let pageV=null;
 setInterval(async()=>{ try{ const r=await fetch("/api/dashboard/version"); const j=await r.json();

@@ -157,6 +157,7 @@ test('In-TUI Add Custom Agent form collects fields, validates, and saves without
 	assert.deepEqual(saved[0], {
 		kind: 'agent',
 		name: 'Aider',
+		originalName: '',
 		executable: 'aider',
 		args: '--model, sonnet',
 		env: {FOO: 'bar'},
@@ -202,4 +203,76 @@ test('Form and menu inputs render inline and never hijack the bottom Hyperia cha
 	const bottomShelf = asText(grid.slice(-6))
 	assert.match(topBody, /URL:.*https:\/\/example\.org/, 'URL input should render inline inside the web panel')
 	assert.doesNotMatch(bottomShelf, /example\.org/, 'bottom Hyperia chat bar must not echo menu/form input')
+})
+test('Shell menu supports inline edit/delete of existing profiles and full-height scrolling', async () => {
+	const profiles = new Map([
+		['PowerShell 7', {name: 'PowerShell 7', executable: 'pwsh.exe', args: '-NoLogo', env: {TERM_PROGRAM: 'Hyperia'}}],
+		['SSH Prod', {name: 'SSH Prod', executable: 'pwsh.exe', args: 'ssh prod', env: {}}]
+	])
+	const a = controller({
+		options: async () => [...profiles.keys(), '+ add a shell'],
+		open: async (mode, value) => {
+			if (mode === 'load_profile') {
+				const req = JSON.parse(value)
+				const p = profiles.get(req.name)
+				if (!p) return 'Not found'
+				a.openAddProfile(req.kind, 'pwsh.exe', {...p, originalName: p.name, canDelete: true})
+				return null
+			}
+			if (mode === 'add_profile') {
+				const payload = JSON.parse(value)
+				if (payload.originalName && payload.originalName !== payload.name) profiles.delete(payload.originalName)
+				profiles.set(payload.name, {name: payload.name, executable: payload.executable, args: payload.args, env: payload.env})
+				return `Saved shell "${payload.name}".`
+			}
+			if (mode === 'delete_profile') {
+				const req = JSON.parse(value)
+				profiles.delete(req.name)
+				return `Removed "${req.name}".`
+			}
+			return null
+		}
+	})
+	await a.activate('shell')
+	// Select SSH Prod and press Ctrl+E -> opens inline Edit Shell Profile form pre-filled
+	a.key('', {name: 'down'})
+	assert.equal(a.state.input, 'SSH Prod')
+	await a.key('', {name: 'e', ctrl: true})
+	assert.equal(a.state.mode, 'add_profile')
+	assert.equal(a.state.addProfile.originalName, 'SSH Prod')
+	assert.equal(a.state.addProfile.fields.args, 'ssh prod')
+	assert.match(asText(frame(a.state, 86, 30).grid), /Edit Shell Profile/)
+
+	// Edit name -> Ctrl+S updates in place
+	a.key('', {name: 'u', ctrl: true})
+	for (const ch of 'SSH Staging') a.key(ch, {name: ch.toLowerCase()})
+	await a.key('', {name: 's', ctrl: true})
+	assert.equal(a.state.mode, 'shell')
+	assert.ok(profiles.has('SSH Staging'))
+	assert.ok(!profiles.has('SSH Prod'))
+
+	// Re-open SSH Staging and delete via 2-step Ctrl+D
+	await a.activate('option:1')
+	await a.key('', {name: 'e', ctrl: true})
+	await a.key('', {name: 'd', ctrl: true})
+	assert.equal(a.state.addProfile.confirmDelete, true)
+	assert.ok(profiles.has('SSH Staging'))
+	await a.key('', {name: 'd', ctrl: true})
+	assert.equal(a.state.mode, 'shell')
+	assert.ok(!profiles.has('SSH Staging'))
+
+	// Full-height utilization (20 shells on a tall 44-row pane should all render, no 8-row cap)
+	const many = Array.from({length: 20}, (_, idx) => `Shell ${idx + 1}`)
+	const tallState = {...controller().state, mode: 'shell', inPane: true, choices: many, choiceIndex: 0, input: many[0]}
+	const tallText = asText(frame(tallState, 86, 44).grid)
+	assert.match(tallText, /Shell 1\b/)
+	assert.match(tallText, /Shell 20\b/, 'tall pane should use full height without 8-row cap')
+
+	// Compact pane scrolls with ↑ / ↓ indicators
+	const shortTextTop = asText(frame(tallState, 86, 18).grid)
+	assert.match(shortTextTop, /↓ \d+ more/)
+	const midState = {...tallState, choiceIndex: 10, input: many[10]}
+	const shortTextMid = asText(frame(midState, 86, 18).grid)
+	assert.match(shortTextMid, /↑ \d+ more/)
+	assert.match(shortTextMid, /↓ \d+ more/)
 })

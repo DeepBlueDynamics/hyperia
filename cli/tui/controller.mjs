@@ -194,10 +194,13 @@ export function controller({
 			hertzSsh: '',
 			services: null
 		},
-		// In-TUI Add Custom Agent / Shell form state
+		// In-TUI Add / Edit Custom Agent or Shell form state
 		addProfile: {
 			kind: 'agent',
 			returnMode: 'agent',
+			originalName: '',
+			canDelete: false,
+			confirmDelete: false,
 			fieldIndex: 0,
 			fields: {name: '', executable: '', args: '', env: ''},
 			defaultBaseShell: ''
@@ -1159,25 +1162,94 @@ export function controller({
 		set(state.addProfile.fields[ADD_PROFILE_KEYS[next]] || '')
 		onChange()
 	}
-	function openAddProfile(kind = 'agent', defaultBaseShell = '') {
+	/**
+	 * @param {'agent' | 'shell'} [kind]
+	 * @param {string} [defaultBaseShell]
+	 * @param {any} [existing]
+	 */
+	function openAddProfile(kind = 'agent', defaultBaseShell = '', existing = null) {
 		const k = kind === 'shell' ? 'shell' : 'agent'
 		switchTo('add_profile')
+		const envObj = existing?.env && typeof existing.env === 'object' ? existing.env : null
+		const envStr = typeof existing?.env === 'string'
+			? existing.env
+			: envObj
+				? Object.entries(envObj).map(([ek, ev]) => `${ek}=${ev}`).join(', ')
+				: ''
+		const initName = single(existing?.name || '')
+		const initExec = single(existing?.executable || (k === 'shell' ? defaultBaseShell : '') || '')
+		const initArgs = single(existing?.args || '')
+		const origName = single(existing?.originalName || '')
 		state.addProfile = {
 			kind: k,
 			returnMode: k,
+			originalName: origName,
+			canDelete: Boolean(existing?.canDelete && origName),
+			confirmDelete: false,
 			fieldIndex: 0,
 			fields: {
-				name: '',
-				executable: k === 'shell' ? single(defaultBaseShell || '') : '',
-				args: '',
-				env: ''
+				name: initName,
+				executable: initExec,
+				args: initArgs,
+				env: single(envStr)
 			},
 			defaultBaseShell: k === 'shell' ? single(defaultBaseShell || '') : ''
 		}
-		set('')
-		state.notice = k === 'agent'
-			? 'Enter name + executable · ↑↓/Tab switches fields · Enter saves'
-			: 'Enter name + shell/command · ↑↓/Tab switches fields · Enter saves'
+		set(initName)
+		state.notice = origName
+			? `Editing "${origName}" · ↑↓/Tab fields · Ctrl+S save · Ctrl+D delete`
+			: k === 'agent'
+				? 'Enter name + executable · ↑↓/Tab switches fields · Enter saves'
+				: 'Enter name + shell/command · ↑↓/Tab switches fields · Enter saves'
+		onChange()
+	}
+	async function openEditSelectedProfile() {
+		if (state.mode !== 'shell' && state.mode !== 'agent') return
+		const kind = state.mode
+		const selected = (state.choiceIndex >= 0 ? state.choices[state.choiceIndex] : state.input.trim()) || ''
+		if (!selected || selected.startsWith('+ add')) {
+			return openAddProfile(kind, state.addProfile.defaultBaseShell || '')
+		}
+		try {
+			const res = await open('load_profile', JSON.stringify({kind, name: selected}), live)
+			if (state.mode !== 'add_profile' && res) {
+				state.notice = single(res)
+				onChange()
+			}
+		} catch (error) {
+			state.notice = single(error?.message || `Could not edit "${selected}".`)
+			onChange()
+		}
+	}
+	async function deleteEditingProfile() {
+		const ap = state.addProfile
+		if (!ap.canDelete || !ap.originalName) {
+			state.notice = 'Only saved profiles can be deleted here.'
+			onChange()
+			return
+		}
+		if (!ap.confirmDelete) {
+			ap.confirmDelete = true
+			state.notice = `Press Ctrl+D (or click Delete) again to remove "${ap.originalName}".`
+			onChange()
+			return
+		}
+		state.busy = true
+		state.busyLabel = `Removing ${ap.originalName}…`
+		state.notice = ''
+		onChange()
+		try {
+			const res = await open('delete_profile', JSON.stringify({kind: ap.kind, name: ap.originalName}), live)
+			state.busy = false
+			state.busyLabel = ''
+			await activate(ap.returnMode || ap.kind)
+			state.notice = single(res || `Removed "${ap.originalName}".`)
+		} catch (error) {
+			state.busy = false
+			state.busyLabel = ''
+			ap.confirmDelete = false
+			state.notice = single(error?.message || `Could not remove "${ap.originalName}".`)
+		}
 		onChange()
 	}
 	async function submitAddProfile() {
@@ -1227,21 +1299,25 @@ export function controller({
 		const payload = {
 			kind: ap.kind,
 			name,
+			originalName: ap.originalName || '',
 			executable,
 			args,
 			env,
 			defaultBaseShell: ap.defaultBaseShell || ''
 		}
 		state.busy = true
-		state.notice = 'Saving…'
+		state.busyLabel = `Saving ${name}…`
+		state.notice = ''
 		onChange()
 		try {
 			const res = await open('add_profile', JSON.stringify(payload), live)
 			state.busy = false
+			state.busyLabel = ''
 			await activate(ap.returnMode || ap.kind)
 			state.notice = single(res || `Saved ${ap.kind} "${name}".`)
 		} catch (error) {
 			state.busy = false
+			state.busyLabel = ''
 			state.notice = single(error?.message || `Could not save ${ap.kind}.`)
 		}
 		onChange()
@@ -1269,6 +1345,8 @@ export function controller({
 		}
 		if (mode === 'add_agent') return openAddProfile('agent')
 		if (mode === 'add_shell') return openAddProfile('shell', state.addProfile.defaultBaseShell || '')
+		if (mode === 'edit_profile') return openEditSelectedProfile()
+		if (mode === 'delete_profile') return deleteEditingProfile()
 		if (mode.startsWith('addfield:')) return focusAddField(Number(mode.slice(9)))
 		if (mode === 'save_add_profile') return submitAddProfile()
 		if (mode === 'config') return openConfigHub(state.mode === 'chat' ? 'chat' : 'pick')
@@ -1510,12 +1588,12 @@ export function controller({
 			}
 			if (c.providerStep === 'providers') {
 				const list = c.providerList || []
-				if (name === 'up' && list.length) {
-					c.providerIndex = (c.providerIndex + list.length - 1) % list.length
-					return
-				}
-				if (name === 'down' && list.length) {
-					c.providerIndex = (c.providerIndex + 1) % list.length
+				if ((name === 'up' || name === 'down' || name === 'pageup' || name === 'pagedown') && list.length) {
+					const step = name === 'pageup' || name === 'pagedown' ? Math.max(1, page) : 1
+					const dir = name === 'up' || name === 'pageup' ? -1 : 1
+					c.providerIndex = name === 'pageup' || name === 'pagedown'
+						? clamp(c.providerIndex + dir * step, 0, list.length - 1)
+						: (c.providerIndex + dir + list.length) % list.length
 					return
 				}
 				if (enter && list[c.providerIndex]) {
@@ -1542,10 +1620,14 @@ export function controller({
 				if (!state.input && (text.toLowerCase() === 'p' || text.toLowerCase() === 'b')) {
 					return runProviderTerminalAction()
 				}
-				if (name === 'up' || name === 'down') {
+				if (name === 'up' || name === 'down' || name === 'pageup' || name === 'pagedown') {
 					const n = c.models.length
 					if (n > 0) {
-						c.modelIndex = (c.modelIndex + (name === 'up' ? -1 : 1) + n) % n
+						const step = name === 'pageup' || name === 'pagedown' ? Math.max(1, page) : 1
+						const dir = name === 'up' || name === 'pageup' ? -1 : 1
+						c.modelIndex = name === 'pageup' || name === 'pagedown'
+							? clamp(c.modelIndex + dir * step, 0, n - 1)
+							: (c.modelIndex + dir + n) % n
 						updateProviderNotice()
 					}
 					return
@@ -1591,6 +1673,8 @@ export function controller({
 			const ap = state.addProfile
 			if (name === 'escape') return activate('back')
 			if (ctrl && name === 's') return submitAddProfile()
+			if (ctrl && name === 'd') return deleteEditingProfile()
+			ap.confirmDelete = false
 			if (name === 'down' || (name === 'tab' && !k.shift)) {
 				focusAddField(ap.fieldIndex + 1)
 				return
@@ -1607,7 +1691,7 @@ export function controller({
 					onChange()
 					return
 				}
-				if (ap.fieldIndex === 0) {
+				if (ap.fieldIndex === 0 && !ap.originalName) {
 					focusAddField(1)
 					return
 				}
@@ -1631,6 +1715,23 @@ export function controller({
 			else if (name === 'tab') switchTo('chat')
 			else if (enter || shortcut) return activate(shortcut || modes[state.selected])
 			else if (text) { switchTo('chat'); edit(text) }
+			return
+		}
+		if ((state.mode === 'shell' || state.mode === 'agent') && ctrl && name === 'e') {
+			return openEditSelectedProfile()
+		}
+		if ((state.mode === 'shell' || state.mode === 'agent') && ctrl && name === 'n') {
+			return activate(state.mode === 'shell' ? 'add_shell' : 'add_agent')
+		}
+		if (state.mode !== 'chat' && (name === 'pageup' || name === 'pagedown')) {
+			const n = state.choices.length
+			if (n > 0) {
+				const step = Math.max(1, page)
+				const cur = state.choiceIndex >= 0 ? state.choiceIndex : 0
+				const next = clamp(cur + (name === 'pageup' ? -step : step), 0, n - 1)
+				set(state.choices[next])
+				state.choiceIndex = next
+			}
 			return
 		}
 		if (enter) return state.mode === 'chat' ? send() : choose()

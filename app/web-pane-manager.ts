@@ -594,19 +594,12 @@ function wireWebContents(initialUid: string, wc: WebContents) {
         ? {label: 'Close Inspector', click: () => closeInspector(uid)}
         : {label: 'Inspect (split)', click: () => openInspector(uid, params.x, params.y)},
       {type: 'separator'},
-      // Not offered when this pane IS the agent shell (renderer dedupes to a
-      // single Hyperia Agent tab anyway — the item would just focus itself).
-      ...(/\/shell\b/.test(wc.getURL())
-        ? []
-        : [
-            {
-              label: 'Hyperia Agent',
-              click: () => {
-                const port = process.env.HYPERIA_PORT || '9800';
-                (entry.win as any).rpc?.emit('open web pane req', {url: `http://localhost:${port}/shell`});
-              }
-            } as Electron.MenuItemConstructorOptions
-          ]),
+      {
+        label: 'Hyperia Agent',
+        click: () => {
+          (entry.win as any).rpc?.emit('termgroup add req', {profile: 'picker'});
+        }
+      },
       {type: 'separator'},
       {label: 'New Stickys', click: () => void ipcMain.emit('new-sticky', {})},
       {label: 'Search Stickys', click: () => void ipcMain.emit('search-stickies')},

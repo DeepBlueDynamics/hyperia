@@ -409,6 +409,7 @@ export default class Term extends React.PureComponent<
           shellArgs,
           env: payload.env || {},
           kind: payload.kind,
+          originalName: payload.originalName || undefined,
           baseShell: isBaseShell ? execPath : '',
           command: isBaseShell ? rawArgs : ''
         });
@@ -418,6 +419,10 @@ export default class Term extends React.PureComponent<
         } catch {
           /* storage unavailable */
         }
+      },
+      deleteCustomProfile: (name: string) => {
+        if (!name.trim()) return;
+        ipcRenderer.send('remove-profile', name.trim());
       }
     });
   };
@@ -706,8 +711,11 @@ export default class Term extends React.PureComponent<
       new MenuItem({
         label: 'Hyperia Agent',
         click: () => {
-          const port = process.env.HYPERIA_PORT || '9800';
-          openUrl(`http://localhost:${port}/shell`);
+          rpc.emit('new', {
+            isNewGroup: true,
+            cwd: (this.props as any).sessionCwd || (this.props as any).cwd,
+            profile: 'picker'
+          });
         }
       })
     );

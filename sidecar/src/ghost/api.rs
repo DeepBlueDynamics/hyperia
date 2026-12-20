@@ -931,16 +931,6 @@ pub async fn ghost_bootchat(
     Json(super::bootstub::handle(&msg))
 }
 
-// ─── Static handler: serve the shell page ──────────────────────────────────
-
-/// GET /shell — the agentic shell page. Loaded as a `webUrl` pane inside
-/// Hyperia, or directly in a browser tab during development. The page
-/// connects to /api/ghost/chat (SSE), seeds history from /api/ghost/history,
-/// and renders show_widget + tool_mount events inline in terminal style.
-pub async fn ghost_shell_page() -> impl IntoResponse {
-    Html(include_str!("../../static/shell.html"))
-}
-
 // ─── Hyperia Agent configuration (epic #131) ────────────────────────────────
 // GET /agent/config serves the config page; the API reads/writes
 // config.agent.* in the shared Hyperia config (hand-editable by design).

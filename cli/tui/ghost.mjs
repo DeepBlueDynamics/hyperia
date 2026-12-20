@@ -82,8 +82,10 @@ export async function main(argv = process.argv.slice(2)) {
 				if (ch === 'M' && button === 0 && x > 0 && y > 0) {
 					app.activate(hitTest(app.state, stdout.columns, stdout.rows, x - 1, y - 1))
 				}
-				if (ch === 'M' && (button === 64 || button === 65))
-					app.key('', {name: button === 64 ? 'pageup' : 'pagedown'}, 3)
+				if (ch === 'M' && (button === 64 || button === 65)) {
+					const isChat = app.state.mode === 'chat'
+					app.key('', {name: button === 64 ? (isChat ? 'pageup' : 'up') : (isChat ? 'pagedown' : 'down')}, 3)
+				}
 				dirty = true
 				return
 			}

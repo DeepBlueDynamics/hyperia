@@ -203,6 +203,20 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		link(start, rowY, bodyWidth, id)
 		return rowY + 1
 	}
+	const scrollWindow = (total, avail, selIdx) => {
+		if (avail <= 0 || total <= 0) return {offset: 0, count: 0, above: 0, below: 0}
+		if (total <= avail) return {offset: 0, count: total, above: 0, below: 0}
+		const safeSel = clampIdx(selIdx < 0 ? 0 : selIdx, total)
+		let count = max(1, avail - (avail >= 3 ? 2 : avail === 2 ? 1 : 0))
+		let offset = max(0, min(total - count, safeSel - floor(count / 2)))
+		if (offset === 0 && avail >= 2) {
+			count = min(total, avail - 1)
+		} else if (offset + count >= total && avail >= 2) {
+			count = min(total, avail - 1)
+			offset = max(0, total - count)
+		}
+		return {offset, count, above: offset, below: max(0, total - (offset + count))}
+	}
 	const putInlineInput = (rowY, label, rawVal, placeholder, active, submitId = '', masked = false) => {
 		if (rowY >= base - 1) return rowY
 		const prefix = '▸ ' + label + ': '
@@ -291,6 +305,22 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		const options = s.choices || []
 		const meta = Array.isArray(s.choiceMeta) ? s.choiceMeta : []
 		const hasGroups = meta.some(m => m && (m.group || m.badge))
+		if (!working && !s.loadingOptions && (s.mode === 'shell' || s.mode === 'agent') && y < base - 1) {
+			const selVal = (s.choiceIndex >= 0 ? options[s.choiceIndex] : s.input?.trim()) || ''
+			const canEdit = Boolean(selVal && !selVal.startsWith('+ add') && !selVal.startsWith('n8: '))
+			const acts = [{lbl: '[Enter] Open', col: C.mint, id: 'submit'}]
+			if (canEdit) acts.push({lbl: '[Ctrl+E] Edit', col: C.blue, id: 'edit_profile'})
+			acts.push({lbl: '[Ctrl+N] Add new', col: C.dim, id: s.mode === 'shell' ? 'add_shell' : 'add_agent'})
+			const totalW = acts.reduce((acc, a) => acc + a.lbl.length, 0) + (acts.length - 1) * 3
+			let ax = centeredText && totalW <= bodyWidth ? start + floor((bodyWidth - totalW) / 2) : start
+			for (const a of acts) {
+				if (ax + a.lbl.length > start + bodyWidth && ax > start) break
+				put(ax, y, a.lbl, a.col)
+				link(ax, y, min(a.lbl.length, w - ax), a.id)
+				ax += a.lbl.length + 3
+			}
+			y += y + 2 < base ? 2 : 1
+		}
 		if (working) {
 			y = putLoader(y, s.busyLabel || 'Opening…')
 		} else if (s.loadingOptions && !options.length) {
@@ -300,13 +330,15 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 						: 'Loading…'
 			y = putLoader(y, loadLbl)
 		} else if (!hasGroups) {
-			const count = max(0, min(options.length, base - y - (s.notice ? 3 : 1), 8))
-			const offset = max(0, min(options.length - count, (s.choiceIndex ?? 0) - count + 1))
-			for (let n = offset; n < offset + count; n++) {
+			const availRows = max(0, base - y - (s.notice ? 3 : 1))
+			const win = scrollWindow(options.length, availRows, s.choiceIndex ?? 0)
+			if (win.above > 0 && y < base - 1) putCol(y++, `↑ ${win.above} more`, C.low)
+			for (let n = win.offset; n < win.offset + win.count && y < base - 1; n++) {
 				const curr = s.choiceIndex === n
 				link(start, y, bodyWidth, 'option:' + n)
 				putCol(y++, (curr ? '› ' : '  ') + options[n], curr ? C.mint : C.dim, curr ? '12332f' : undefined, curr)
 			}
+			if (win.below > 0 && y < base - 1) putCol(y++, `↓ ${win.below} more`, C.low)
 		} else {
 			const rows = []
 			let lastGroup = ''
@@ -319,13 +351,17 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				}
 				rows.push({kind: 'option', idx: n, label: m.label || options[n], badge: m.badge || ''})
 			}
-			const room = max(0, min(rows.length, base - y - (s.notice ? 3 : 1), 16))
+			const availRows = max(0, base - y - (s.notice ? 3 : 1))
 			const selRow = rows.findIndex(r => r.kind === 'option' && r.idx === (s.choiceIndex ?? -1))
-			let offset = selRow >= 0 ? max(0, min(rows.length - room, selRow - room + 1)) : 0
-			if (selRow > 0 && rows[selRow - 1]?.kind === 'header' && offset === selRow && room > 1) {
+			const win = scrollWindow(rows.length, availRows, selRow)
+			let {offset, count, above, below} = win
+			if (selRow > 0 && rows[selRow - 1]?.kind === 'header' && offset === selRow && count > 1) {
 				offset = selRow - 1
+				above = offset
+				below = max(0, rows.length - (offset + count))
 			}
-			for (let r = offset; r < offset + room; r++) {
+			if (above > 0 && y < base - 1) putCol(y++, `↑ ${above} more`, C.low)
+			for (let r = offset; r < offset + count && y < base - 1; r++) {
 				const row = rows[r]
 				if (row.kind === 'header') {
 					const hdrColor = /container|nemesis/i.test(row.text) ? C.gold : /metal|local/i.test(row.text) ? C.blue : C.purple
@@ -352,6 +388,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					putCol(y++, (curr ? '› ' : '  ') + row.label, fg, bg, curr)
 				}
 			}
+			if (below > 0 && y < base - 1) putCol(y++, `↓ ${below} more`, C.low)
 		}
 		if (!working && !s.loadingOptions && y < base - 1) {
 			const sub = s.mode === 'restore'
@@ -366,7 +403,9 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				: (s.mode === 'provider' && c.providerStep === 'models') ? '‹ Esc  Providers'
 					: (c.returnMode === 'config' ? '‹ Esc  Config' : '‹ Esc  Back')
 		const rightTitle = s.mode === 'config' ? 'Hyperia  /  Config'
-			: s.mode === 'add_profile' ? (s.addProfile?.kind === 'shell' ? 'Hyperia  /  Add Shell' : 'Hyperia  /  Add Agent')
+			: s.mode === 'add_profile' ? (s.addProfile?.originalName
+				? (s.addProfile?.kind === 'shell' ? 'Hyperia  /  Edit Shell' : 'Hyperia  /  Edit Agent')
+				: (s.addProfile?.kind === 'shell' ? 'Hyperia  /  Add Shell' : 'Hyperia  /  Add Agent'))
 				: s.mode === 'provider' ? 'Hyperia  /  Ghost Provider'
 					: s.mode === 'hertz' ? 'Hyperia  /  Hertz Pi'
 						: 'Hyperia  /  Services'
@@ -408,11 +447,11 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				if (c.loading && !provList.length && y < base - 1) {
 					y = putLoader(y, 'Detecting Ollama & Nemesis8 providers…')
 				} else {
-					const room = max(0, base - y - (s.notice ? 3 : 1))
-					const count = min(provList.length, room, 12)
+					const room = max(0, base - y - (s.notice ? 5 : 3))
 					const selIdx = clampIdx(c.providerIndex ?? 0, max(1, provList.length))
-					const offset = max(0, min(provList.length - count, selIdx - floor(count / 2)))
-					for (let i = offset; i < offset + count; i++) {
+					const win = scrollWindow(provList.length, room, selIdx)
+					if (win.above > 0 && y < base - 1) putCol(y++, `↑ ${win.above} more`, C.low)
+					for (let i = win.offset; i < win.offset + win.count && y < base - 1; i++) {
 						const p = provList[i]
 						const curr = i === selIdx
 						const bg = curr ? '12332f' : undefined
@@ -430,6 +469,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 						}
 						y++
 					}
+					if (win.below > 0 && y < base - 1) putCol(y++, `↓ ${win.below} more`, C.low)
 					if (y < base - 2) y++
 					if (y < base - 1) {
 						y = putCheckbox(y, c.n8Danger === true, 'Nemesis8 --danger (unrestricted n8 runs) · [D]', 'toggle_n8_danger')
@@ -506,15 +546,16 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				} else if (!list.length && y < base - 1) {
 					putCol(y++, 'No matching models — type any model ID above and press Enter.', C.dim)
 				} else if (room > 0) {
-					const count = min(list.length, room, 12)
-					const offset = max(0, min(list.length - count, selIdx - floor(count / 2)))
-					for (let i = offset; i < offset + count; i++) {
+					const win = scrollWindow(list.length, room, selIdx)
+					if (win.above > 0 && y < base - 1) putCol(y++, `↑ ${win.above} more`, C.low)
+					for (let i = win.offset; i < win.offset + win.count && y < base - 1; i++) {
 						const item = list[i], curr = i === selIdx
 						const fg = curr ? C.mint : item.installed ? C.ink : item.cloud ? C.blue : C.dim
 						putCol(y, (curr ? '› ' : '  ') + item.label, fg, curr ? '12332f' : undefined, curr)
 						link(start, y, bodyWidth, 'model:' + i)
 						y++
 					}
+					if (win.below > 0 && y < base - 1) putCol(y++, `↓ ${win.below} more`, C.low)
 				}
 			}
 		} else if (s.mode === 'hertz') {
@@ -606,9 +647,13 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		} else if (s.mode === 'add_profile') {
 			const ap = s.addProfile || {}
 			const isShell = ap.kind === 'shell'
+			const isEdit = Boolean(ap.originalName)
 			const f = ap.fields || {}
 			const activeIdx = ap.fieldIndex ?? 0
-			putCol(y++, isShell ? 'Add Custom Shell' : 'Add Custom Agent', C.mint, undefined, true)
+			const heading = isEdit
+				? (isShell ? 'Edit Shell Profile' : 'Edit Agent Profile')
+				: (isShell ? 'Add Custom Shell' : 'Add Custom Agent')
+			putCol(y++, heading, C.mint, undefined, true)
 			if (large && y < base - 2) y++
 			const rowsData = isShell ? [
 				{key: 'name', label: 'Name', placeholder: 'e.g. SSH Prod, WSL Ubuntu', req: true},
@@ -640,17 +685,24 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			if (y < base - 1) {
 				y++
 				const canSave = !!(String(activeIdx === 0 ? s.input : (f.name || '')).trim() && String(activeIdx === 1 ? s.input : (f.executable || '')).trim())
-				const saveLbl = '[Ctrl+S] Save'
-				const cancelLbl = '[Esc] Cancel'
-				const totalW = saveLbl.length + 3 + cancelLbl.length
+				const acts = [{lbl: '[Ctrl+S] Save', col: canSave ? C.mint : C.dim, id: 'save_add_profile', em: canSave}]
+				if (ap.canDelete) {
+					acts.push({
+						lbl: ap.confirmDelete ? '[Ctrl+D] Confirm Delete!' : '[Ctrl+D] Delete',
+						col: ap.confirmDelete ? C.red : C.gold,
+						id: 'delete_profile',
+						em: Boolean(ap.confirmDelete)
+					})
+				}
+				acts.push({lbl: '[Esc] Cancel', col: C.dim, id: 'back', em: false})
+				const totalW = acts.reduce((acc, a) => acc + a.lbl.length, 0) + (acts.length - 1) * 3
 				let ax = centeredText && totalW <= bodyWidth ? start + floor((bodyWidth - totalW) / 2) : start
 				if (y < base - 1) {
-					put(ax, y, saveLbl, canSave ? C.mint : C.dim, undefined, canSave)
-					link(ax, y, saveLbl.length, 'save_add_profile')
-					ax += saveLbl.length + 3
-					if (ax + cancelLbl.length <= w - inset) {
-						put(ax, y, cancelLbl, C.dim)
-						link(ax, y, cancelLbl.length, 'back')
+					for (const a of acts) {
+						if (ax + a.lbl.length > w - inset && ax > start) break
+						put(ax, y, a.lbl, a.col, undefined, a.em)
+						link(ax, y, min(a.lbl.length, w - ax), a.id)
+						ax += a.lbl.length + 3
 					}
 					y++
 				}
@@ -742,12 +794,13 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 	const foot = w < 37
 		? (picker ? '↑↓ pick   Tab ask' : cfgMode ? 'Enter save  Esc back' : edit ? 'Enter open  Esc back' : working ? 'Esc stop' : 'Enter send  Esc back')
 		: picker ? '↑↓ select   Enter open   Tab ask'
-			: s.mode === 'add_profile' ? '↑↓/Tab field   Enter next/save   Ctrl+S save   Esc back'
+			: s.mode === 'add_profile' ? (s.addProfile?.canDelete ? '↑↓/Tab field   Ctrl+S save   Ctrl+D delete   Esc back' : '↑↓/Tab field   Enter next/save   Ctrl+S save   Esc back')
 				: s.mode === 'config' ? '↑↓ select   1-3 jump   D --danger   Esc picker'
 					: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? '↑↓ provider   Enter open   D --danger   Esc back' : '↑↓ model   L level   D --danger   P/B pull·build   Enter save   Esc providers')
-					: s.mode === 'hertz' ? 'M mint   R rotate   B bind   U url   Esc back'
-						: s.mode === 'services' ? 'R refresh   Esc back'
-							: edit ? '↑↓ choose   Enter open   Esc back'
+						: s.mode === 'hertz' ? 'M mint   R rotate   B bind   U url   Esc back'
+							: s.mode === 'services' ? 'R refresh   Esc back'
+								: (s.mode === 'shell' || s.mode === 'agent') ? '↑↓/PgUp·Dn scroll   Ctrl+E edit   Enter open   Esc back'
+									: edit ? '↑↓ choose   Enter open   Esc back'
 								: working ? 'Esc interrupt'
 									: 'Enter send   /provider   /config   Esc picker'
 	const side = s.motion === false ? 'F2 effects off' : 'F2 effects on'

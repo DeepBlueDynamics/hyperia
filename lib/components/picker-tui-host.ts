@@ -111,6 +111,7 @@ const compareSemver = (running: string, latest: string): number => {
 export interface CustomProfilePayload {
   kind: 'shell' | 'agent';
   name: string;
+  originalName?: string;
   executable: string;
   args: string;
   env: Record<string, string>;
@@ -130,6 +131,7 @@ export interface PickerTuiHostCallbacks {
   openUrlInPane: (url: string) => void;
   getDefaultBaseShell: () => string;
   saveCustomProfile: (payload: CustomProfilePayload) => void;
+  deleteCustomProfile: (name: string) => void;
 }
 
 export class PickerTuiHost {
@@ -147,6 +149,7 @@ export class PickerTuiHost {
   private n8Path = '';
   private localAgents: LocalAgentEntry[] = [];
   private pendingCustom: Array<{kind: 'shell' | 'agent'; name: string}> = [];
+  private pendingRemoved: Set<string> = new Set();
   private onWsList: (payload: {rows?: Array<{name: string; updatedAt?: string}>}) => void;
   private downPos: {x: number; y: number} | null = null;
   private boundEl: HTMLElement | null = null;
@@ -187,12 +190,21 @@ export class PickerTuiHost {
     this.boundEl.style.cursor = hit ? 'pointer' : '';
   };
   private onDomWheel = (e: WheelEvent) => {
-    if (this.disposed || this.app.state.mode !== 'chat') return;
-    if (e.deltaY === 0) return;
-    e.preventDefault();
-    void this.app.key('', {name: e.deltaY < 0 ? 'pageup' : 'pagedown'}, 3);
-    this.dirty = true;
-    this.paint();
+    if (this.disposed || e.deltaY === 0) return;
+    const mode = this.app.state.mode;
+    if (mode === 'chat') {
+      e.preventDefault();
+      void this.app.key('', {name: e.deltaY < 0 ? 'pageup' : 'pagedown'}, 3);
+      this.dirty = true;
+      this.paint();
+      return;
+    }
+    if (['shell', 'agent', 'web', 'restore', 'provider', 'config', 'add_profile'].includes(mode)) {
+      e.preventDefault();
+      void this.app.key('', {name: e.deltaY < 0 ? 'up' : 'down'}, 1);
+      this.dirty = true;
+      this.paint();
+    }
   };
 
   private cellFromClient(
@@ -309,7 +321,9 @@ export class PickerTuiHost {
   }
 
   private shellNames(): string[] {
-    const names = pickerShellProfiles(this.cb.getProfiles() || []).map((p: any) => String(p.name));
+    const names = pickerShellProfiles(this.cb.getProfiles() || [])
+      .map((p: any) => String(p.name))
+      .filter((n) => !this.pendingRemoved.has(n.toLowerCase()));
     const seen = new Set(names.map((n) => n.toLowerCase()));
     for (const item of this.pendingCustom) {
       if (item.kind === 'shell' && !seen.has(item.name.toLowerCase())) {
@@ -337,7 +351,7 @@ export class PickerTuiHost {
         continue;
       }
       if (p.kind === 'agent' || AGENT_NAMES.has(lower)) {
-        if (!seenMetal.has(lower)) {
+        if (!this.pendingRemoved.has(lower) && !seenMetal.has(lower)) {
           seenMetal.add(lower);
           metal.push({value: n, label: n, group: 'Local (metal)', badge: '[metal]'});
         }
@@ -404,6 +418,9 @@ export class PickerTuiHost {
     if (this.disposed) return;
     const loadedNames = new Set((this.cb.getProfiles() || []).map((p: any) => String(p?.name || '').toLowerCase()));
     this.pendingCustom = this.pendingCustom.filter((item) => !loadedNames.has(item.name.toLowerCase()));
+    for (const name of Array.from(this.pendingRemoved)) {
+      if (!loadedNames.has(name)) this.pendingRemoved.delete(name);
+    }
     const d = this.computeDefaults();
     this.app.setDefaults({
       shell: d.shell,
@@ -459,9 +476,71 @@ export class PickerTuiHost {
       this.cb.submitUrl(target);
       return null;
     }
+    if (mode === 'load_profile') {
+      const req = JSON.parse(value) as {kind: 'shell' | 'agent'; name: string};
+      const target = String(req.name || '').trim();
+      if (!target) return 'Select a profile first.';
+      if (target.startsWith('n8: ')) {
+        return 'Nemesis8 container providers are managed via `n8 build` — configure Ghost in /config.';
+      }
+      const profiles = this.cb.getProfiles() || [];
+      const found = profiles.find((p: any) => String(p?.name || '').toLowerCase() === target.toLowerCase());
+      if (found) {
+        const cfg = found.config || {};
+        const profileShell = String(cfg.shell || '');
+        const base = (profileShell.replace(/\\/g, '/').split('/').pop() || profileShell).toLowerCase();
+        const isKnownBaseShell = /^(pwsh|powershell|cmd|bash|zsh|fish|sh|wsl)(\.exe)?$/.test(base);
+        const useBase = req.kind === 'shell' && (Boolean(cfg.baseShell) || (!cfg.command && isKnownBaseShell));
+        const executable = useBase ? String(cfg.baseShell || profileShell) : profileShell;
+        const args = cfg.command
+          ? String(cfg.command)
+          : useBase
+            ? (Array.isArray(cfg.shellArgs) ? cfg.shellArgs : []).join(' ')
+            : (Array.isArray(cfg.shellArgs) ? cfg.shellArgs : []).join(', ');
+        this.app.openAddProfile(req.kind, this.cb.getDefaultBaseShell(), {
+          name: String(found.name),
+          originalName: String(found.name),
+          executable,
+          args,
+          env: cfg.env && typeof cfg.env === 'object' ? cfg.env : {},
+          canDelete: true
+        });
+        return null;
+      }
+      const local = this.localAgents.find((a) => a.name.toLowerCase() === target.toLowerCase());
+      if (local) {
+        this.app.openAddProfile('agent', '', {
+          name: local.name,
+          originalName: '',
+          executable: local.path || local.bin,
+          args: '',
+          env: {},
+          canDelete: false
+        });
+        return null;
+      }
+      return `Profile "${target}" not found.`;
+    }
+    if (mode === 'delete_profile') {
+      const req = JSON.parse(value) as {kind: 'shell' | 'agent'; name: string};
+      const target = String(req.name || '').trim();
+      if (!target) return 'No profile specified.';
+      this.cb.deleteCustomProfile(target);
+      this.pendingRemoved.add(target.toLowerCase());
+      this.pendingCustom = this.pendingCustom.filter((x) => x.name.toLowerCase() !== target.toLowerCase());
+      this.syncDefaults();
+      return `Removed "${target}".`;
+    }
     if (mode === 'add_profile') {
       const payload = JSON.parse(value) as CustomProfilePayload;
       this.cb.saveCustomProfile(payload);
+      this.pendingRemoved.delete(payload.name.toLowerCase());
+      if (payload.originalName && payload.originalName.toLowerCase() !== payload.name.toLowerCase()) {
+        this.pendingRemoved.add(payload.originalName.toLowerCase());
+        this.pendingCustom = this.pendingCustom.filter(
+          (x) => x.name.toLowerCase() !== payload.originalName?.toLowerCase()
+        );
+      }
       if (
         !this.pendingCustom.some((x) => x.kind === payload.kind && x.name.toLowerCase() === payload.name.toLowerCase())
       ) {
@@ -572,7 +651,12 @@ export class PickerTuiHost {
           const hit = hitTest(this.app.state, cols, rows, ev.x - 1, ev.y - 1);
           if (hit) void this.app.activate(hit);
         } else if (ev.press && (ev.button === 64 || ev.button === 65)) {
-          void this.app.key('', {name: ev.button === 64 ? 'pageup' : 'pagedown'}, 3);
+          const isChat = this.app.state.mode === 'chat';
+          void this.app.key(
+            '',
+            {name: ev.button === 64 ? (isChat ? 'pageup' : 'up') : isChat ? 'pagedown' : 'down'},
+            3
+          );
         }
       } else {
         const key = (ev.key || {}) as {name?: string; ctrl?: boolean; meta?: boolean; shift?: boolean};

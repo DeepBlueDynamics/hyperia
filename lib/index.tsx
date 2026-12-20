@@ -901,8 +901,8 @@ rpc.on(
   }
 );
 
-// The Hyperia Agent shell (sidecar /shell page) always gets its OWN tab,
-// labeled "Hyperia Agent" — and only one: re-opening focuses the existing tab.
+// Legacy /shell HTML app has been removed — redirect any old caller to a
+// native Hyperia TUI picker/Ghost tab instead of opening a broken web pane.
 const isHyperiaShellUrl = (u: string): boolean => {
   try {
     const parsed = new URL(u);
@@ -918,31 +918,7 @@ rpc.on('open web pane req', ({url, isAgentInitiated}: {url?: string; isAgentInit
   if (url) {
     const full = toNavigableUrl(url);
     if (isHyperiaShellUrl(full)) {
-      // One dedicated tab: focus it if it already exists anywhere.
-      const {termGroups} = store_.getState();
-      const existing = Object.values(termGroups.termGroups).find(
-        (g: any) => !g.parentUid && g.webUrl && isHyperiaShellUrl(g.webUrl)
-      );
-      if (existing) {
-        const uid = (existing as any).uid;
-        // Focus the existing agent tab — and force a REMOUNT to guarantee a
-        // live native view. A group restored from a crash (or whose view was
-        // reaped) is a zombie: webUrl set, tab drawn, but the WebContentsView
-        // gone — blank, un-right-clickable. term-group renders <WebPane> only
-        // when webUrl != null, so clearing then re-setting it unmounts +
-        // remounts the pane, whose componentDidMount re-creates the native
-        // view. A healthy tab just briefly re-mounts (page reloads) — the
-        // dedupe still beats stacking duplicate agent tabs.
-        // Only switch the human to the agent tab when a HUMAN asked to open it;
-        // an agent re-opening it refreshes in the background (focus-never-steal).
-        if (!isAgentInitiated) store_.dispatch({type: 'TERM_GROUP_ACTIVATE_WEB_TAB', uid} as any);
-        store_.dispatch({type: 'TERM_GROUP_SET_WEB_URL', uid, url: null} as any);
-        setTimeout(() => {
-          store_.dispatch({type: 'TERM_GROUP_SET_WEB_URL', uid, url: full} as any);
-        }, 0);
-        return;
-      }
-      store_.dispatch(termGroupActions.openWebPaneInNewTab(full, 'Hyperia Agent', isAgentInitiated) as any);
+      rpc.emit('new', {isNewGroup: true, profile: 'picker', isAgentInitiated});
       return;
     }
     store_.dispatch(termGroupActions.openWebPaneInNewTab(full, undefined, isAgentInitiated) as any);
