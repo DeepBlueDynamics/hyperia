@@ -996,7 +996,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				const hidden = max(0, allLines.length - 2)
 				const shownLines = expanded || allLines.length <= 2
 					? allLines
-					: (message.streaming ? allLines.slice(-2) : allLines.slice(0, 2))
+					: allLines.slice(0, 2)
 				const hitId = message.id ? ('toggle_think:' + message.id) : ''
 				for (let i = 0; i < shownLines.length; i++) {
 					const isLast = i === shownLines.length - 1

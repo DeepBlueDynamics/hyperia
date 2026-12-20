@@ -296,6 +296,16 @@ test('Thinking fills in with 🧠 collapsed to 2 lines (click expands), tool cal
 		// Stream multi-line thinking into a collapsible 🧠 section
 		activeWriter.send({type: 'thinking_start', id: 't1'})
 		activeWriter.send({type: 'thinking_delta', id: 't1', text: 'First thought line about the crawler.\nSecond thought line checking links.\nThird thought line hidden while collapsed.\nFourth thought line also hidden.'})
+		for (let i = 0; i < 40 && !app.state.history.some(h => h.kind === 'thinking' && h.text.includes('Fourth thought line')); i++) {
+			await new Promise(r => setTimeout(r, 5))
+		}
+		// While streaming and collapsed, stay pinned to top 2 lines (no scrolling) and increment +N lines
+		const streamingText = frame(app.state, 96, 30, 0).grid.map(chars).join('\n')
+		assert.ok(streamingText.includes('First thought line'), 'streaming collapsed thinking stays pinned to line 1')
+		assert.ok(streamingText.includes('Second thought line'), 'streaming collapsed thinking stays pinned to line 2')
+		assert.ok(!streamingText.includes('Third thought line'), 'streaming collapsed thinking does not scroll to line 3')
+		assert.ok(!streamingText.includes('Fourth thought line'), 'streaming collapsed thinking does not scroll to line 4')
+		assert.ok(streamingText.includes('+2 lines'), 'streaming collapsed thinking increments hidden line counter')
 		activeWriter.send({type: 'thinking_end', id: 't1'})
 		// Stream a web tool call + a watercooler event with explicit reason
 		activeWriter.send({type: 'tool_start', id: 'call1', name: 'web_pane_content'})
