@@ -322,6 +322,8 @@ test('Thinking fills in with 🧠 collapsed to 2 lines (click expands), tool cal
 		assert.ok(expandedText.includes('Third thought line'), 'clicking thinking expands hidden lines')
 		assert.ok(expandedText.includes('Fourth thought line'), 'all thinking lines visible when expanded')
 		assert.ok(expandedText.includes('collapse'), 'expanded thinking shows collapse hint')
+		const fourthRow = expandedText.split('\n').find(l => l.includes('Fourth thought line')) || ''
+		assert.ok(fourthRow.includes('collapse'), 'expanded thinking also shows collapse hint on the last line')
 
 		// 2. Tool call uses ⚙️ gears + 🌐 globe for web tools
 		assert.ok(collapsedText.includes('⚙️') || collapsedText.includes('⚙'), 'tool call uses gears tag')
@@ -393,6 +395,65 @@ test('tool_mount SSE event invokes onToolMount callback with srcdoc and records 
 		assert.equal(mounted[0].name, 'Live Clock')
 		assert.equal(mounted[0].srcdoc, '<h1>12:00</h1>')
 		assert.ok(app.state.history.some(h => h.kind === 'info' && h.text.includes('Mounted widget: Live Clock')))
+	} finally {
+		globalThis.fetch = origFetch
+	}
+})
+
+test('done with stop_reason max_tokens surfaces truncation guidance instead of silent completion', async () => {
+	let activeWriter = null
+	const origFetch = globalThis.fetch
+	globalThis.fetch = async (url) => {
+		const u = String(url)
+		if (u.includes('/api/ghost/debug')) {
+			return Response.json({state: 'idle', provider: 'ollama', model: 'glm-5.3-flash:cloud', ollama_reachable: true, model_installed: true})
+		}
+		if (u.includes('/api/ghost/chat')) {
+			const stream = new ReadableStream({
+				start(ctrl) {
+					activeWriter = {
+						send(obj) { ctrl.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`)) },
+						close() { ctrl.close() }
+					}
+				}
+			})
+			return new Response(stream, {status: 200, headers: {'content-type': 'text/event-stream'}})
+		}
+		return Response.json({})
+	}
+	try {
+		const app = controller({live: true, sidecarOrigin: 'http://127.0.0.1:9800', motion: false})
+		await app.activate('chat')
+		for (const ch of 'zip repo') await app.key(ch, {name: ch})
+		const turn1 = enter(app)
+		for (let i = 0; i < 40 && !activeWriter; i++) await new Promise(r => setTimeout(r, 5))
+		activeWriter.send({type: 'thinking_start', id: 'th1'})
+		activeWriter.send({type: 'thinking_delta', id: 'th1', text: 'long reasoning cut off'})
+		activeWriter.send({type: 'thinking_end', id: 'th1'})
+		activeWriter.send({type: 'done', stop_reason: 'max_tokens'})
+		activeWriter.close()
+		await turn1
+		assert.ok(
+			app.state.history.some(h => h.kind === 'info' && h.text.includes('output token limit while thinking')),
+			'thinking-only truncation must explain output token limit'
+		)
+		assert.ok(
+			!app.state.history.some(h => h.text === 'Completed with no text output.'),
+			'must not fall back to generic Completed with no text output on max_tokens'
+		)
+
+		activeWriter = null
+		for (const ch of 'continue') await app.key(ch, {name: ch})
+		const turn2 = enter(app)
+		for (let i = 0; i < 40 && !activeWriter; i++) await new Promise(r => setTimeout(r, 5))
+		activeWriter.send({type: 'text_delta', text: 'Partial answer before cutoff'})
+		activeWriter.send({type: 'done', stop_reason: 'max_tokens'})
+		activeWriter.close()
+		await turn2
+		assert.ok(
+			app.state.history.some(h => h.kind === 'info' && h.text.includes('Response hit the output token limit')),
+			'partial-text truncation must still notify user'
+		)
 	} finally {
 		globalThis.fetch = origFetch
 	}

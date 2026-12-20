@@ -634,14 +634,15 @@ After cleanup, reply to the human and end the turn."
             crate::models::default_context_tokens(door_config.small)
         };
         // Reserve headroom for the model's own output (including reasoning tokens
-        // for thinking models like gemma4 / qwen3). On a 16k window, 3072 tokens
-        // leaves ~13k for system + tools + history without truncating answers.
+        // for thinking models like glm-5.3-flash / gemma4 / qwen3). Cloud models
+        // (`effective_ctx == 0` or > 20k) get 16k output headroom so chain-of-thought
+        // doesn't exhaust the budget before the final answer is emitted.
         let out_reserve: u32 = if effective_ctx > 0 && effective_ctx <= 12288 {
-            1536
+            2048
         } else if effective_ctx > 0 && effective_ctx <= 20480 {
-            3072
-        } else {
             4096
+        } else {
+            16384
         };
         let prompt_budget = effective_ctx.saturating_sub(out_reserve as usize);
 
@@ -1203,7 +1204,7 @@ After cleanup, reply to the human and end the turn."
                 "content": full_text,
             }));
         }
-        if full_text.trim().is_empty() && turns > 1 && !stop_requested.load(Ordering::Relaxed) {
+        if full_text.trim().is_empty() && turns > 1 && stop_reason != "max_tokens" && !stop_requested.load(Ordering::Relaxed) {
             let note = "Finished the last tool step without a final reply — send \"continue\" to keep going.";
             let _ = tx.send(GhostEvent::TextDelta { text: note.to_string() }).await;
         }

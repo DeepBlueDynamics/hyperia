@@ -1000,7 +1000,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				const hitId = message.id ? ('toggle_think:' + message.id) : ''
 				for (let i = 0; i < shownLines.length; i++) {
 					const isLast = i === shownLines.length - 1
-					const hintText = expanded && i === 0 && allLines.length > 2
+					const hintText = expanded && allLines.length > 2 && (i === 0 || isLast)
 						? '▾ collapse'
 						: (!expanded && isLast && hidden > 0 ? `▸ +${hidden} lines` : '')
 					transcript.push({

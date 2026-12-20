@@ -131,9 +131,18 @@ impl AnthropicProvider {
             })
             .collect();
 
+        let model_lc = self.model.to_ascii_lowercase();
+        let anthropic_max_tokens = if model_lc.starts_with("claude-3-5-") {
+            max_tokens.min(8192)
+        } else if model_lc.starts_with("claude-3-") && !model_lc.starts_with("claude-3-7-") {
+            max_tokens.min(4096)
+        } else {
+            max_tokens
+        };
+
         let body = serde_json::json!({
             "model": self.model,
-            "max_tokens": max_tokens,
+            "max_tokens": anthropic_max_tokens,
             "system": system,
             "messages": messages,
             "tools": tool_defs,
@@ -1235,7 +1244,8 @@ impl OpenAIProvider {
         }
         let is_cloud = endpoint.contains("api.openai.com")
             || endpoint.contains("api.x.ai")
-            || endpoint.contains("generativelanguage.googleapis.com");
+            || endpoint.contains("generativelanguage.googleapis.com")
+            || crate::models::is_ollama_cloud_model(&model, &endpoint);
         let send_zero_temp = config.doors.enabled && !is_cloud;
         Self {
             // No request-level timeout on the client: a local model server can
@@ -1527,6 +1537,7 @@ impl OpenAIProvider {
                                         if let Some(finish_reason) = choice["finish_reason"].as_str() {
                                             let stop_reason = match finish_reason {
                                                 "tool_calls" => "tool_use",
+                                                "length" => "max_tokens",
                                                 _ => "end_turn",
                                             };
                                             let _ = tx.send(ProviderEvent::MessageStop { stop_reason: stop_reason.to_string() }).await;
@@ -1629,6 +1640,7 @@ impl OpenAIProvider {
             let mut item_to_call: std::collections::HashMap<String, String> = std::collections::HashMap::new();
             let mut active_calls: Vec<String> = Vec::new();
             let mut saw_tool_call = false;
+            let mut saw_max_tokens = false;
 
             while let Some(chunk) = stream.next().await {
                 let chunk = match chunk {
@@ -1705,6 +1717,11 @@ impl OpenAIProvider {
                                     let _ = tx.send(ProviderEvent::Usage { input_tokens: it, output_tokens: ot }).await;
                                 }
                             }
+                            "response.incomplete" => {
+                                if val["response"]["incomplete_details"]["reason"].as_str() == Some("max_output_tokens") {
+                                    saw_max_tokens = true;
+                                }
+                            }
                             "response.failed" => {
                                 let msg = val["response"]["error"]["message"]
                                     .as_str()
@@ -1725,7 +1742,13 @@ impl OpenAIProvider {
             for id in active_calls {
                 let _ = tx.send(ProviderEvent::ToolCallEnd { id }).await;
             }
-            let stop = if saw_tool_call { "tool_use" } else { "end_turn" };
+            let stop = if saw_tool_call {
+                "tool_use"
+            } else if saw_max_tokens {
+                "max_tokens"
+            } else {
+                "end_turn"
+            };
             let _ = tx.send(ProviderEvent::MessageStop { stop_reason: stop.to_string() }).await;
         });
 
@@ -1745,7 +1768,7 @@ impl OpenAIProvider {
     ) -> anyhow::Result<mpsc::Receiver<ProviderEvent>> {
         let (tx, rx) = mpsc::channel(128);
         let base = self.endpoint.trim_end_matches('/').trim_end_matches("/v1");
-        let is_cloud_tag = self.model.to_ascii_lowercase().ends_with("cloud");
+        let is_cloud_tag = crate::models::is_ollama_cloud_model(&self.model, &self.endpoint);
 
         // Pre-flight /api/ps check (fast, best-effort) to show live loading state.
         if is_cloud_tag {
@@ -1787,13 +1810,7 @@ impl OpenAIProvider {
         }
 
         let ollama_messages = build_ollama_native_messages(system, messages);
-        let mut options = serde_json::json!({
-            "num_ctx": 16384,
-            "num_predict": if max_tokens > 0 { max_tokens.max(2048) } else { 4096 },
-        });
-        if self.send_zero_temp && !tools.is_empty() {
-            options["temperature"] = serde_json::json!(0);
-        }
+        let options = build_ollama_chat_options(is_cloud_tag, max_tokens, self.send_zero_temp, !tools.is_empty());
         let mut body = serde_json::json!({
             "model": self.model,
             "messages": ollama_messages,
@@ -1933,6 +1950,7 @@ impl OpenAIProvider {
             let mut sent_thinking_start = false;
             let mut saw_tool_call = false;
             let mut saw_done = false;
+            let mut done_reason: Option<String> = None;
             let mut tool_seq: u64 = 0;
             let think_id = format!(
                 "think_{}",
@@ -2047,6 +2065,9 @@ impl OpenAIProvider {
                         }
                         if val["done"].as_bool() == Some(true) {
                             saw_done = true;
+                            if let Some(dr) = val["done_reason"].as_str().filter(|s| !s.is_empty()) {
+                                done_reason = Some(dr.to_string());
+                            }
                             let input_tokens = val["prompt_eval_count"].as_u64().unwrap_or(0);
                             let output_tokens = val["eval_count"].as_u64().unwrap_or(0);
                             if input_tokens > 0 || output_tokens > 0 {
@@ -2095,7 +2116,7 @@ impl OpenAIProvider {
                 return;
             }
             // Never promote private `thinking` into the user-facing final answer.
-            let stop_reason = if saw_tool_call { "tool_use" } else { "end_turn" };
+            let stop_reason = ollama_stop_reason(saw_tool_call, done_reason.as_deref());
             let _ = tx
                 .send(ProviderEvent::MessageStop {
                     stop_reason: stop_reason.to_string(),
@@ -2375,4 +2396,80 @@ fn build_openai_messages(system: &str, messages: &[serde_json::Value]) -> Vec<se
     }
 
     out
+}
+
+/// Build the `options` object for Ollama's native `POST /api/chat`.
+///
+/// - Cloud tags (`:cloud` / `-cloud` / `ollama.com`): omit `num_ctx` so Ollama
+///   Cloud uses the model's full native context window, and give at least 16k
+///   `num_predict` headroom so reasoning/thinking tokens never starve the answer.
+/// - Local models: keep explicit `num_ctx: 16384` (avoiding Ollama's 4096
+///   default that causes 400 prompt-too-long errors) and at least 4096
+///   `num_predict`, plus `temperature: 0` when tool doors request determinism.
+fn build_ollama_chat_options(
+    is_cloud: bool,
+    max_tokens: u32,
+    send_zero_temp: bool,
+    has_tools: bool,
+) -> serde_json::Value {
+    let mut options = if is_cloud {
+        serde_json::json!({
+            "num_predict": max_tokens.max(16384),
+        })
+    } else {
+        serde_json::json!({
+            "num_ctx": 16384,
+            "num_predict": if max_tokens > 0 { max_tokens.max(4096) } else { 4096 },
+        })
+    };
+    if send_zero_temp && has_tools && !is_cloud {
+        options["temperature"] = serde_json::json!(0);
+    }
+    options
+}
+
+/// Map Ollama's final `done_reason` into Ghost's normalized stop reason.
+fn ollama_stop_reason(saw_tool_call: bool, done_reason: Option<&str>) -> &'static str {
+    if saw_tool_call {
+        "tool_use"
+    } else if done_reason == Some("length") {
+        "max_tokens"
+    } else {
+        "end_turn"
+    }
+}
+
+#[cfg(test)]
+mod ollama_budget_tests {
+    use super::*;
+
+    #[test]
+    fn cloud_ollama_options_do_not_clamp_ctx_or_truncate_thinking() {
+        let opts = build_ollama_chat_options(true, 3072, true, true);
+        assert!(opts.get("num_ctx").is_none(), "cloud tags must not be clamped to 16384 num_ctx");
+        assert!(
+            opts["num_predict"].as_u64().unwrap_or(0) >= 16384,
+            "cloud tags must have generous num_predict headroom for thinking + answer"
+        );
+        assert!(
+            opts.get("temperature").is_none(),
+            "cloud reasoning models must not be forced to temperature 0"
+        );
+    }
+
+    #[test]
+    fn local_ollama_options_preserve_ctx_and_bump_predict() {
+        let opts = build_ollama_chat_options(false, 3072, true, true);
+        assert_eq!(opts["num_ctx"].as_u64(), Some(16384));
+        assert_eq!(opts["num_predict"].as_u64(), Some(4096));
+        assert_eq!(opts["temperature"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn ollama_done_reason_length_maps_to_max_tokens() {
+        assert_eq!(ollama_stop_reason(false, Some("length")), "max_tokens");
+        assert_eq!(ollama_stop_reason(false, Some("stop")), "end_turn");
+        assert_eq!(ollama_stop_reason(false, None), "end_turn");
+        assert_eq!(ollama_stop_reason(true, Some("length")), "tool_use");
+    }
 }

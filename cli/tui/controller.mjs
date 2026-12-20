@@ -1769,6 +1769,10 @@ export function controller({
 					record('error', single(ev.message || 'Ghost turn ended with an error.').slice(0, 260))
 				} else if (ev.stop_reason === 'watercooler') {
 					if (!watercoolerNotice) handleWatercooler({summary: ev.message || 'Paused to check in with you'})
+				} else if (ev.stop_reason === 'max_tokens') {
+					record('info', sawText
+						? 'Response hit the output token limit — send "continue" to keep going.'
+						: 'Model hit the output token limit while thinking — send "continue" or try a different model via /provider.')
 				} else if (!sawText && state.history.at(-1)?.kind !== 'error') {
 					record('info', 'Completed with no text output.')
 				}

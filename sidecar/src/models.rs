@@ -149,10 +149,20 @@ pub fn uses_max_completion_tokens(endpoint: &str) -> bool {
 /// True for Ollama, any OpenAI-compatible endpoint that is NOT
 /// api.openai.com (llama.cpp, vLLM, …), or a model name carrying a small-
 /// parameter tag.
+/// True when an Ollama model tag or endpoint runs in Ollama Cloud rather than
+/// on a local GPU (e.g. `glm-5.3-flash:cloud`, `qwen3-coder:480b-cloud`,
+/// `deepseek-v3.2:cloud`, or `https://ollama.com`). Cloud models have large
+/// native context windows and should not be clamped to local small-model limits.
+pub fn is_ollama_cloud_model(model: &str, endpoint: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    let e = endpoint.trim().to_ascii_lowercase();
+    m.ends_with(":cloud") || m.ends_with("-cloud") || e.contains("ollama.com")
+}
+
 pub fn is_small_model(provider: &str, model: &str, endpoint: &str) -> bool {
     let p = provider.trim().to_lowercase();
     if p == "ollama" {
-        return true;
+        return !is_ollama_cloud_model(model, endpoint);
     }
     if p == "openai" && !endpoint.contains("api.openai.com") {
         return true;
@@ -189,6 +199,10 @@ mod tests {
         assert!(is_small_model("openai", "whatever", "http://localhost:8080"));
         assert!(!is_small_model("openai", "gpt-4o", "https://api.openai.com"));
         assert!(!is_small_model("anthropic", "claude-sonnet-5", "https://api.anthropic.com"));
+        assert!(!is_small_model("ollama", "glm-5.3-flash:cloud", "http://localhost:11434"));
+        assert!(!is_small_model("ollama", "qwen3-coder:480b-cloud", "http://localhost:11434"));
+        assert!(is_ollama_cloud_model("glm-5.3-flash:cloud", "http://localhost:11434"));
+        assert!(!is_ollama_cloud_model("qwen3:8b", "http://localhost:11434"));
     }
 
     #[test]
