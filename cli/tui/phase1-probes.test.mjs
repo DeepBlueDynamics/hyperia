@@ -351,3 +351,49 @@ test('Thinking fills in with 🧠 collapsed to 2 lines (click expands), tool cal
 		globalThis.fetch = origFetch
 	}
 })
+
+test('tool_mount SSE event invokes onToolMount callback with srcdoc and records mounted notice', async () => {
+	const mounted = []
+	let activeWriter = null
+	const origFetch = globalThis.fetch
+	globalThis.fetch = async (url) => {
+		const u = String(url)
+		if (u.includes('/api/ghost/debug')) {
+			return Response.json({state: 'idle', provider: 'ollama', model: 'test-model', ollama_reachable: true, model_installed: true})
+		}
+		if (u.includes('/api/ghost/chat')) {
+			const stream = new ReadableStream({
+				start(ctrl) {
+					activeWriter = {
+						send(obj) { ctrl.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`)) },
+						close() { ctrl.close() }
+					}
+				}
+			})
+			return new Response(stream, {status: 200, headers: {'content-type': 'text/event-stream'}})
+		}
+		return Response.json({})
+	}
+	try {
+		const app = controller({
+			live: true,
+			sidecarOrigin: 'http://127.0.0.1:9800',
+			motion: false,
+			onToolMount: m => mounted.push(m)
+		})
+		await app.activate('chat')
+		for (const ch of 'make a clock') await app.key(ch, {name: ch})
+		const turn = enter(app)
+		for (let i = 0; i < 40 && !activeWriter; i++) await new Promise(r => setTimeout(r, 5))
+		activeWriter.send({type: 'tool_mount', id: 'm1', name: 'Live Clock', srcdoc: '<h1>12:00</h1>', height: 220, exposes: [], permits: []})
+		activeWriter.send({type: 'done', stop_reason: 'end_turn'})
+		activeWriter.close()
+		await turn
+		assert.equal(mounted.length, 1)
+		assert.equal(mounted[0].name, 'Live Clock')
+		assert.equal(mounted[0].srcdoc, '<h1>12:00</h1>')
+		assert.ok(app.state.history.some(h => h.kind === 'info' && h.text.includes('Mounted widget: Live Clock')))
+	} finally {
+		globalThis.fetch = origFetch
+	}
+})

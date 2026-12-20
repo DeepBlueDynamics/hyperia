@@ -19,8 +19,8 @@ import type {CloneLaunch} from '../utils/clone-launch';
 import {readLastUsedShell} from '../utils/picker-shell';
 import {restoredTabName} from '../utils/restored-tab-name';
 import {savedBirthSize} from '../utils/saved-birth-size';
-import {bindRestoredTab} from '../utils/tab-autosave';
-import {openTabDisplayNames} from '../utils/tab-display-name';
+import {bindRestoredTab, getTabAutosave} from '../utils/tab-autosave';
+import {findOpenSavedTabUid, openTabDisplayNames} from '../utils/tab-display-name';
 import findBySession, {countPathHorizontalStacks} from '../utils/term-groups';
 import {filterLayoutToTab} from '../utils/workspace-tab';
 
@@ -406,13 +406,21 @@ export function exitActiveTermGroup() {
 // save-time checkbox choices; the session actions execute it once.
 export function restoreTabState(layout: any, name?: string) {
   return (dispatch: HyperDispatch, getState: () => HyperState) => {
-    // #183: disambiguate against the names OTHER open tabs actually SHOW. A
-    // non-renamed tab has no tabName (its name comes from the session), so read
-    // resolved display names here, not tabName — otherwise a restored copy kept
-    // the original's name when the original stayed open.
+    // If this saved tab is already open in the window, switch directly to it
+    // (like switching to an existing webpane tab) instead of opening a duplicate.
     let finalName = name;
     if (name) {
       const s = getState();
+      const existingRootUid = findOpenSavedTabUid(
+        name,
+        s.termGroups.termGroups,
+        s.sessions.sessions,
+        (uid) => getTabAutosave(uid)?.name
+      );
+      if (existingRootUid) {
+        dispatch(setActiveGroup(existingRootUid));
+        return;
+      }
       finalName = restoredTabName(name, openTabDisplayNames(s.termGroups.termGroups, s.sessions.sessions));
     }
     dispatch({

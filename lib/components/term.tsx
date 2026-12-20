@@ -228,6 +228,13 @@ export default class Term extends React.PureComponent<
     // This is how a custom shell runs e.g. `ssh …` reliably.
     baseShell: string;
     command: string;
+    mountedWidget: {
+      id: string;
+      name: string;
+      srcdoc: string;
+      height: number;
+      collapsed: boolean;
+    } | null;
   }
 > {
   termRef: HTMLElement | null;
@@ -307,7 +314,14 @@ export default class Term extends React.PureComponent<
     envVars: [] as {key: string; val: string}[],
     editingOriginalName: undefined as string | undefined,
     baseShell: '',
-    command: ''
+    command: '',
+    mountedWidget: null as {
+      id: string;
+      name: string;
+      srcdoc: string;
+      height: number;
+      collapsed: boolean;
+    } | null
   };
 
   labelRef = React.createRef<HTMLDivElement>();
@@ -423,6 +437,18 @@ export default class Term extends React.PureComponent<
       deleteCustomProfile: (name: string) => {
         if (!name.trim()) return;
         ipcRenderer.send('remove-profile', name.trim());
+      },
+      onToolMount: (m) => {
+        const clampedH = Math.max(96, Math.min(420, Number(m.height) || 240));
+        this.setState({
+          mountedWidget: {
+            id: m.id,
+            name: m.name || 'Widget',
+            srcdoc: m.srcdoc,
+            height: clampedH,
+            collapsed: false
+          }
+        });
       }
     });
   };
@@ -431,6 +457,9 @@ export default class Term extends React.PureComponent<
     if (!this.pickerTui) return;
     this.pickerTui.dispose();
     this.pickerTui = null;
+    if (this.state.mountedWidget) {
+      this.setState({mountedWidget: null});
+    }
   };
 
   // ── Drag-and-drop file copy ──────────────────────────────────────────────
@@ -473,7 +502,7 @@ export default class Term extends React.PureComponent<
   }
 
   onFileDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (this.isPaneLabelDrag(e)) {
+    if (this.isPaneLabelDrag(e) || (this.pickerTui && this.isFileDrag(e))) {
       e.preventDefault();
       e.stopPropagation();
       e.dataTransfer.dropEffect = 'copy';
@@ -501,10 +530,25 @@ export default class Term extends React.PureComponent<
       e.stopPropagation();
       this.setDropAffordance(false);
       const txt = e.dataTransfer.getData('application/x-hyperia-pane') || e.dataTransfer.getData('text/plain');
-      if (txt) this.props.onData(txt);
+      if (txt) {
+        if (this.pickerTui) this.pickerTui.pasteText(txt);
+        else this.props.onData(txt);
+      }
       // A drop is a direct human gesture on THIS pane — focus it so the next
       // keystroke (usually Enter to send the dropped handle) lands here.
       // Human-initiated, so it doesn't violate focus-never-steal.
+      (this.props as any).onActive?.();
+      this.focus();
+      return;
+    }
+    if (this.pickerTui && this.isFileDrag(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.setDropAffordance(false);
+      const paths = Array.from(e.dataTransfer.files || [])
+        .map((f) => webUtils.getPathForFile(f))
+        .filter(Boolean);
+      if (paths.length) this.pickerTui.pasteText(paths.join(' '));
       (this.props as any).onActive?.();
       this.focus();
       return;
@@ -3797,6 +3841,46 @@ export default class Term extends React.PureComponent<
             {this.renderNavigatorFooter()}
           </div>
         )}
+        {this.state.mountedWidget && (
+          <div className="hy-ghost-widget">
+            <div className="hy-ghost-widget-bar">
+              <span className="hy-ghost-widget-title">🧩 {this.state.mountedWidget.name}</span>
+              <span className="hy-ghost-widget-actions">
+                <button
+                  type="button"
+                  className="hy-ghost-widget-btn"
+                  onClick={() =>
+                    this.setState((prev) =>
+                      prev.mountedWidget
+                        ? {mountedWidget: {...prev.mountedWidget, collapsed: !prev.mountedWidget.collapsed}}
+                        : null
+                    )
+                  }
+                >
+                  {this.state.mountedWidget.collapsed ? 'Expand' : 'Collapse'}
+                </button>
+                <button
+                  type="button"
+                  className="hy-ghost-widget-btn hy-ghost-widget-close"
+                  onClick={() => this.setState({mountedWidget: null})}
+                  title="Close widget"
+                >
+                  ×
+                </button>
+              </span>
+            </div>
+            {!this.state.mountedWidget.collapsed && (
+              <iframe
+                key={this.state.mountedWidget.id || this.state.mountedWidget.name}
+                title={this.state.mountedWidget.name}
+                sandbox="allow-scripts"
+                srcDoc={this.state.mountedWidget.srcdoc}
+                className="hy-ghost-widget-frame"
+                style={{height: `${this.state.mountedWidget.height}px`}}
+              />
+            )}
+          </div>
+        )}
         <div
           ref={this.onTermWrapperRef}
           className={'term_fit term_wrapper hy-term-canvas ' + (this.state.isDirNavigatorOpen ? 'term_dimmed' : '')}
@@ -4093,6 +4177,68 @@ export default class Term extends React.PureComponent<
             position: relative;
             overflow: hidden;
             box-sizing: border-box;
+          }
+
+          .hy-ghost-widget {
+            flex: 0 0 auto;
+            display: flex;
+            flex-direction: column;
+            border-bottom: 1px solid var(--border-neutral, #26313d);
+            background: #0b1015;
+            z-index: 5;
+          }
+
+          .hy-ghost-widget-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 4px 10px;
+            font-size: 12px;
+            color: #6cf8d4;
+            background: #10161d;
+            border-bottom: 1px solid #1e2832;
+            user-select: none;
+          }
+
+          .hy-ghost-widget-title {
+            font-weight: 600;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+          }
+
+          .hy-ghost-widget-actions {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+          }
+
+          .hy-ghost-widget-btn {
+            background: transparent;
+            border: 1px solid #2a3744;
+            border-radius: 4px;
+            color: #9aa4b6;
+            font-size: 11px;
+            padding: 1px 7px;
+            cursor: pointer;
+          }
+
+          .hy-ghost-widget-btn:hover {
+            color: #e9edf4;
+            border-color: #6cf8d4;
+          }
+
+          .hy-ghost-widget-close {
+            font-size: 13px;
+            line-height: 1;
+            padding: 1px 6px;
+          }
+
+          .hy-ghost-widget-frame {
+            width: 100%;
+            border: 0;
+            display: block;
+            background: #0b1015;
           }
 
           .term_wrapper.term_fit {

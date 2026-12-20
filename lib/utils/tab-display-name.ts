@@ -58,3 +58,33 @@ export function openTabDisplayNames(termGroups: Record<string, any>, sessions: R
     .map((u) => resolveTabDisplayName(termGroups[u], termGroups, sessions))
     .filter(Boolean);
 }
+
+// Find an already-open root tab matching a saved-tab name so selecting an
+// already-open saved tab switches straight to it instead of duplicating it.
+// Matches an explicit autosave binding first (even if the tab was renamed),
+// then falls back to the tab's resolved display name.
+export function findOpenSavedTabUid(
+  savedName: string,
+  termGroups: Record<string, any>,
+  sessions: Record<string, any>,
+  getAutosaveName?: (rootUid: string) => string | undefined | null
+): string | null {
+  const target = String(savedName || '')
+    .trim()
+    .toLowerCase();
+  if (!target) return null;
+  const roots = Object.keys(termGroups).filter((u) => termGroups[u] && !termGroups[u].parentUid);
+  if (getAutosaveName) {
+    for (const u of roots) {
+      const bound = String(getAutosaveName(u) || '')
+        .trim()
+        .toLowerCase();
+      if (bound && bound === target) return u;
+    }
+  }
+  for (const u of roots) {
+    const shown = resolveTabDisplayName(termGroups[u], termGroups, sessions).trim().toLowerCase();
+    if (shown && shown === target) return u;
+  }
+  return null;
+}

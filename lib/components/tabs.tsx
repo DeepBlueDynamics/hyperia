@@ -535,7 +535,7 @@ const Tabs = forwardRef<HTMLElement, TabsProps>((props, ref) => {
                     <div
                       key={ws.name}
                       onClick={() => rpc.emit('restore tab workspace', {name: ws.name})}
-                      title={`Restore into a new tab · ${ws.panes} pane${ws.panes === 1 ? '' : 's'}${
+                      title={`Switch to tab if open, or restore into a new tab · ${ws.panes} pane${ws.panes === 1 ? '' : 's'}${
                         ws.webPanes ? ` + ${ws.webPanes} web` : ''
                       }`}
                       className="hy-tabs-savedRow"

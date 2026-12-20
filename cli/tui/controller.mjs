@@ -139,6 +139,8 @@ export function controller({
 	open = async (_mode, _value, _live) => 'Preview only.',
 	/** @type {(mode: string, live: boolean) => Promise<string[]>} */
 	options = async (_mode, _live) => [],
+	/** @type {((mount: {id: string, name: string, srcdoc: string, height: number, exposes: string[], permits: string[]}) => void) | null} */
+	onToolMount = null,
 	initialState = {},
 	onChange = () => {}
 } = {}) {
@@ -618,6 +620,21 @@ export function controller({
 					record('tool', single(ev.name).slice(0, 120))
 				} else if (ev.type === 'watercooler') {
 					handleWatercooler(ev)
+				} else if (ev.type === 'tool_mount') {
+					if (typeof onToolMount === 'function') {
+						const name = single(ev.name || 'Widget')
+						onToolMount({
+							id: String(ev.id || ''),
+							name,
+							srcdoc: String(ev.srcdoc || ''),
+							height: Number(ev.height || 240),
+							exposes: Array.isArray(ev.exposes) ? ev.exposes : [],
+							permits: Array.isArray(ev.permits) ? ev.permits : []
+						})
+						record('info', `Mounted widget: ${name}`)
+					} else {
+						record('info', 'HTML widget available in Hyperia.')
+					}
 				} else if (ev.type === 'status') {
 					state.busyLabel = single(ev.text || 'Working…').slice(0, 80)
 				} else if (ev.type === 'error') {
@@ -1720,7 +1737,20 @@ export function controller({
 				showWidget(ev)
 				break
 			case 'tool_mount':
-				record('info', 'HTML widget available in Hyperia.')
+				if (typeof onToolMount === 'function') {
+					const name = single(ev.name || 'Widget')
+					onToolMount({
+						id: String(ev.id || ''),
+						name,
+						srcdoc: String(ev.srcdoc || ''),
+						height: Number(ev.height || 240),
+						exposes: Array.isArray(ev.exposes) ? ev.exposes : [],
+						permits: Array.isArray(ev.permits) ? ev.permits : []
+					})
+					record('info', `Mounted widget: ${name}`)
+				} else {
+					record('info', 'HTML widget available in Hyperia.')
+				}
 				break
 			case 'retrying':
 				state.busyLabel = 'Retrying…'

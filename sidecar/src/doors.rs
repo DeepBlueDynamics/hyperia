@@ -354,7 +354,7 @@ pub const DOORS: &[Door] = &[
     Door {
         name: "media",
         description: "Local offline audio: speak text aloud via Kokoro TTS",
-        ghost_tools: &[],
+        ghost_tools: &["hyperia_spoken_summary"],
         mcp_tools: &["hyperia_spoken_summary"],
     },
 ];
@@ -742,7 +742,7 @@ mod tests {
     #[test]
     fn expected_door_counts_per_surface() {
         // Messaging (shared) and sticky_runs (MCP-only) extend the original 8 Ghost / 11 MCP doors.
-        assert_eq!(doors_for(Surface::Ghost).count(), 9, "ghost door count");
+        assert_eq!(doors_for(Surface::Ghost).count(), 10, "ghost door count");
         assert_eq!(doors_for(Surface::Mcp).count(), 13, "mcp door count");
         assert_eq!(GHOST_CORE.len(), 12, "ghost core count");
         assert_eq!(MCP_CORE.len(), 14, "mcp core count");

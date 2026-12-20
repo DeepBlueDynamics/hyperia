@@ -3,7 +3,7 @@
 import test from 'ava';
 
 import {restoredTabName} from '../../lib/utils/restored-tab-name';
-import {openTabDisplayNames, resolveTabDisplayName} from '../../lib/utils/tab-display-name';
+import {findOpenSavedTabUid, openTabDisplayNames, resolveTabDisplayName} from '../../lib/utils/tab-display-name';
 
 const termGroups: Record<string, any> = {
   rootRenamed: {uid: 'rootRenamed', parentUid: null, tabName: 'Bob', children: ['leafA']},
@@ -38,4 +38,16 @@ test('openTabDisplayNames includes auto-named tabs, so a restored copy collides'
   // Restoring the non-renamed tab while the original is open now gets a suffix
   // (previously it kept the same name because tabName was empty).
   t.is(restoredTabName('Massive Alpaca', open), 'Massive Alpaca (2)');
+});
+
+test('findOpenSavedTabUid matches by autosave binding first, then display name', (t) => {
+  const autosaves: Record<string, string> = {rootRenamed: 'Saved Alpha'};
+  t.is(
+    findOpenSavedTabUid('Saved Alpha', termGroups, sessions, (uid) => autosaves[uid]),
+    'rootRenamed'
+  );
+  t.is(findOpenSavedTabUid('bob', termGroups, sessions), 'rootRenamed');
+  t.is(findOpenSavedTabUid('Massive Alpaca', termGroups, sessions), 'rootAuto');
+  t.is(findOpenSavedTabUid('example.com', termGroups, sessions), 'rootWeb');
+  t.is(findOpenSavedTabUid('Not Open', termGroups, sessions), null);
 });

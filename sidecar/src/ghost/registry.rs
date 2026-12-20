@@ -160,6 +160,7 @@ impl ToolRegistry {
         defs.push(docker_run_def());
         defs.push(help_def());
         defs.push(tool_mount_def());
+        defs.push(spoken_summary_def());
         let dynamic = self.dynamic.lock().unwrap();
         for dt in dynamic.iter() {
             defs.push(dt.def.clone());
@@ -237,6 +238,7 @@ impl ToolRegistry {
             "model_catalog" => return model_catalog(input),
             "docker_run" => return self.handle_docker_run(input).await,
             "help" => return help_text(),
+            "hyperia_spoken_summary" => return self.handle_spoken_summary(input).await,
             _ => {}
         }
 
@@ -296,6 +298,31 @@ impl ToolRegistry {
             return serde_json::json!({ "error": msg }).to_string();
         }
         docker_run(input).await
+    }
+
+    async fn handle_spoken_summary(&self, input: &serde_json::Value) -> String {
+        let text = input["text"].as_str().unwrap_or("").trim();
+        if text.is_empty() {
+            return "Error: 'text' must not be empty.".into();
+        }
+        let base = format!("http://127.0.0.1:{}", self.http_port);
+        let body = serde_json::json!({
+            "text": text,
+            "voice": input.get("voice").and_then(|v| v.as_str()),
+            "speed": input.get("speed").and_then(|v| v.as_f64()),
+            "frame": input.get("frame").and_then(|v| v.as_bool()),
+        });
+        match self
+            .client
+            .post(format!("{base}/api/tts"))
+            .timeout(std::time::Duration::from_secs(120))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) => resp.text().await.unwrap_or_default(),
+            Err(e) => format!("Error calling /api/tts: {e}"),
+        }
     }
 
     async fn handle_memory_recall(&self, input: &serde_json::Value) -> String {
@@ -2018,6 +2045,24 @@ fn memory_embody_def() -> ToolDef {
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {}
+        }),
+    }
+}
+
+fn spoken_summary_def() -> ToolDef {
+    ToolDef {
+        name: "hyperia_spoken_summary".into(),
+        description: "Speak a short spoken summary ALOUD on the host machine's speakers via local offline Kokoro TTS (no cloud, no consent needed). Automatically adds radio callsign framing (so do NOT include callsigns or 'over and out' in text; pass frame=false for raw speech). Great for audio summaries, voice announcements, or reading answers aloud."
+            .into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "text": { "type": "string", "description": "Short summary text to speak aloud" },
+                "voice": { "type": "string", "description": "Optional Kokoro English voice or blend (e.g. 'af_heart' or 'af_heart:0.6,am_adam:0.4')" },
+                "speed": { "type": "number", "description": "Optional speaking speed 0.5–2.0 (default 1.0)" },
+                "frame": { "type": "boolean", "description": "Default true (radio callsign preamble/sign-off); set false for raw speech" }
+            },
+            "required": ["text"]
         }),
     }
 }

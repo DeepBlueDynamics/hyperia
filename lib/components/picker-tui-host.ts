@@ -132,6 +132,14 @@ export interface PickerTuiHostCallbacks {
   getDefaultBaseShell: () => string;
   saveCustomProfile: (payload: CustomProfilePayload) => void;
   deleteCustomProfile: (name: string) => void;
+  onToolMount?: (mount: {
+    id: string;
+    name: string;
+    srcdoc: string;
+    height: number;
+    exposes: string[];
+    permits: string[];
+  }) => void;
 }
 
 export class PickerTuiHost {
@@ -279,6 +287,7 @@ export class PickerTuiHost {
       },
       options: (mode: string) => this.loadOptions(mode),
       open: (mode: string, value: string) => this.handleOpen(mode, value),
+      onToolMount: cb.onToolMount,
       onChange: () => {
         this.dirty = true;
         this.persistPaneSession();
@@ -692,6 +701,14 @@ export class PickerTuiHost {
       ? 'irm https://deepbluedynamics.com/hyperia/install.ps1 | iex'
       : 'curl -fsSL https://deepbluedynamics.com/hyperia/install.sh | sh';
     return `Hyperia v${running} installed · v${latest} available. Update in a shell: ${cmd}`;
+  }
+
+  pasteText(text: string) {
+    if (this.disposed || !text) return;
+    // eslint-disable-next-line no-control-regex
+    const clean = text.replace(/\x1b/g, '');
+    if (!clean) return;
+    this.handleData(`\x1b[200~${clean}\x1b[201~`);
   }
 
   handleData(chunk: string) {
