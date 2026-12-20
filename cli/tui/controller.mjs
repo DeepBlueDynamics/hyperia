@@ -159,6 +159,7 @@ export function controller({
 		loadingOptions: false,
 		inPane: false,
 		waiting: false,
+		widget: null,
 		notice: live ? warning : '',
 		motion,
 		menuAlign: 'left',
@@ -1303,52 +1304,162 @@ export function controller({
 			onChange()
 		}
 	}
+	function syncWidgetField() {
+		if (!widget || widget.kind !== 'form') return
+		const f = widget.fields[widget.fieldIndex]
+		if (f) f.value = state.input
+	}
+	function focusWidgetField(idx) {
+		if (!widget || widget.kind !== 'form' || !widget.fields.length) return
+		syncWidgetField()
+		const n = widget.fields.length
+		widget.fieldIndex = ((idx % n) + n) % n
+		set(widget.fields[widget.fieldIndex].value || '')
+	}
 	function showWidget(event) {
 		const data = event.input || {}
-		const id = event.id || data.id
-		widget = {id, kind: event.kind}
+		const id = event.id || data.id || 'widget'
+		if (state.mode !== 'chat') state.mode = 'chat'
 		state.waiting = true
-		if (event.kind === 'picker' && Array.isArray(data.options)) {
-			widget.options = data.options
-			record('info', single(data.prompt || 'Choose an option'))
-			data.options.forEach((opt, i) => record('info', (i + 1) + '. ' + single(opt.label || opt.value)))
-			state.notice = 'Type an option number · Enter send · Esc dismiss'
+		if (event.kind === 'picker' && Array.isArray(data.options) && data.options.length > 0) {
+			widget = {
+				id,
+				kind: 'picker',
+				prompt: single(data.prompt || 'Choose an option'),
+				options: data.options.map(opt => ({
+					label: single(opt?.label ?? opt?.value ?? ''),
+					value: opt?.value ?? opt?.label ?? ''
+				})),
+				selected: 0,
+				sending: false
+			}
+			set('')
+			state.notice = '↑↓ select or type option number · Enter send · Esc dismiss'
 		} else if (event.kind === 'button') {
-			record('info', single(data.hint || '') + ' ' + single(data.label || 'Confirm'))
-			state.notice = 'Type yes and press Enter · Esc dismiss'
-		} else if (event.kind === 'input' && data.kind !== 'password') {
-			record('info', single(data.prompt || 'Input requested'))
-			state.notice = 'Enter reply · Esc dismiss · visible input only'
+			widget = {
+				id,
+				kind: 'button',
+				label: single(data.label || 'Confirm'),
+				hint: single(data.hint || ''),
+				sending: false
+			}
+			set('')
+			state.notice = 'Enter confirm · Esc dismiss'
+		} else if (event.kind === 'input') {
+			const inputKind = data.kind === 'password' ? 'password' : data.kind === 'number' ? 'number' : 'text'
+			const masked = inputKind === 'password'
+			const defVal = masked ? '' : single(data.default ?? '')
+			widget = {
+				id,
+				kind: 'input',
+				inputKind,
+				masked,
+				prompt: single(data.prompt || (masked ? 'Enter secret' : 'Input requested')),
+				sending: false
+			}
+			set(defVal)
+			state.notice = masked ? 'Masked input · Enter send · Esc dismiss' : 'Enter reply · Esc dismiss'
+		} else if (event.kind === 'form' && Array.isArray(data.fields) && data.fields.length > 0) {
+			const fields = data.fields.map((f, i) => {
+				const fKind = f?.kind === 'password' ? 'password' : f?.kind === 'number' ? 'number' : 'text'
+				return {
+					id: String(f?.id || ('field_' + i)),
+					label: single(f?.label || f?.id || ('Field ' + (i + 1))),
+					kind: fKind,
+					masked: fKind === 'password',
+					placeholder: single(f?.placeholder || (fKind === 'password' ? 'Enter secret…' : 'Type value…')),
+					value: fKind === 'password' ? '' : single(f?.default ?? '')
+				}
+			})
+			widget = {
+				id,
+				kind: 'form',
+				prompt: single(data.prompt || 'Fill form'),
+				submitLabel: single(data.submit_label || 'Submit'),
+				fields,
+				fieldIndex: 0,
+				sending: false
+			}
+			set(fields[0]?.value || '')
+			state.notice = '↑↓/Tab field · Enter next/submit · Ctrl+S submit · Esc dismiss'
 		} else {
-			widget.kind = 'unsupported'
-			record('info', 'This widget requires the Hyperia desktop UI. Esc dismisses it.')
+			widget = {id, kind: 'unsupported', prompt: single(data.prompt || 'Widget'), sending: false}
+			record('info', 'Unsupported widget (' + single(event.kind || 'unknown') + '). Esc dismisses it.')
 			state.notice = 'Esc dismiss'
 		}
+		state.widget = widget
 		state.scroll = 0
 	}
 	async function respond(dismissed = false) {
 		if (!widget || widget.sending) return
 		const current = widget
 		let value = state.input
-		if (!dismissed) {
+		let isDismissed = Boolean(dismissed)
+		if (!isDismissed) {
 			if (current.kind === 'picker') {
-				const index = Number(value) - 1
-				if (!Number.isInteger(index) || !current.options[index]) return
-				value = current.options[index].value
+				const raw = state.input.trim()
+				if (raw) {
+					const index = Number(raw) - 1
+					if (!Number.isInteger(index) || !current.options[index]) return
+					value = current.options[index].value
+				} else {
+					const opt = current.options[current.selected]
+					if (!opt) return
+					value = opt.value
+				}
 			} else if (current.kind === 'button') {
-				if (value.toLowerCase() !== 'yes') return
-				value = 'clicked'
-			} else if (current.kind !== 'input') return
+				const raw = state.input.trim().toLowerCase()
+				if (raw === 'n' || raw === 'no') {
+					isDismissed = true
+				} else if (raw === '' || raw === 'y' || raw === 'yes') {
+					value = 'clicked'
+				} else return
+			} else if (current.kind === 'input') {
+				if (current.inputKind === 'password') {
+					value = state.input.trim()
+				} else if (current.inputKind === 'number') {
+					const trimmed = state.input.trim()
+					const num = Number(trimmed)
+					value = trimmed !== '' && Number.isFinite(num) ? num : trimmed
+				} else {
+					value = state.input
+				}
+			} else if (current.kind === 'form') {
+				syncWidgetField()
+				const obj = {}
+				for (const f of current.fields) {
+					if (f.kind === 'password') {
+						obj[f.id] = String(f.value || '').trim()
+					} else if (f.kind === 'number') {
+						const trimmed = String(f.value || '').trim()
+						const num = Number(trimmed)
+						obj[f.id] = trimmed !== '' && Number.isFinite(num) ? num : trimmed
+					} else {
+						obj[f.id] = String(f.value || '')
+					}
+				}
+				value = obj
+			} else return
 		}
 		current.sending = true
 		try {
-			const payload = dismissed ? {id: current.id, dismissed: true} : {id: current.id, value}
+			const payload = isDismissed ? {id: current.id, dismissed: true} : {id: current.id, value}
 			const answer = await (await post('ui-response', payload)).json()
 			if (!answer.ok) throw new Error()
 			if (current !== widget) return
+			const hadSecret = current.kind === 'input' ? Boolean(current.masked)
+				: current.kind === 'form' ? current.fields.some(f => f.masked) : false
+			if (current.kind === 'form') {
+				for (const f of current.fields) {
+					if (f.masked) f.value = ''
+				}
+			}
 			set('')
 			widget = null
+			state.widget = null
 			state.waiting = false
+			if (isDismissed) record('info', 'Dismissed widget.')
+			else if (hadSecret) record('info', 'Submitted secret securely.')
 			state.notice = 'Esc stop'
 		} catch {
 			current.sending = false
@@ -1494,6 +1605,7 @@ export function controller({
 	function finish() {
 		active = null
 		widget = null
+		state.widget = null
 		state.waiting = false
 		set('')
 		state.busy = false
@@ -1507,6 +1619,7 @@ export function controller({
 		job.abort.abort()
 		active = null
 		widget = null
+		state.widget = null
 		state.waiting = false
 		state.busy = false
 		state.busyLabel = ''
@@ -1702,6 +1815,27 @@ export function controller({
 		onChange()
 	}
 	async function activate(mode) {
+		if (widget && !paste && typeof mode === 'string' && mode.startsWith('widget:')) {
+			if (mode === 'widget:dismiss') return respond(true)
+			if (mode === 'widget:confirm' && widget.kind === 'button') return respond(false)
+			if (mode === 'widget:submit' && (widget.kind === 'input' || widget.kind === 'form')) return respond(false)
+			if (mode.startsWith('widget:opt:') && widget.kind === 'picker') {
+				const idx = Number(mode.slice(11))
+				if (Number.isInteger(idx) && widget.options[idx]) {
+					widget.selected = idx
+					set('')
+					return respond(false)
+				}
+			}
+			if (mode.startsWith('widget:field:') && widget.kind === 'form') {
+				const idx = Number(mode.slice(13))
+				if (Number.isInteger(idx) && widget.fields[idx]) {
+					focusWidgetField(idx)
+					onChange()
+				}
+			}
+			return
+		}
 		if (!mode || state.busy || widget || paste) return
 		if (mode === 'pick') return switchTo('pick')
 		if (mode === 'motion') { state.motion = !state.motion; return }
@@ -1945,6 +2079,13 @@ export function controller({
 		if (name === 'paste-end') { paste = false; return }
 		if (paste) {
 			if (state.busy && !widget) return
+			if (widget) {
+				if (widget.kind === 'input' || widget.kind === 'form' || widget.kind === 'picker') {
+					if (!enter && name !== 'tab' && !ctrl && !meta && ch && !ch.includes('\x1b')) edit(single(ch))
+					if (widget.kind === 'form') syncWidgetField()
+				}
+				return
+			}
 			if (state.mode === 'pick') switchTo('chat')
 			if (enter || name === 'tab') edit(' ')
 			else if (!ctrl && !meta && ch && !ch.includes('\x1b')) edit(single(ch))
@@ -1969,6 +2110,59 @@ export function controller({
 			return
 		}
 		const text = !ctrl && !meta && ch && !ch.includes('\x1b') ? single(ch) : ''
+
+		// ── Active inline Ghost widget (show_input / show_picker / show_button / show_form) ──
+		if (widget) {
+			if (name === 'escape') return respond(true)
+			if (widget.kind === 'input') {
+				if (enter) return respond(false)
+				edit(text, name, ctrl)
+				return
+			}
+			if (widget.kind === 'button') {
+				if (enter) return respond(false)
+				if (!state.input && text.toLowerCase() === 'y') return respond(false)
+				if (!state.input && text.toLowerCase() === 'n') return respond(true)
+				edit(text, name, ctrl)
+				return
+			}
+			if (widget.kind === 'picker') {
+				const n = widget.options.length
+				if ((name === 'up' || name === 'down') && n > 0) {
+					widget.selected = (widget.selected + (name === 'up' ? -1 : 1) + n) % n
+					set('')
+					return
+				}
+				if (enter) return respond(false)
+				edit(text, name, ctrl)
+				const typed = Number(state.input.trim())
+				if (Number.isInteger(typed) && typed >= 1 && typed <= n) widget.selected = typed - 1
+				return
+			}
+			if (widget.kind === 'form') {
+				if (ctrl && name === 's') return respond(false)
+				if (name === 'down' || (name === 'tab' && !k.shift)) {
+					focusWidgetField(widget.fieldIndex + 1)
+					return
+				}
+				if (name === 'up' || (name === 'tab' && k.shift)) {
+					focusWidgetField(widget.fieldIndex - 1)
+					return
+				}
+				if (enter) {
+					syncWidgetField()
+					if (widget.fieldIndex < widget.fields.length - 1) {
+						focusWidgetField(widget.fieldIndex + 1)
+						return
+					}
+					return respond(false)
+				}
+				edit(text, name, ctrl)
+				syncWidgetField()
+				return
+			}
+			return
+		}
 
 		// ── /config hub ──────────────────────────────────────────────────────
 		if (state.mode === 'config') {

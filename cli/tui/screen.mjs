@@ -229,7 +229,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		put(start, rowY, clip(prefix, bodyWidth), active ? C.mint : C.dim, bg, active)
 		const valStr = safe(rawVal || '')
 		const shown = masked ? '•'.repeat(cells(valStr).length) : valStr
-		const cIdx = cells(shown.slice(0, s.cursor ?? shown.length)).length
+		const cIdx = cells(valStr.slice(0, s.cursor ?? valStr.length)).length
 		const off = max(0, cIdx - availW + 1)
 		const slice = cells(shown).slice(off, off + availW).join('').replace(/\0/g, '')
 		const vx = start + prefixCells
@@ -787,6 +787,127 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 	const notice = s.notice && !(s.notice === 'Esc stop' && working) ? words(s.notice, w - inset * 2).slice(0, min(2, max(0, base - y))) : []
 	let bottom = base - notice.length
 	if (notice.length) notice.forEach((line, i) => put(inset, bottom + i, line, C.gold))
+	const activeWidget = chat && s.widget && s.widget.kind !== 'unsupported' ? s.widget : null
+	if (activeWidget && bottom - y >= 2) {
+		const wx = inset
+		const ww = max(12, w - inset * 2)
+		const maxCardH = max(2, bottom - y)
+		const renderWidgetField = (rowY, label, rawVal, placeholder, focused, masked, clickId, submitId = '') => {
+			const prefix = (focused ? '▸ ' : '  ') + label + ': '
+			const submitLbl = focused && submitId && ww >= prefix.length + 12 ? '[Enter]' : ''
+			const prefixCells = cells(prefix).length
+			const rightReserve = submitLbl ? submitLbl.length + 1 : 0
+			const availW = max(1, ww - prefixCells - rightReserve - 1)
+			const bg = focused ? '12332f' : C.field
+			put(wx, rowY, ' '.repeat(ww), C.ink, bg, false)
+			put(wx, rowY, clip(prefix, ww), focused ? C.mint : C.dim, bg, focused)
+			const valStr = safe(rawVal || '')
+			const shown = masked ? '•'.repeat(cells(valStr).length) : valStr
+			const cIdx = focused ? cells(valStr.slice(0, s.cursor ?? valStr.length)).length : 0
+			const off = focused ? max(0, cIdx - availW + 1) : 0
+			const slice = cells(shown).slice(off, off + availW).join('').replace(/\0/g, '')
+			const vx = wx + prefixCells
+			if (!shown) put(vx, rowY, clip(placeholder, availW), C.dim, bg, false)
+			else put(vx, rowY, slice, C.ink, bg, false)
+			if (focused) {
+				const cx = vx + cIdx - off
+				if (cx >= wx && cx < wx + ww - rightReserve) {
+					const ch = cells(shown)[cIdx] || ' '
+					put(cx, rowY, ch, C.dark, C.mint, false)
+				}
+			}
+			if (clickId) link(wx, rowY, ww - rightReserve, clickId)
+			if (submitLbl) {
+				const sx = wx + ww - submitLbl.length
+				put(sx, rowY, submitLbl, C.blue, bg, false)
+				link(sx, rowY, submitLbl.length, submitId)
+			}
+		}
+		const cardRows = []
+		if (activeWidget.kind === 'input') {
+			cardRows.push({type: 'header', text: activeWidget.prompt || (activeWidget.masked ? 'Enter secret' : 'Input requested')})
+			cardRows.push({type: 'input'})
+		} else if (activeWidget.kind === 'button') {
+			cardRows.push({type: 'header', text: activeWidget.label || 'Confirm'})
+			if (activeWidget.hint && maxCardH >= 3) cardRows.push({type: 'hint', text: activeWidget.hint})
+			cardRows.push({type: 'button'})
+		} else if (activeWidget.kind === 'picker') {
+			cardRows.push({type: 'header', text: activeWidget.prompt || 'Choose an option'})
+			const opts = Array.isArray(activeWidget.options) ? activeWidget.options : []
+			const optBudget = max(1, min(opts.length, maxCardH - 1))
+			const win = scrollWindow(opts.length, optBudget, activeWidget.selected ?? 0)
+			if (win.above > 0) cardRows.push({type: 'more', text: `↑ ${win.above} more`})
+			for (let i = win.offset; i < win.offset + win.count; i++) cardRows.push({type: 'opt', idx: i, opt: opts[i]})
+			if (win.below > 0) cardRows.push({type: 'more', text: `↓ ${win.below} more`})
+		} else if (activeWidget.kind === 'form') {
+			cardRows.push({type: 'header', text: activeWidget.prompt || 'Fill form'})
+			const fields = Array.isArray(activeWidget.fields) ? activeWidget.fields : []
+			const fieldBudget = max(1, min(fields.length, maxCardH - 2))
+			const win = scrollWindow(fields.length, fieldBudget, activeWidget.fieldIndex ?? 0)
+			if (win.above > 0) cardRows.push({type: 'more', text: `↑ ${win.above} more`})
+			for (let i = win.offset; i < win.offset + win.count; i++) cardRows.push({type: 'field', idx: i, field: fields[i]})
+			if (win.below > 0) cardRows.push({type: 'more', text: `↓ ${win.below} more`})
+			cardRows.push({type: 'form_actions'})
+		}
+		const usedH = min(cardRows.length, maxCardH)
+		const cardTop = bottom - usedH
+		for (let r = 0; r < usedH; r++) {
+			const rowY = cardTop + r
+			const spec = cardRows[r]
+			if (spec.type === 'header') {
+				const dismissLbl = ww >= 24 ? '[Esc] Dismiss' : '[Esc]'
+				const titleText = '◈ ' + safe(spec.text || 'Widget')
+				put(wx, rowY, ' '.repeat(ww), C.mint, C.field, false)
+				put(wx, rowY, clip(titleText, max(1, ww - dismissLbl.length - 1)), C.mint, C.field, true)
+				const dx = wx + ww - dismissLbl.length
+				put(dx, rowY, dismissLbl, C.dim, C.field, false)
+				link(dx, rowY, dismissLbl.length, 'widget:dismiss')
+			} else if (spec.type === 'hint') {
+				put(wx, rowY, ' '.repeat(ww), C.dim, C.field, false)
+				put(wx + 2, rowY, clip(safe(spec.text), max(1, ww - 3)), C.dim, C.field, false)
+			} else if (spec.type === 'more') {
+				put(wx, rowY, ' '.repeat(ww), C.low, C.field, false)
+				put(wx + 2, rowY, clip(spec.text, max(1, ww - 3)), C.low, C.field, false)
+			} else if (spec.type === 'input') {
+				const lbl = activeWidget.masked ? 'Secret' : activeWidget.inputKind === 'number' ? 'Number' : 'Value'
+				const ph = activeWidget.masked ? 'Paste or type secret (masked)…' : 'Type reply and press Enter…'
+				renderWidgetField(rowY, lbl, s.input, ph, true, Boolean(activeWidget.masked), '', 'widget:submit')
+			} else if (spec.type === 'button') {
+				put(wx, rowY, ' '.repeat(ww), C.ink, C.field, false)
+				const okLbl = ' [Enter] ' + clip(safe(activeWidget.label || 'Confirm'), max(6, ww - 26)) + ' '
+				put(wx + 1, rowY, okLbl, C.mint, '12332f', true)
+				link(wx + 1, rowY, cells(okLbl).length, 'widget:confirm')
+				const cancelX = wx + 1 + cells(okLbl).length + 2
+				if (cancelX + 13 <= wx + ww) {
+					put(cancelX, rowY, '[Esc] Dismiss', C.dim, C.field, false)
+					link(cancelX, rowY, 13, 'widget:dismiss')
+				}
+			} else if (spec.type === 'opt') {
+				const curr = spec.idx === (activeWidget.selected ?? 0)
+				const bg = curr ? '12332f' : C.field
+				const lineText = `${curr ? '› ' : '  '}${spec.idx + 1}. ${safe(spec.opt?.label || spec.opt?.value || '')}`
+				put(wx, rowY, ' '.repeat(ww), curr ? C.mint : C.ink, bg, curr)
+				put(wx, rowY, clip(lineText, ww), curr ? C.mint : C.ink, bg, curr)
+				link(wx, rowY, ww, 'widget:opt:' + spec.idx)
+			} else if (spec.type === 'field') {
+				const curr = spec.idx === (activeWidget.fieldIndex ?? 0)
+				const f = spec.field
+				const rawVal = curr ? s.input : (f.value || '')
+				renderWidgetField(rowY, f.label, rawVal, f.placeholder, curr, Boolean(f.masked), 'widget:field:' + spec.idx, '')
+			} else if (spec.type === 'form_actions') {
+				put(wx, rowY, ' '.repeat(ww), C.ink, C.field, false)
+				const subLbl = ' [Ctrl+S] ' + clip(safe(activeWidget.submitLabel || 'Submit'), max(6, ww - 28)) + ' '
+				put(wx + 1, rowY, subLbl, C.mint, '12332f', true)
+				link(wx + 1, rowY, cells(subLbl).length, 'widget:submit')
+				const cancelX = wx + 1 + cells(subLbl).length + 2
+				if (cancelX + 13 <= wx + ww) {
+					put(cancelX, rowY, '[Esc] Dismiss', C.dim, C.field, false)
+					link(cancelX, rowY, 13, 'widget:dismiss')
+				}
+			}
+		}
+		bottom = max(y, cardTop - (cardTop > y ? 1 : 0))
+	}
 	const transcript = []
 	if (chat) {
 		const history = s.history || []
@@ -846,15 +967,17 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		}
 	}
 	// The bottom Hyperia Ghost entry bar is ONLY for Ghost chat (and [Tab] from picker).
-	// Menu/form modes render their own inline input boxes above and never hijack this box.
-	const hint = chat ? 'Ask Hyperia… (/provider, /config, /help)' : 'Ask Hyperia about this tab…'
+	// Menu/form modes and inline Ghost widgets render their own input boxes above and never hijack this box.
+	const widgetOwnsInput = Boolean(chat && s.widget)
+	const hint = widgetOwnsInput ? 'Respond in widget above · Esc dismiss'
+		: chat ? 'Ask Hyperia… (/provider, /config, /help)' : 'Ask Hyperia about this tab…'
 	const prompt = picker ? '[Tab]' : ''
 	const avail = w - 2 * inset - 2 - prompt.length - (prompt ? 1 : 0)
-	put(inset, inputY, '❯', chat || picker ? C.mint : C.low, undefined, chat || picker)
+	put(inset, inputY, '❯', (chat && !widgetOwnsInput) || picker ? C.mint : C.low, undefined, (chat && !widgetOwnsInput) || picker)
 	if (picker) link(inset, inputY, w - inset * 2, 'chat')
 	if (prompt) right(inputY, prompt, selected === 5 ? C.mint : C.blue)
-	const focus = (chat || (picker && selected === 5)) && !working
-	const input = chat ? safe(s.input || '') : ''
+	const focus = ((chat && !widgetOwnsInput) || (picker && selected === 5)) && !working
+	const input = chat && !widgetOwnsInput ? safe(s.input || '') : ''
 	const idx = cells(input.slice(0, s.cursor ?? input.length)).length
 	const offset = max(0, idx - avail + 1)
 	const content = cells(input).slice(offset, offset + avail).join('').replace(/\0/g, '')
@@ -875,6 +998,13 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 								: (s.mode === 'shell' || s.mode === 'agent') ? '↑↓/PgUp·Dn scroll   Ctrl+E edit   Enter open   Esc back'
 									: edit ? '↑↓ choose   Enter open   Esc back'
 								: working ? 'Esc interrupt'
+									: widgetOwnsInput ? (
+										s.widget?.kind === 'picker' ? '↑↓/1-9 select   Enter confirm   Esc dismiss'
+											: s.widget?.kind === 'button' ? 'Enter/Y confirm   Esc dismiss'
+												: s.widget?.kind === 'form' ? '↑↓/Tab field   Ctrl+S submit   Esc dismiss'
+													: s.widget?.masked ? 'Masked input   Enter submit   Esc dismiss'
+														: 'Enter submit   Esc dismiss'
+									)
 									: 'Enter send   /provider   /config   Esc picker'
 	const side = s.motion === false ? 'F2 effects off' : 'F2 effects on'
 	const alignLabel = (edit || cfgMode) ? (centeredText ? 'F3 align: center' : 'F3 align: left') : ''

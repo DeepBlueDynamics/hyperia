@@ -154,3 +154,110 @@ test('Ghost approval wake-up records notice in transcript and /cd rotates sessio
 	assert.equal(app.state.session.workspaceLabel, 'dbd-site')
 	assert.notEqual(app.state.session.id, prevSid)
 })
+
+test('Inline Ghost widgets support password show_input (masked), show_form, arrow-key show_picker, and Enter show_button', async () => {
+	const uiReplies = []
+	let activeWriter = null
+	const origFetch = globalThis.fetch
+	globalThis.fetch = async (url, init = {}) => {
+		const u = String(url)
+		if (u.includes('/api/ghost/debug')) {
+			return Response.json({state: 'idle', provider: 'ollama', model: 'test-model', ollama_reachable: true, model_installed: true})
+		}
+		if (u.includes('/api/ghost/ui-response')) {
+			uiReplies.push(JSON.parse(init.body))
+			return new Response(JSON.stringify({ok: true}), {status: 200, headers: {'content-type': 'application/json'}})
+		}
+		if (u.includes('/api/ghost/chat')) {
+			const stream = new ReadableStream({
+				start(ctrl) {
+					activeWriter = {
+						send(obj) { ctrl.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`)) },
+						close() { ctrl.close() }
+					}
+				}
+			})
+			return new Response(stream, {status: 200, headers: {'content-type': 'text/event-stream'}})
+		}
+		return new Response('{}', {status: 200, headers: {'content-type': 'application/json'}})
+	}
+	try {
+		const app = controller({live: true, sidecarOrigin: 'http://127.0.0.1:9800', motion: false})
+		await app.activate('chat')
+		for (const ch of 'wire steve') await app.key(ch, {name: ch})
+		const turn = enter(app)
+		for (let i = 0; i < 40 && !activeWriter; i++) await new Promise(r => setTimeout(r, 5))
+		assert.ok(activeWriter, 'chat SSE stream should open')
+
+		// 1. show_input(kind="password"): renders masked bullets, supports bracketed paste, never leaks secret
+		activeWriter.send({type: 'show_widget', id: 'steve_tok', kind: 'input', input: {id: 'steve_tok', prompt: 'Steve operator token', kind: 'password'}})
+		for (let i = 0; i < 40 && !app.state.widget; i++) await new Promise(r => setTimeout(r, 5))
+		assert.equal(app.state.widget?.kind, 'input')
+		assert.equal(app.state.widget?.masked, true)
+		await app.key('', {name: 'paste-start'})
+		for (const ch of 'tok-secret-999') await app.key(ch, {name: ch})
+		await app.key('\r', {name: 'return'})
+		await app.key('', {name: 'paste-end'})
+		const pwdFrame = frame(app.state, 96, 28, 0)
+		const pwdText = pwdFrame.grid.map(chars).join('\n')
+		assert.ok(pwdText.includes('Steve operator token'), 'widget prompt should render inline')
+		assert.ok(pwdText.includes('••••••••••••••'), 'password input must render masked dots')
+		assert.ok(!pwdText.includes('tok-secret-999'), 'plaintext password must never render anywhere in frame')
+		await enter(app)
+		assert.deepEqual(uiReplies.at(-1), {id: 'steve_tok', value: 'tok-secret-999'})
+		assert.equal(app.state.widget, null)
+		assert.equal(app.state.input, '')
+		assert.ok(!app.state.history.some(h => String(h.text).includes('tok-secret-999')), 'secret must never leak into history')
+
+		// 2. show_picker: arrow-key selection submits highlighted value
+		activeWriter.send({type: 'show_widget', id: 'pick1', kind: 'picker', input: {prompt: 'Select target', options: [{label: 'Steve', value: 'steve'}, {label: 'Trek', value: 'trek'}]}})
+		for (let i = 0; i < 40 && !app.state.widget; i++) await new Promise(r => setTimeout(r, 5))
+		assert.equal(app.state.widget?.kind, 'picker')
+		await app.key('', {name: 'down'})
+		await enter(app)
+		assert.deepEqual(uiReplies.at(-1), {id: 'pick1', value: 'trek'})
+
+		// 3. show_button: Enter confirms directly without typing "yes"
+		activeWriter.send({type: 'show_widget', id: 'btn1', kind: 'button', input: {label: 'Connect Steve', hint: 'Uses operator bearer token'}})
+		for (let i = 0; i < 40 && !app.state.widget; i++) await new Promise(r => setTimeout(r, 5))
+		const btnFrame = frame(app.state, 96, 28, 0)
+		assert.ok(btnFrame.hits.some(h => h.id === 'widget:confirm'), 'button widget should expose clickable confirm target')
+		await enter(app)
+		assert.deepEqual(uiReplies.at(-1), {id: 'btn1', value: 'clicked'})
+
+		// 4. show_form: multi-field form with text + masked password field
+		activeWriter.send({
+			type: 'show_widget',
+			id: 'form1',
+			kind: 'form',
+			input: {
+				prompt: 'Configure Ferricula',
+				submit_label: 'Save',
+				fields: [
+					{id: 'url', label: 'URL', kind: 'text', default: 'http://127.0.0.1:18875'},
+					{id: 'token', label: 'Token', kind: 'password'}
+				]
+			}
+		})
+		for (let i = 0; i < 40 && !app.state.widget; i++) await new Promise(r => setTimeout(r, 5))
+		assert.equal(app.state.widget?.kind, 'form')
+		assert.equal(app.state.input, 'http://127.0.0.1:18875')
+		await app.key('', {name: 'tab'})
+		for (const ch of 'op-pass-42') await app.key(ch, {name: ch})
+		const formFrame = frame(app.state, 96, 28, 0)
+		const formText = formFrame.grid.map(chars).join('\n')
+		assert.ok(formText.includes('http://127.0.0.1:18875'), 'text field value should render')
+		assert.ok(formText.includes('••••••••••'), 'password field in form must render masked')
+		assert.ok(!formText.includes('op-pass-42'), 'password field plaintext must never render')
+		await app.key('', {name: 's', ctrl: true})
+		assert.deepEqual(uiReplies.at(-1), {id: 'form1', value: {url: 'http://127.0.0.1:18875', token: 'op-pass-42'}})
+		assert.ok(!app.state.history.some(h => String(h.text).includes('op-pass-42')), 'form password must never leak into history')
+
+		activeWriter.send({type: 'done', stop_reason: 'end_turn'})
+		activeWriter.close()
+		await turn
+		assert.equal(app.state.busy, false)
+	} finally {
+		globalThis.fetch = origFetch
+	}
+})
