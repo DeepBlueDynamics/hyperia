@@ -126,11 +126,12 @@ async function standIn(t, chat, initialConfig = {provider: 'anthropic', model: '
 		let raw = ''
 		for await (const part of req) raw += part
 		const data = raw ? JSON.parse(raw) : null
-		calls.push([req.url, req.method, data])
-		if (req.url === '/api/ghost/debug') return res.end(JSON.stringify(config))
-		if (req.url === '/api/ghost/stop') return res.end('ok')
-		if (req.url === '/api/ghost/ui-response') return res.end('{"ok":true}')
-		if (req.url === '/api/ghost/chat') {
+		const parsedUrl = new URL(req.url, 'http://127.0.0.1')
+		calls.push([parsedUrl.pathname, req.method, data, parsedUrl.searchParams.get('session_id')])
+		if (parsedUrl.pathname === '/api/ghost/debug') return res.end(JSON.stringify(config))
+		if (parsedUrl.pathname === '/api/ghost/stop') return res.end('ok')
+		if (parsedUrl.pathname === '/api/ghost/ui-response') return res.end('{"ok":true}')
+		if (parsedUrl.pathname === '/api/ghost/chat') {
 			res.writeHead(200, {'content-type': 'text/event-stream'})
 			res.flushHeaders()
 			return chat(res, data)
@@ -147,7 +148,7 @@ async function standIn(t, chat, initialConfig = {provider: 'anthropic', model: '
 		if (prev === undefined) delete process.env.HYPERIA_MCP_URL
 		else process.env.HYPERIA_MCP_URL = prev
 	})
-	const app = controller({live: true})
+	const app = controller({live: true, sessionId: 'pane-test-1', getWorkspace: () => '/workspace/hyperia'})
 	await app.connect()
 	press(app, 'tab')
 	return {app, calls, config}
@@ -156,7 +157,7 @@ const sse = event => 'data: ' + JSON.stringify(event) + '\r\n\r\n'
 
 test('Live chat supports all configured providers, parses fragmented SSE and filters controls', async t => {
 	const {app, calls, config} = await standIn(t, (res, data) => {
-		assert.deepEqual(data, {message: 'hello'})
+		assert.deepEqual(data, {message: 'hello', session_id: 'pane-test-1', workspace: '/workspace/hyperia'})
 		const payload = Buffer.from(': ping\r\n\r\n' + [
 			{type: 'tool_start', name: 'terminal_screen', id: '1'},
 			{type: 'tool_result', name: 'terminal_screen', output: 'PRIVATE OUTPUT', input: {secret: 'SECRET'}},
@@ -171,6 +172,7 @@ test('Live chat supports all configured providers, parses fragmented SSE and fil
 	assert.equal(app.state.provider, 'anthropic')
 	assert.equal(app.state.model, 'claude-haiku-4-5')
 	assert.deepEqual(calls.map(c => c[0]), ['/api/ghost/debug'])
+	assert.equal(calls[0][3], 'pane-test-1')
 	await press(app, 'return')
 	assert.equal(calls.length, 1)
 	type(app, 'hello')
@@ -192,6 +194,20 @@ test('Live chat supports all configured providers, parses fragmented SSE and fil
 	assert.equal(calls.filter(c => c[1] === 'POST').length, 1)
 })
 
+test('Live Update action asks the Ghost agent to check the installed version', async t => {
+	let seenMessage = ''
+	const {app} = await standIn(t, (res, data) => {
+		seenMessage = data.message
+		res.end(sse({type: 'text_delta', text: 'Hyperia v0.21.14 is up to date.'}) + sse({type: 'done'}))
+	})
+	press(app, 'escape')
+	await app.activate('update')
+	assert.equal(app.state.mode, 'chat')
+	assert.match(seenMessage, /version/i)
+	assert.match(seenMessage, /deepbluedynamics\.com\/api\/hyperia\/version/)
+	assert.equal(app.state.history.at(-1).text, 'Hyperia v0.21.14 is up to date.')
+})
+
 test('Esc requests stop only on a turn initiated by this client', async t => {
 	let connected
 	const received = new Promise(resolve => { connected = resolve })
@@ -205,7 +221,9 @@ test('Esc requests stop only on a turn initiated by this client', async t => {
 	await press(app, 'escape')
 	await running
 	assert.equal(app.state.busy, false)
-	assert.equal(calls.filter(c => c[0] === '/api/ghost/stop').length, 1)
+	const stops = calls.filter(c => c[0] === '/api/ghost/stop')
+	assert.equal(stops.length, 1)
+	assert.deepEqual(stops[0][2], {session_id: 'pane-test-1'})
 	press(app, 'escape')
 	assert.equal(app.state.mode, 'pick')
 })
@@ -224,7 +242,7 @@ test('Interactive Ghost picker only submits the chosen value', async t => {
 	assert.match(app.state.notice, /option number/)
 	type(app, '2')
 	await press(app, 'return')
-	assert.deepEqual(calls.at(-1), ['/api/ghost/ui-response', 'POST', {id: 'choice', value: 'xyz'}])
+	assert.deepEqual(calls.at(-1).slice(0, 3), ['/api/ghost/ui-response', 'POST', {id: 'choice', value: 'xyz'}])
 	response.end(sse({type: 'done'}))
 	await running
 	assert.equal(app.state.busy, false)

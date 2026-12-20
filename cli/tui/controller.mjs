@@ -4,7 +4,7 @@
 const modes = ['web', 'shell', 'agent', 'restore', 'chat', 'update']
 const shortcuts = {w: 'web', s: 'shell', a: 'agent', r: 'restore', u: 'update', d: 'dashboard', c: 'configure'}
 const initial = {web: '', shell: 'PowerShell 7', agent: 'Claude Code', restore: '', chat: '', pick: ''}
-const warning = 'Shared Ghost · tools can act without confirmation'
+const warning = 'Hyperia Ghost · tools can act without confirmation'
 const example = 'What’s blocking Antigravity?'
 const segmenter = new Intl.Segmenter(undefined, {granularity: 'grapheme'})
 
@@ -49,8 +49,7 @@ const formatLevelTitle = lvl => lvl === 'xhigh' ? 'XHigh' : (lvl.charAt(0).toUpp
 const CONFIG_MENU_ITEMS = [
 	{id: 'provider', key: '1', label: 'Ghost Provider & Model', cmd: '/provider'},
 	{id: 'hertz', key: '2', label: 'Hertz / Radio (Pi Setup)', cmd: '/hertz'},
-	{id: 'services', key: '3', label: 'Services', cmd: '/services'},
-	{id: 'webconfig', key: '4', label: 'Open web config', cmd: '/agent/config'}
+	{id: 'services', key: '3', label: 'Services', cmd: '/services'}
 ]
 
 // Pure ANSI/VT control sequence stripper (equivalent to node:util stripVTControlCharacters).
@@ -131,6 +130,9 @@ export function controller({
 	live = false,
 	motion = true,
 	inlineConfig = false,
+	sessionId = '',
+	/** @type {() => string} */
+	getWorkspace = () => '',
 	/** @type {string | (() => string)} */
 	sidecarOrigin = 'http://localhost:9800',
 	/** @type {(mode: string, value: string, live: boolean) => Promise<string | null | undefined>} */
@@ -179,6 +181,8 @@ export function controller({
 			n8Installed: false,
 			n8Built: [],
 			n8ProviderModels: {},
+			n8Danger: false,
+			n8Workspace: '',
 			catalog: null,
 			models: [],
 			modelIndex: 0,
@@ -203,6 +207,7 @@ export function controller({
 	const resolveOrigin = () => (typeof sidecarOrigin === 'function' ? sidecarOrigin() : sidecarOrigin)
 	const origin = () => resolveOrigin()
 	const url = live ? origin() + '/api/ghost/' : null
+	const sid = single(sessionId || ('tui-' + Math.random().toString(36).slice(2, 10) + '-' + Date.now().toString(36)))
 	let past = [], recall = 0, draft = '', savedChat = '', active = null, widget = null, paste = false, probe = 0
 	let generation = 0, readyNotice = live ? warning : ''
 
@@ -249,7 +254,7 @@ export function controller({
 
 	async function check(signal) {
 		const id = ++probe
-		const dbg = await (await fetchGhost('debug', {signal})).json()
+		const dbg = await (await fetchGhost('debug?session_id=' + encodeURIComponent(sid), {signal})).json()
 		const {state: status, provider, model} = dbg
 		const prov = typeof provider === 'string' ? provider.trim().toLowerCase() : ''
 		if (!prov || prov === 'none' || typeof model !== 'string' || !model.trim()) {
@@ -507,9 +512,10 @@ export function controller({
 				return
 			}
 			const sel = c.models[c.modelIndex]
+			const dangerNote = c.n8Danger ? '--danger ON' : '--danger OFF (safe)'
 			state.notice = sel?.levels?.length
-				? `Uses your logged-in n8 session · L cycle level (${c.effortLevel}) · Enter save`
-				: `Runs via \`n8 --danger --provider ${n8Name} run\` using your n8 session · Enter save`
+				? `n8 (${dangerNote}) · L level (${c.effortLevel}) · D toggle --danger · Enter save`
+				: `n8 (${dangerNote}) · D toggle --danger · Enter save`
 			return
 		}
 		state.notice = ''
@@ -533,6 +539,8 @@ export function controller({
 				state.config.savedProvider = String(cfgRes.provider || '')
 				state.config.savedModel = String(cfgRes.model || '')
 				state.config.keys = cfgRes.keys || {}
+				state.config.n8Danger = cfgRes.n8_danger === true
+				state.config.n8Workspace = String(cfgRes.n8_workspace || '')
 				const port = cfgRes?.services?.ollama?.port
 				if (port) state.config.ollamaPort = Number(port) || 11434
 			}
@@ -593,6 +601,8 @@ export function controller({
 				state.config.savedProvider = String(cfgRes.provider || '')
 				state.config.savedModel = String(cfgRes.model || '')
 				state.config.keys = cfgRes.keys || {}
+				state.config.n8Danger = cfgRes.n8_danger === true
+				state.config.n8Workspace = String(cfgRes.n8_workspace || '')
 				const port = cfgRes?.services?.ollama?.port
 				if (port) state.config.ollamaPort = Number(port) || 11434
 				if (!preselectProvider && cfgRes.provider) {
@@ -626,6 +636,24 @@ export function controller({
 				onChange()
 			}
 		}
+	}
+
+	async function toggleN8Danger() {
+		const next = !state.config.n8Danger
+		state.config.n8Danger = next
+		state.notice = next
+			? 'Nemesis8 --danger enabled for Ghost runs.'
+			: 'Nemesis8 --danger disabled (safe default).'
+		onChange()
+		if (!live) return
+		try {
+			const r = await (await postApi('/api/agent/config', {n8_danger: next})).json()
+			if (!r.ok) throw new PublicError(r.error || 'Could not save n8 --danger setting.')
+		} catch (err) {
+			state.config.n8Danger = !next
+			state.notice = single(err?.message || 'Could not save n8 --danger setting.')
+		}
+		onChange()
 	}
 
 	async function saveProviderChoice(explicitModel = '') {
@@ -977,11 +1005,13 @@ export function controller({
 	async function stream(message, job) {
 		const signal = job.abort.signal
 		const status = await check(AbortSignal.any([signal, timeout(3500)]))
-		if (status === 'running') throw new PublicError('Shared Ghost is already working. Try again later.')
+		if (status === 'running') throw new PublicError('Ghost is already working in this pane. Press Esc to stop.')
 		signal.throwIfAborted()
 		state.notice = 'Esc stop'
 		job.sent = true
-		const response = await post('chat', {message}, signal)
+		const ws = typeof getWorkspace === 'function' ? String(getWorkspace() || '').trim() : ''
+		const chatBody = ws ? {message, session_id: sid, workspace: ws} : {message, session_id: sid}
+		const response = await post('chat', chatBody, signal)
 		if (!response.headers.get('content-type')?.includes('text/event-stream')) throw new PublicError('Expected a Ghost event stream.')
 		let sawText = false
 		for await (const ev of events(response.body)) {
@@ -1059,12 +1089,15 @@ export function controller({
 		// Hyperia can close after a single text_delta on a local command.
 		if (!sawText && state.history.at(-1)?.kind === 'user') throw new PublicError('No response from Ghost.')
 	}
-	async function send() {
-		const message = state.input.trim() || (!live ? example : '')
+	async function send(explicitMessage = '') {
+		const isExplicit = typeof explicitMessage === 'string' && explicitMessage.trim().length > 0
+		const message = isExplicit ? explicitMessage.trim() : (state.input.trim() || (!live ? example : ''))
 		if (!message || active || state.busy) return
-		set('')
-		savedChat = ''
-		if (handleSlashCommand(message)) return
+		if (!isExplicit) {
+			set('')
+			savedChat = ''
+			if (handleSlashCommand(message)) return
+		}
 		past.push(message)
 		if (past.length > 75) past.shift()
 		recall = past.length
@@ -1105,9 +1138,9 @@ export function controller({
 		job.stopping = (async () => {
 			if (job.sent) {
 				try {
-					await post('stop', {}, timeout(1400))
+					await post('stop', {session_id: sid}, timeout(1400))
 					record('info', 'Stop requested. A running tool may still finish.')
-				} catch { record('error', 'Stop unconfirmed. Check the shared Ghost session.') }
+				} catch { record('error', 'Stop unconfirmed. Check this Ghost session.') }
 			} else record('info', 'Stopped.')
 			finish()
 		})()
@@ -1242,7 +1275,7 @@ export function controller({
 		if (mode === 'provider') return openProviderConfig('')
 		if (mode === 'hertz') return openHertzConfig()
 		if (mode === 'services') return openServicesConfig()
-		if (mode === 'webconfig') return choose('configure', '')
+		if (mode === 'toggle_n8_danger') return toggleN8Danger()
 		if (mode.startsWith('prov:')) return selectConfigProvider(mode.slice(5), true)
 		if (mode === 'cycle_level') return cycleEffortLevel()
 		if (mode === 'prov_action') return runProviderTerminalAction()
@@ -1293,7 +1326,15 @@ export function controller({
 				return
 			}
 		}
-		if (mode === 'update' || mode === 'dashboard') return choose(mode, '')
+		if (mode === 'update') {
+			if (live) {
+				switchTo('chat')
+				state.selected = 5
+				return send('Check my installed Hyperia version against https://deepbluedynamics.com/api/hyperia/version and tell me if a newer version is available.')
+			}
+			return choose('update', '')
+		}
+		if (mode === 'dashboard') return choose(mode, '')
 		if (!modes.includes(mode)) return
 		switchTo(mode)
 		if (mode === 'chat') return
@@ -1456,7 +1497,7 @@ export function controller({
 			if (text.toLowerCase() === 'p') return activate('provider')
 			if (text.toLowerCase() === 'h') return activate('hertz')
 			if (text.toLowerCase() === 's') return activate('services')
-			if (text.toLowerCase() === 'o') return activate('webconfig')
+			if (text.toLowerCase() === 'd' || ch === ' ') return toggleN8Danger()
 			return
 		}
 
@@ -1480,6 +1521,9 @@ export function controller({
 				if (enter && list[c.providerIndex]) {
 					return selectConfigProvider(list[c.providerIndex].id, true)
 				}
+				if (text.toLowerCase() === 'd' || ch === ' ') {
+					return toggleN8Danger()
+				}
 				const num = Number(text)
 				if (num >= 1 && num <= list.length) {
 					return selectConfigProvider(list[num - 1].id, true)
@@ -1491,6 +1535,9 @@ export function controller({
 				if (ctrl && name === 'p' && c.provider === 'ollama') return activate('port')
 				if (!state.input && text.toLowerCase() === 'l' && c.models[c.modelIndex]?.levels?.length) {
 					return cycleEffortLevel()
+				}
+				if (!state.input && c.provider.startsWith('n8:') && (text.toLowerCase() === 'd' || ch === ' ')) {
+					return toggleN8Danger()
 				}
 				if (!state.input && (text.toLowerCase() === 'p' || text.toLowerCase() === 'b')) {
 					return runProviderTerminalAction()

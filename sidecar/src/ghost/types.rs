@@ -120,10 +120,23 @@ pub struct GhostConfig {
     /// 0 = off). When >0 the agent loop trims older messages deterministically
     /// so system + tools + history fits (e.g. 8000 for a small local model).
     pub context_tokens: usize,
+    /// Opt-in flag (`config.agent.n8_danger`, default false): when true,
+    /// passes `--danger` to `n8` for Ghost `n8:<provider>` runs.
+    pub n8_danger: bool,
+    /// Optional explicit workspace directory (`config.agent.n8_workspace`)
+    /// used when a Ghost `n8:<provider>` chat request doesn't specify one.
+    pub n8_workspace: String,
 }
 
-/// Chat request from the browser.
+/// Chat request from the browser / TUI.
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
     pub message: String,
+    /// Per-pane / per-client session identifier so concurrent Ghost panes
+    /// keep isolated conversation histories and cancellation flags.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Explicit target workspace directory for `n8:<provider>` turns.
+    #[serde(default)]
+    pub workspace: Option<String>,
 }

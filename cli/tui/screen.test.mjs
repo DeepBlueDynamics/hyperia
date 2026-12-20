@@ -195,3 +195,11 @@ test('In-pane picker hides beside-focused-pane text and renders animated themed 
 	assert.match(c0, /━/)
 	assert.notEqual(c0, c1, 'chat progress bar should animate across frames')
 })
+test('Form and menu inputs render inline and never hijack the bottom Hyperia chat box', () => {
+	const webState = {...controller().state, live: true, inPane: true, mode: 'web', input: 'https://example.org', cursor: 19}
+	const {grid} = frame(webState, 86, 30, 0)
+	const topBody = asText(grid.slice(0, 22))
+	const bottomShelf = asText(grid.slice(-6))
+	assert.match(topBody, /URL:.*https:\/\/example\.org/, 'URL input should render inline inside the web panel')
+	assert.doesNotMatch(bottomShelf, /example\.org/, 'bottom Hyperia chat bar must not echo menu/form input')
+})

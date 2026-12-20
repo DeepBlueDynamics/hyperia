@@ -196,6 +196,48 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		putBar(bx, rowY, barW)
 		return rowY + 1
 	}
+	const putCheckbox = (rowY, checked, label, id) => {
+		if (rowY >= base - 1) return rowY
+		const box = checked ? '[✓] ' : '[ ] '
+		putCol(rowY, box + label, checked ? C.gold : C.dim, undefined, checked)
+		link(start, rowY, bodyWidth, id)
+		return rowY + 1
+	}
+	const putInlineInput = (rowY, label, rawVal, placeholder, active, submitId = '', masked = false) => {
+		if (rowY >= base - 1) return rowY
+		const prefix = '▸ ' + label + ': '
+		const submitLbl = submitId && bodyWidth >= prefix.length + 12 ? '[Enter]' : ''
+		const prefixCells = cells(prefix).length
+		const rightReserve = submitLbl ? submitLbl.length + 1 : 0
+		const availW = max(1, bodyWidth - prefixCells - rightReserve - 1)
+		const bg = active ? '12332f' : C.field
+		put(start, rowY, ' '.repeat(bodyWidth), C.ink, bg, false)
+		put(start, rowY, clip(prefix, bodyWidth), active ? C.mint : C.dim, bg, active)
+		const valStr = safe(rawVal || '')
+		const shown = masked ? '•'.repeat(cells(valStr).length) : valStr
+		const cIdx = cells(shown.slice(0, s.cursor ?? shown.length)).length
+		const off = max(0, cIdx - availW + 1)
+		const slice = cells(shown).slice(off, off + availW).join('').replace(/\0/g, '')
+		const vx = start + prefixCells
+		if (!shown) {
+			put(vx, rowY, clip(placeholder, availW), C.dim, bg, false)
+		} else {
+			put(vx, rowY, slice, C.ink, bg, false)
+		}
+		if (active && !working) {
+			const cx = vx + cIdx - off
+			if (cx >= start && cx < start + bodyWidth - rightReserve) {
+				const ch = cells(shown)[cIdx] || ' '
+				put(cx, rowY, ch, C.dark, C.mint, false)
+			}
+		}
+		if (submitLbl) {
+			const sx = start + bodyWidth - submitLbl.length
+			put(sx, rowY, submitLbl, C.blue, bg, false)
+			link(sx, rowY, submitLbl.length, submitId)
+		}
+		return rowY + 1
+	}
 	if (picker) {
 		const hasSpace = w >= 46
 		const labelWidth = hasSpace ? 14 : 0
@@ -239,7 +281,13 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		const i = actions.indexOf(s.mode)
 		const title = ['Open webpane', 'Shell profile', 'Agent profile', s.live && !s.restoreTitle ? 'Restore in new windows' : 'Saved Tabs'][i]
 		putCol(y++, title, C.mint, undefined, true)
-		if (large && y < base - 2) y++
+		if (large && y < base - 3) y++
+		if (!working && y < base - 1) {
+			const fieldLbl = s.mode === 'web' ? 'URL' : s.mode === 'restore' ? 'Name' : 'Profile'
+			const fieldPh = s.mode === 'web' ? 'https://' : s.mode === 'restore' ? 'Workspace name' : 'Pick below or type name'
+			y = putInlineInput(y, fieldLbl, s.input, fieldPh, true, 'submit')
+			if (y < base - 2) y++
+		}
 		const options = s.choices || []
 		const meta = Array.isArray(s.choiceMeta) ? s.choiceMeta : []
 		const hasGroups = meta.some(m => m && (m.group || m.badge))
@@ -336,7 +384,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			const n8Part = c.services ? (c.services.nemesis8?.running ? 'Nemesis8 ●' : 'Nemesis8 ○ setup') : 'Nemesis8'
 			const olPart = (activeProv === 'ollama' && c.services) ? (c.services.ollama?.running ? ' · Ollama ●' : ' · Ollama ○') : ''
 			const svcSummary = n8Part + olPart
-			const details = {provider: provSummary, hertz: hzSummary, services: svcSummary, webconfig: '/agent/config'}
+			const details = {provider: provSummary, hertz: hzSummary, services: svcSummary}
 			putCol(y++, 'Hyperia Config', C.mint, undefined, true)
 			if (large && y < base - 2) y++
 			for (let i = 0; i < items.length && y < base - 1; i++) {
@@ -346,6 +394,10 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				putCol(y, line, active ? C.mint : C.dim, active ? '12332f' : undefined, active)
 				link(start, y, bodyWidth, 'cfg:' + it.id)
 				y++
+			}
+			if (y < base - 2) y++
+			if (y < base - 1) {
+				y = putCheckbox(y, c.n8Danger === true, 'Nemesis8 --danger (unrestricted n8 runs) · [D]', 'toggle_n8_danger')
 			}
 		} else if (s.mode === 'provider') {
 			const provList = c.providerList || []
@@ -377,6 +429,10 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 							putCol(y, leftText + '  ' + dot, curr ? C.mint : (p.ready ? C.ink : C.dim), bg, curr)
 						}
 						y++
+					}
+					if (y < base - 2) y++
+					if (y < base - 1) {
+						y = putCheckbox(y, c.n8Danger === true, 'Nemesis8 --danger (unrestricted n8 runs) · [D]', 'toggle_n8_danger')
 					}
 				}
 			} else {
@@ -413,6 +469,11 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 						if (selItem?.levels?.length) {
 							acts.push({lbl: `[L] Level: ${c.effortLevel || 'low'}`, col: C.blue, id: 'cycle_level'})
 						}
+						acts.push({
+							lbl: (c.n8Danger ? '[✓]' : '[ ]') + ' --danger [D]',
+							col: c.n8Danger ? C.gold : C.dim,
+							id: 'toggle_n8_danger'
+						})
 					}
 					if (provEntry.ready) {
 						acts.push({lbl: '[Enter] Save', col: C.mint, id: 'save_provider'})
@@ -429,12 +490,21 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 						y += 2
 					}
 				}
+				// Inline filter / port input inside the provider view (never hijacks the chat box)
+				if (y < base - 1) {
+					if (c.promptKind === 'port') {
+						y = putInlineInput(y, 'Ollama port', s.input, '11434', !working, 'save_provider')
+					} else {
+						y = putInlineInput(y, 'Model', s.input, 'Filter or type model ID…', !working, 'save_provider')
+					}
+					if (y < base - 2) y++
+				}
 				// Scrollable model list
 				const room = max(0, base - y - (s.notice ? 3 : 1))
 				if (c.loading && !list.length && y < base - 1) {
 					y = putLoader(y, 'Loading models…')
 				} else if (!list.length && y < base - 1) {
-					putCol(y++, 'No matching models — type any model ID below and press Enter.', C.dim)
+					putCol(y++, 'No matching models — type any model ID above and press Enter.', C.dim)
 				} else if (room > 0) {
 					const count = min(list.length, room, 12)
 					const offset = max(0, min(list.length - count, selIdx - floor(count / 2)))
@@ -478,6 +548,10 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 						ax += len + 2
 					}
 					y += 2
+				}
+				if (c.promptKind === 'hertz_url' && y < base - 1) {
+					y = putInlineInput(y, 'Hertz URL', s.input, 'http://192.168.1.50:8770', !working, 'hertz_save_url')
+					if (y < base - 2) y++
 				}
 				if (c.hertzSnippet && y < base - 1) {
 					putCol(y++, 'Pi .env snippet (drag to select & copy):', C.mint)
@@ -551,13 +625,17 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				const rd = rowsData[i]
 				const curr = i === activeIdx
 				const val = safe(curr ? (s.input ?? f[rd.key] ?? '') : (f[rd.key] || ''))
-				const prefix = (curr ? '› ' : '  ') + rd.label + ': '
-				const shown = val || ('(' + rd.placeholder + ')')
-				const fg = curr ? C.mint : val ? C.ink : C.dim
-				const bg = curr ? '12332f' : undefined
-				putCol(y, prefix + shown, fg, bg, curr)
-				link(start, y, bodyWidth, 'addfield:' + i)
-				y++
+				if (curr) {
+					putInlineInput(y, rd.label, val, rd.placeholder, true)
+					link(start, y, bodyWidth, 'addfield:' + i)
+					y++
+				} else {
+					const prefix = '  ' + rd.label + ': '
+					const shown = val || ('(' + rd.placeholder + ')')
+					putCol(y, prefix + shown, val ? C.ink : C.dim)
+					link(start, y, bodyWidth, 'addfield:' + i)
+					y++
+				}
 			}
 			if (y < base - 1) {
 				y++
@@ -642,39 +720,20 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			rule(inputY + 1)
 		}
 	}
-	const cfgPromptKind = s.config?.promptKind || ''
-	const addProfileHint = (() => {
-		const isShell = s.addProfile?.kind === 'shell'
-		const idx = s.addProfile?.fieldIndex ?? 0
-		if (idx === 0) return isShell ? 'Profile name (e.g. SSH Prod)' : 'Agent name (e.g. Aider)'
-		if (idx === 1) return isShell ? 'Shell executable path (e.g. pwsh.exe)' : 'Command or path (e.g. aider, claude)'
-		if (idx === 2) return isShell ? 'Startup command or comma-separated args (optional)' : 'Arguments, comma-separated (optional)'
-		return 'Env vars: KEY=VAL, KEY2=VAL2 (optional)'
-	})()
-	const hint = picker ? 'Ask Hyperia about this tab…'
-		: chat ? 'Ask Hyperia… (/provider, /config, /help)'
-			: s.mode === 'add_profile' ? addProfileHint
-				: s.mode === 'config' ? 'Pick 1–4 or click a section'
-					: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? 'Pick a provider (↑↓ + Enter or 1–9)' : (cfgPromptKind === 'port' ? '11434' : 'Filter models or type any model ID…'))
-						: s.mode === 'hertz' ? (cfgPromptKind === 'hertz_url' ? 'http://192.168.1.50:8770' : 'M mint · R rotate · B toggle bind · U set URL')
-							: s.mode === 'services' ? 'R refresh · Esc back'
-								: s.mode === 'web' ? 'https://' : s.mode === 'restore' ? 'Workspace name' : 'Profile name'
-	const prompt = picker ? '[Tab]' : s.mode === 'add_profile' ? ((s.addProfile?.fieldIndex ?? 0) === 0 ? '[Next]' : '[Save]') : (edit || (s.mode === 'provider' && s.config?.providerStep === 'models' && !working) || cfgPromptKind) ? '[Enter]' : ''
+	// The bottom Hyperia Ghost entry bar is ONLY for Ghost chat (and [Tab] from picker).
+	// Menu/form modes render their own inline input boxes above and never hijack this box.
+	const hint = chat ? 'Ask Hyperia… (/provider, /config, /help)' : 'Ask Hyperia about this tab…'
+	const prompt = picker ? '[Tab]' : ''
 	const avail = w - 2 * inset - 2 - prompt.length - (prompt ? 1 : 0)
-	put(inset, inputY, '❯', C.mint, undefined, true)
+	put(inset, inputY, '❯', chat || picker ? C.mint : C.low, undefined, chat || picker)
 	if (picker) link(inset, inputY, w - inset * 2, 'chat')
 	if (prompt) right(inputY, prompt, selected === 4 ? C.mint : C.blue)
-	if (edit) link(w - inset - 7, inputY, 7, 'submit')
-	if (s.mode === 'add_profile') link(w - inset - prompt.length, inputY, prompt.length, 'save_add_profile')
-	if (s.mode === 'provider' && s.config?.providerStep === 'models') link(w - inset - 7, inputY, 7, 'save_provider')
-	const canType = chat || edit || s.mode === 'add_profile' || (s.mode === 'provider' && s.config?.providerStep === 'models') || !!cfgPromptKind
-	const focus = ((!picker && canType) || selected === 4) && !working
-	const rawInput = (picker || !canType) ? '' : safe(s.input || '')
-	const input = cfgPromptKind === 'apikey' ? '•'.repeat(cells(rawInput).length) : rawInput
+	const focus = (chat || (picker && selected === 4)) && !working
+	const input = chat ? safe(s.input || '') : ''
 	const idx = cells(input.slice(0, s.cursor ?? input.length)).length
 	const offset = max(0, idx - avail + 1)
 	const content = cells(input).slice(offset, offset + avail).join('').replace(/\0/g, '')
-	if (!input) put(inset + 4, inputY, clip(hint, max(0, avail - 2)), C.dim)
+	if (!input) put(inset + 4, inputY, clip(hint, max(0, avail - 2)), chat || picker ? C.dim : C.low)
 	else put(inset + 2, inputY, content)
 	if (focus) {
 		const ch = cells(input)[idx] || ' '
@@ -684,8 +743,8 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		? (picker ? '↑↓ pick   Tab ask' : cfgMode ? 'Enter save  Esc back' : edit ? 'Enter open  Esc back' : working ? 'Esc stop' : 'Enter send  Esc back')
 		: picker ? '↑↓ select   Enter open   Tab ask'
 			: s.mode === 'add_profile' ? '↑↓/Tab field   Enter next/save   Ctrl+S save   Esc back'
-				: s.mode === 'config' ? '↑↓ select   1-4 jump   Esc picker'
-				: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? '↑↓ provider   Enter open   1-9 jump   Esc back' : '↑↓ model   L level   P/B pull·build   Enter save   Esc providers')
+				: s.mode === 'config' ? '↑↓ select   1-3 jump   D --danger   Esc picker'
+					: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? '↑↓ provider   Enter open   D --danger   Esc back' : '↑↓ model   L level   D --danger   P/B pull·build   Enter save   Esc providers')
 					: s.mode === 'hertz' ? 'M mint   R rotate   B bind   U url   Esc back'
 						: s.mode === 'services' ? 'R refresh   Esc back'
 							: edit ? '↑↓ choose   Enter open   Esc back'

@@ -11,14 +11,15 @@ const textOf = grid => grid.map(r => r.map(c => c?.[0] || ' ').join('')).join('\
 
 async function mockSidecar(t) {
 	const posts = []
-	let saved = {provider: 'ollama', model: 'qwen3:14b', keys: {}, services: {ollama: {port: 11434}}}
+	let saved = {provider: 'ollama', model: 'qwen3:14b', n8_danger: false, keys: {}, services: {ollama: {port: 11434}}}
 	const server = createServer(async (req, res) => {
 		let raw = ''
 		for await (const part of req) raw += part
 		const body = raw ? JSON.parse(raw) : null
-		if (req.method === 'POST') posts.push([req.url, body])
+		const pathname = new URL(req.url, 'http://127.0.0.1').pathname
+		if (req.method === 'POST') posts.push([pathname, body])
 		res.setHeader('content-type', 'application/json')
-		if (req.url === '/api/ghost/debug') {
+		if (pathname === '/api/ghost/debug') {
 			return res.end(JSON.stringify({
 				state: 'idle',
 				provider: saved.provider,
@@ -28,15 +29,16 @@ async function mockSidecar(t) {
 				installed_models: ['qwen3:8b']
 			}))
 		}
-		if (req.url === '/api/agent/config' && req.method === 'GET') {
+		if (pathname === '/api/agent/config' && req.method === 'GET') {
 			return res.end(JSON.stringify({ok: true, configured: true, ...saved}))
 		}
-		if (req.url === '/api/agent/config' && req.method === 'POST') {
+		if (pathname === '/api/agent/config' && req.method === 'POST') {
 			if (body.provider) saved.provider = body.provider
 			if (body.model) saved.model = body.model
+			if (typeof body.n8_danger === 'boolean') saved.n8_danger = body.n8_danger
 			return res.end(JSON.stringify({ok: true}))
 		}
-		if (req.url === '/api/agent/models') {
+		if (pathname === '/api/agent/models') {
 			return res.end(JSON.stringify({
 				ok: true,
 				providers: {
@@ -108,13 +110,24 @@ test('/config shows Ghost Provider & Model, vertical provider list, Ollama cloud
 	await app.connect()
 	assert.match(app.state.notice, /qwen3:14b.*not pulled/)
 
-	// Clicking [C] opens /config hub with "Ghost Provider & Model"
+	// Clicking [C] opens /config hub with "Ghost Provider & Model", n8 --danger checkbox, and NO web config link
 	await app.key('c')
 	assert.equal(app.state.mode, 'config')
 	const cfgOut = textOf(frame(app.state, 80, 24).grid)
 	assert.match(cfgOut, /Ghost Provider & Model/)
 	assert.match(cfgOut, /Hertz \/ Radio/)
 	assert.match(cfgOut, /Services/)
+	assert.match(cfgOut, /\[ \] Nemesis8 --danger/)
+	assert.doesNotMatch(cfgOut, /Open web config|\/agent\/config/)
+
+	// Toggling D checks the n8 --danger box and persists n8_danger: true
+	await app.key('d')
+	assert.equal(app.state.config.n8Danger, true)
+	assert.equal(getSaved().n8_danger, true)
+	assert.match(textOf(frame(app.state, 80, 24).grid), /\[✓\] Nemesis8 --danger/)
+	await app.key('d')
+	assert.equal(app.state.config.n8Danger, false)
+	assert.equal(getSaved().n8_danger, false)
 
 	// Pressing 1 opens vertical Ghost Provider list
 	await app.key('1')

@@ -118,6 +118,8 @@ export interface CustomProfilePayload {
 }
 
 export interface PickerTuiHostCallbacks {
+  sessionId?: string;
+  getWorkspace?: () => string;
   getProfiles: () => any[];
   getDefaultProfile: () => string | undefined;
   launchProfile: (profile: string) => void;
@@ -223,6 +225,8 @@ export class PickerTuiHost {
     this.app = controller({
       live: true,
       inlineConfig: true,
+      sessionId: cb.sessionId || '',
+      getWorkspace: () => cb.getWorkspace?.() || '',
       motion: readStoredMotion(),
       sidecarOrigin: origin(),
       initialState: {
@@ -434,7 +438,7 @@ export class PickerTuiHost {
       return null;
     }
     if (mode === 'configure') {
-      this.cb.openUrlInPane(`${origin}/agent/config`);
+      void this.app.activate('config');
       return null;
     }
     if (mode === 'update') {

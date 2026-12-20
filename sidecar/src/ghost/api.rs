@@ -19,35 +19,91 @@ use super::registry::ToolRegistry;
 use super::types::{ChatRequest, GhostEvent};
 use super::widget::{WidgetAction, WidgetError};
 
+/// Optional `?session_id=...` query parameter used by Ghost status/debug/control endpoints.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SessionQuery {
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+fn normalize_session_id(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.chars().take(128).collect(),
+        None => "default".to_string(),
+    }
+}
+
+fn session_id_from_query_or_bytes(q: &SessionQuery, body: &[u8]) -> Option<String> {
+    if let Some(id) = q.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(id.to_string());
+    }
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["session_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+}
+
 /// Shared state for the Ghost agent, stored in the axum app state.
+/// Each Ghost pane / client gets its own isolated [`GhostSession`] keyed by
+/// `session_id` (falling back to `"default"` for legacy single-session callers).
 /// Config is lazy-loaded per request so no restart is needed after setting a token.
 #[derive(Clone)]
 pub struct GhostState {
-    pub session: Arc<Mutex<GhostSession>>,
+    pub sessions: Arc<Mutex<HashMap<String, Arc<Mutex<GhostSession>>>>>,
     pub registry: Arc<ToolRegistry>,
     pub ferricula: Arc<FerriculaBackend>,
     pub assets: Arc<AssetStore>,
     pub reply_hub: super::n8_runner::ReplyHub,
-    pub n8_stop: Arc<std::sync::atomic::AtomicBool>,
     pub http_port: u16,
 }
 
 impl GhostState {
     pub fn new(http_port: u16, ghost_token: String) -> Self {
-        let session = Arc::new(Mutex::new(GhostSession::new(25)));
+        let mut sessions = HashMap::new();
+        sessions.insert("default".to_string(), Arc::new(Mutex::new(GhostSession::new(25))));
         let fc_config = load_ferricula_config();
         let ferricula = Arc::new(FerriculaBackend::new(&fc_config));
         let registry = Arc::new(ToolRegistry::new(http_port, ghost_token).with_ferricula(ferricula.clone()));
         let assets = Arc::new(AssetStore::new());
         Self {
-            session,
+            sessions: Arc::new(Mutex::new(sessions)),
             registry,
             ferricula,
             assets,
             reply_hub: super::n8_runner::ReplyHub::new(),
-            n8_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             http_port,
         }
+    }
+
+    /// Return the isolated session handle for `session_id` (creating it on demand).
+    pub async fn session_for(&self, raw_id: Option<&str>) -> (String, Arc<Mutex<GhostSession>>) {
+        let sid = normalize_session_id(raw_id);
+        let mut map = self.sessions.lock().await;
+        if let Some(existing) = map.get(&sid) {
+            return (sid, existing.clone());
+        }
+        // Soft cap: prune idle non-default sessions if many panes were opened over a long uptime.
+        if map.len() >= 64 {
+            let mut drop_keys = Vec::new();
+            for (k, v) in map.iter() {
+                if k == "default" {
+                    continue;
+                }
+                if let Ok(g) = v.try_lock() {
+                    if !matches!(g.state(), SessionState::Running) {
+                        drop_keys.push(k.clone());
+                        if drop_keys.len() >= 16 {
+                            break;
+                        }
+                    }
+                }
+            }
+            for k in drop_keys {
+                map.remove(&k);
+            }
+        }
+        let fresh = Arc::new(Mutex::new(GhostSession::new(25)));
+        map.insert(sid.clone(), fresh.clone());
+        (sid, fresh)
     }
 }
 
@@ -90,16 +146,21 @@ pub async fn ghost_chat(
         }
     };
 
-    // Nemesis8 (`n8:<provider>`) backend: delegate to `n8 --danger --provider <p> run`
-    // so the container agent uses its own Hyperia MCP connector and streams its reply
-    // directly back to this Ghost SSE stream via `ghost_reply`.
+    let (session_id, session_mutex) = state.session_for(req.session_id.as_deref()).await;
+
+    // Nemesis8 (`n8:<provider>`) backend: delegate to `n8 [--danger] --provider <p> run`
+    // inside the explicitly resolved target workspace so the container agent uses its
+    // own Hyperia MCP connector and streams its reply back via `ghost_reply`.
     if let Some(n8_prov) = config.provider.strip_prefix("n8:") {
         let rx = super::n8_runner::run_n8_turn(
             state.reply_hub.clone(),
+            session_id,
             n8_prov.to_string(),
             config.model.clone(),
             req.message,
-            state.n8_stop.clone(),
+            config.n8_danger,
+            req.workspace,
+            config.n8_workspace,
         );
         let s = async_stream::stream! {
             let mut rx = rx;
@@ -113,13 +174,12 @@ pub async fn ghost_chat(
 
     let provider = Arc::new(AnyProvider::from_config(&config));
     let registry = state.registry.clone();
-    let session_mutex = state.session.clone();
     let ferricula = state.ferricula.clone();
     let door_config = config.doors;
     let context_tokens = config.context_tokens;
 
     let rx = {
-        let mut session = state.session.lock().await;
+        let mut session = session_mutex.lock().await;
         session.run(req.message, registry, provider, session_mutex.clone(), ferricula, door_config, context_tokens)
     };
 
@@ -158,17 +218,27 @@ pub async fn ghost_reply(
     }
 }
 
-/// GET /api/ghost/status — current agent state.
-pub async fn ghost_status(State(state): State<GhostState>) -> Json<serde_json::Value> {
+/// GET /api/ghost/status — current agent state (scoped to `?session_id=...`).
+pub async fn ghost_status(
+    State(state): State<GhostState>,
+    Query(q): Query<SessionQuery>,
+) -> Json<serde_json::Value> {
     let has_token = super::load_config().is_some();
-    let session = state.session.lock().await;
-    let state_str = match session.state() {
-        SessionState::Idle => "idle",
-        SessionState::Running => "running",
-        SessionState::Completed(_) => "completed",
-        SessionState::Error(_) => "error",
+    let (sid, session_mutex) = state.session_for(q.session_id.as_deref()).await;
+    let n8_running = state.reply_hub.is_session_running(&sid).await;
+    let session = session_mutex.lock().await;
+    let state_str = if n8_running {
+        "running"
+    } else {
+        match session.state() {
+            SessionState::Idle => "idle",
+            SessionState::Running => "running",
+            SessionState::Completed(_) => "completed",
+            SessionState::Error(_) => "error",
+        }
     };
     Json(serde_json::json!({
+        "session_id": sid,
         "state": state_str,
         "turn": session.turn(),
         "messages": session.message_count(),
@@ -182,19 +252,27 @@ pub async fn ghost_status(State(state): State<GhostState>) -> Json<serde_json::V
 /// provider/model/endpoint, current state, and a ring buffer of the last
 /// turns (which model answered, in/out tokens per turn + total, decode tps,
 /// context budget, tools called, stop reason, panes opened).
-pub async fn ghost_debug(State(state): State<GhostState>) -> Json<serde_json::Value> {
+pub async fn ghost_debug(
+    State(state): State<GhostState>,
+    Query(q): Query<SessionQuery>,
+) -> Json<serde_json::Value> {
     let cfg = super::load_config();
+    let (sid, session_mutex) = state.session_for(q.session_id.as_deref()).await;
+    let n8_running = state.reply_hub.is_session_running(&sid).await;
     let (state_str, turn, msg_count, stop_req) = {
-        let session = state.session.lock().await;
-        let s = match session.state() {
-            SessionState::Idle => "idle",
-            SessionState::Running => "running",
-            SessionState::Completed(_) => "completed",
-            SessionState::Error(_) => "error",
+        let session = session_mutex.lock().await;
+        let s = if n8_running {
+            "running"
+        } else {
+            match session.state() {
+                SessionState::Idle => "idle",
+                SessionState::Running => "running",
+                SessionState::Completed(_) => "completed",
+                SessionState::Error(_) => "error",
+            }
         };
         (s, session.turn(), session.message_count(), session.stop_requested())
-    };
-    // When configured for Ollama, quickly check /api/tags so the UI can warn
+    };   // When configured for Ollama, quickly check /api/tags so the UI can warn
     // immediately if Ollama isn't running or the chosen model isn't pulled yet.
     let mut ollama_reachable: Option<bool> = None;
     let mut model_installed: Option<bool> = None;
@@ -299,7 +377,8 @@ pub async fn ghost_inject(
             "error": "message is required"
         }));
     }
-    let session = state.session.lock().await;
+    let (_, session_mutex) = state.session_for(body["session_id"].as_str()).await;
+    let session = session_mutex.lock().await;
     session.inject_user_message(msg);
     Json(serde_json::json!({ "ok": true }))
 }
@@ -327,39 +406,70 @@ pub async fn ghost_ui_response(
     Json(serde_json::json!({ "ok": resolved, "id": id }))
 }
 
-/// POST /api/ghost/stop — request that the running agent wrap up and stop.
-pub async fn ghost_stop(State(state): State<GhostState>) -> &'static str {
-    state.n8_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let session = state.session.lock().await;
+/// POST /api/ghost/stop — request that ONLY this session's running agent / n8 turn stop.
+pub async fn ghost_stop(
+    State(state): State<GhostState>,
+    Query(q): Query<SessionQuery>,
+    body: axum::body::Bytes,
+) -> &'static str {
+    let sid_opt = session_id_from_query_or_bytes(&q, &body);
+    let (sid, session_mutex) = state.session_for(sid_opt.as_deref()).await;
+    state.reply_hub.request_stop_for_session(&sid).await;
+    let session = session_mutex.lock().await;
     session.request_stop();
     "stop requested"
 }
-/// POST /api/ghost/continue — clear a pending stop request.
-pub async fn ghost_continue(State(state): State<GhostState>) -> &'static str {
-    let session = state.session.lock().await;
+
+/// POST /api/ghost/continue — clear a pending stop request for this session.
+pub async fn ghost_continue(
+    State(state): State<GhostState>,
+    Query(q): Query<SessionQuery>,
+    body: axum::body::Bytes,
+) -> &'static str {
+    let sid_opt = session_id_from_query_or_bytes(&q, &body);
+    let (_, session_mutex) = state.session_for(sid_opt.as_deref()).await;
+    let session = session_mutex.lock().await;
     session.continue_run();
     "continuing"
 }
 
-/// POST /api/ghost/reset — clear conversation.
-pub async fn ghost_reset(State(state): State<GhostState>) -> &'static str {
-    let mut session = state.session.lock().await;
+/// POST /api/ghost/reset — clear conversation for this session.
+pub async fn ghost_reset(
+    State(state): State<GhostState>,
+    Query(q): Query<SessionQuery>,
+    body: axum::body::Bytes,
+) -> &'static str {
+    let sid_opt = session_id_from_query_or_bytes(&q, &body);
+    let (_, session_mutex) = state.session_for(sid_opt.as_deref()).await;
+    let mut session = session_mutex.lock().await;
     session.reset();
     "ok"
 }
 
-/// POST /api/ghost/window-closed — notify agent that the chat window was closed.
-pub async fn ghost_window_closed(State(state): State<GhostState>) -> &'static str {
-    let session = state.session.lock().await;
+/// POST /api/ghost/window-closed — notify this session that its chat pane/window closed.
+pub async fn ghost_window_closed(
+    State(state): State<GhostState>,
+    Query(q): Query<SessionQuery>,
+    body: axum::body::Bytes,
+) -> &'static str {
+    let sid_opt = session_id_from_query_or_bytes(&q, &body);
+    let (sid, session_mutex) = state.session_for(sid_opt.as_deref()).await;
+    state.reply_hub.request_stop_for_session(&sid).await;
+    let session = session_mutex.lock().await;
     session.notify_window_closed();
     "ok"
 }
 
 /// GET /api/ghost/session — full current session messages for analysis/reporting.
-pub async fn ghost_session_dump(State(state): State<GhostState>) -> Json<serde_json::Value> {
-    let session = state.session.lock().await;
+pub async fn ghost_session_dump(
+    State(state): State<GhostState>,
+    Query(q): Query<SessionQuery>,
+) -> Json<serde_json::Value> {
+    let (sid, session_mutex) = state.session_for(q.session_id.as_deref()).await;
+    let session = session_mutex.lock().await;
     let messages = session.messages();
     Json(serde_json::json!({
+        "session_id": sid,
         "turn": session.turn(),
         "message_count": session.message_count(),
         "messages": messages,
@@ -844,10 +954,6 @@ pub async fn guide_page() -> impl IntoResponse {
     Html(include_str!("../../static/guide.html"))
 }
 
-pub async fn agent_config_page() -> impl IntoResponse {
-    Html(include_str!("../../static/agent-config.html"))
-}
-
 pub(crate) fn read_shared_config() -> serde_json::Value {
     config_raw_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -881,8 +987,10 @@ pub async fn get_agent_config() -> Json<serde_json::Value> {
         },
         // Per-service settings (ports etc.) — config.agent.services.<name>.
         "services": agent["services"].clone(),
-        // Absolute path of the hand-editable config file — the page links it
-        // to a code-mode sticky for direct editing.
+        // Opt-in Nemesis8 `--danger` flag (default false; toggled via TUI checkbox).
+        "n8_danger": agent["n8_danger"].as_bool().unwrap_or(false),
+        "n8_workspace": agent["n8_workspace"].as_str().unwrap_or(""),
+        // Absolute path of the hand-editable config file.
         "config_path": config_raw_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
     }))
 }
@@ -937,6 +1045,12 @@ pub async fn post_agent_config(
         for (name, val) in svcs {
             json["config"]["agent"]["services"][name] = val.clone();
         }
+    }
+    if let Some(danger) = body["n8_danger"].as_bool() {
+        json["config"]["agent"]["n8_danger"] = serde_json::json!(danger);
+    }
+    if let Some(ws) = body["n8_workspace"].as_str() {
+        json["config"]["agent"]["n8_workspace"] = serde_json::json!(ws.trim());
     }
     match crate::util::write_json_file_atomic(&path, &json) {
         Ok(_) => Ok(Json(serde_json::json!({"ok": true}))),
@@ -1409,4 +1523,32 @@ pub async fn get_agent_models() -> Json<serde_json::Value> {
     // Cache the nemesis8-derived catalog, then inject the fresh local probes.
     *cache.lock().unwrap() = Some((Instant::now(), val.clone()));
     Json(inject_live(val).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ghost_state_isolates_sessions_by_id() {
+        let state = GhostState::new(9800, "test-token".into());
+        let (sid_a, sess_a) = state.session_for(Some("pane-1")).await;
+        let (sid_b, sess_b) = state.session_for(Some("pane-2")).await;
+        assert_eq!(sid_a, "pane-1");
+        assert_eq!(sid_b, "pane-2");
+        assert!(!Arc::ptr_eq(&sess_a, &sess_b));
+
+        // Stopping pane-1 must not mark pane-2 as stop_requested.
+        sess_a.lock().await.request_stop();
+        assert!(sess_a.lock().await.stop_requested());
+        assert!(!sess_b.lock().await.stop_requested());
+
+        // Same id returns the exact same session Arc.
+        let (_, sess_a2) = state.session_for(Some("pane-1")).await;
+        assert!(Arc::ptr_eq(&sess_a, &sess_a2));
+
+        // Missing/empty id falls back to "default".
+        let (sid_def, _) = state.session_for(None).await;
+        assert_eq!(sid_def, "default");
+    }
 }

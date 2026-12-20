@@ -325,6 +325,8 @@ export default class Term extends React.PureComponent<
   private attachPickerTui = () => {
     if (this.pickerTui || !this.term) return;
     this.pickerTui = new PickerTuiHost(this.term, {
+      sessionId: this.props.uid || (this.props as any).groupUid || '',
+      getWorkspace: () => (this.props as any).sessionCwd || (this.props as any).cwd || '',
       getProfiles: () => (this.props as any).profiles || [],
       getDefaultProfile: () => (this.props as any).defaultProfile || undefined,
       launchProfile: (profile: string) => {

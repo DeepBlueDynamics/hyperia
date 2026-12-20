@@ -2,7 +2,18 @@
 //!
 //! When Ghost's configured provider is `n8:<provider>` (e.g. `n8:antigravity`,
 //! `n8:codex`, `n8:grok`, `n8:opencode2`), Ghost delegates the user's request
-//! to `n8 --danger --provider <provider> [--model <model>] run <prompt>`.
+//! to `n8 [--danger] --provider <provider> [--model <model>] run <prompt>`
+//! inside an explicitly resolved workspace directory.
+//!
+//! Safety & isolation:
+//! - `--danger` is NEVER passed unless the user explicitly enables
+//!   `config.agent.n8_danger` via the TUI config checkbox.
+//! - Target workspace is explicitly selected from the request (`workspace`),
+//!   falling back to `config.agent.n8_workspace`, then the user's home dir —
+//!   never whatever arbitrary CWD the sidecar happened to launch in.
+//! - Each run owns its own `AtomicBool` cancellation flag scoped to its
+//!   `session_id` in [`ReplyHub`], so stopping one Ghost pane never cancels
+//!   another pane's active n8 turn.
 //!
 //! The container agent uses its own Hyperia MCP connection to act directly in
 //! Hyperia, and delivers its answer back into the active Ghost SSE stream via
@@ -11,9 +22,15 @@
 //! `ghost_reply`, cleaned stdout is streamed as a fallback.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{mpsc, Mutex};
+
+use super::types::GhostEvent;
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -26,15 +43,18 @@ fn next_run_id() -> String {
     format!("gh_{nanos:x}_{seq}")
 }
 
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{mpsc, Mutex};
+struct RunEntry {
+    session_id: String,
+    tx: mpsc::UnboundedSender<GhostEvent>,
+    replied: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
 
-use super::types::GhostEvent;
-
-/// Active `run_id -> SSE sender` registry for `ghost_reply` deliveries.
+/// Active `run_id -> RunEntry` registry for `ghost_reply` deliveries and
+/// per-session cancellation (so stopping one Ghost pane never cancels others).
 #[derive(Clone, Default)]
 pub struct ReplyHub {
-    channels: Arc<Mutex<HashMap<String, (mpsc::UnboundedSender<GhostEvent>, Arc<AtomicBool>)>>>,
+    runs: Arc<Mutex<HashMap<String, RunEntry>>>,
 }
 
 impl ReplyHub {
@@ -45,38 +65,67 @@ impl ReplyHub {
     pub async fn register(
         &self,
         run_id: &str,
+        session_id: &str,
         tx: mpsc::UnboundedSender<GhostEvent>,
         replied: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
     ) {
-        self.channels
-            .lock()
-            .await
-            .insert(run_id.to_string(), (tx, replied));
+        self.runs.lock().await.insert(
+            run_id.to_string(),
+            RunEntry {
+                session_id: session_id.to_string(),
+                tx,
+                replied,
+                stop,
+            },
+        );
     }
 
     pub async fn unregister(&self, run_id: &str) {
-        self.channels.lock().await.remove(run_id);
+        self.runs.lock().await.remove(run_id);
     }
 
     /// Deliver a reply chunk directly into the active Ghost SSE stream for `run_id`.
     /// Returns `true` if the run was active and received the text.
     pub async fn deliver(&self, run_id: &str, text: String) -> bool {
-        let guard = self.channels.lock().await;
-        if let Some((tx, replied)) = guard.get(run_id) {
-            replied.store(true, Ordering::Relaxed);
-            return tx.send(GhostEvent::TextDelta { text }).is_ok();
+        let guard = self.runs.lock().await;
+        if let Some(entry) = guard.get(run_id) {
+            entry.replied.store(true, Ordering::Relaxed);
+            return entry.tx.send(GhostEvent::TextDelta { text }).is_ok();
         }
         false
+    }
+
+    /// Cancel ONLY the active n8 run(s) belonging to `session_id`.
+    /// Returns how many runs were signaled.
+    pub async fn request_stop_for_session(&self, session_id: &str) -> usize {
+        let guard = self.runs.lock().await;
+        let mut count = 0;
+        for entry in guard.values() {
+            if entry.session_id == session_id {
+                entry.stop.store(true, Ordering::Relaxed);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Returns true if `session_id` currently has an active n8 turn.
+    pub async fn is_session_running(&self, session_id: &str) -> bool {
+        let guard = self.runs.lock().await;
+        guard.values().any(|entry| entry.session_id == session_id)
     }
 }
 
 /// Build the `n8` CLI argument list for a Ghost run turn.
-pub fn build_n8_run_args(provider: &str, model: &str, prompt: &str) -> Vec<String> {
-    let mut args = vec![
-        "--danger".to_string(),
-        "--provider".to_string(),
-        provider.to_string(),
-    ];
+/// `--danger` is ONLY included when `danger == true` (opt-in via TUI checkbox).
+pub fn build_n8_run_args(provider: &str, model: &str, prompt: &str, danger: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if danger {
+        args.push("--danger".to_string());
+    }
+    args.push("--provider".to_string());
+    args.push(provider.to_string());
     let m = model.trim();
     if !m.is_empty() && !m.eq_ignore_ascii_case("default") {
         args.push("--model".to_string());
@@ -87,11 +136,50 @@ pub fn build_n8_run_args(provider: &str, model: &str, prompt: &str) -> Vec<Strin
     args
 }
 
-/// Wrap the user's message with the Ghost `run_id` reply instruction.
-pub fn build_ghost_run_prompt(run_id: &str, user_message: &str) -> String {
+/// Explicitly resolve and validate the target workspace directory for an n8 run.
+/// Priority:
+///   1. Explicit `req_workspace` from the requesting pane (errors if invalid)
+///   2. Explicit `cfg_workspace` from `config.agent.n8_workspace` (errors if invalid)
+///   3. User home directory (`USERPROFILE` / `HOME`)
+/// Never silently inherits an arbitrary sidecar process CWD when a user home exists.
+pub fn resolve_workspace(req_workspace: Option<&str>, cfg_workspace: &str) -> Result<PathBuf, String> {
+    if let Some(raw) = req_workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if p.is_dir() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "Target workspace '{}' does not exist or is not a directory.",
+            raw
+        ));
+    }
+    let cfg = cfg_workspace.trim();
+    if !cfg.is_empty() {
+        let p = PathBuf::from(cfg);
+        if p.is_dir() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "Configured n8 workspace '{}' does not exist or is not a directory.",
+            cfg
+        ));
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    if let Some(h) = home {
+        return Ok(h);
+    }
+    std::env::current_dir().map_err(|e| format!("Could not resolve target workspace directory: {e}"))
+}
+
+/// Wrap the user's message with the Ghost `run_id` reply instruction and target workspace context.
+pub fn build_ghost_run_prompt(run_id: &str, workspace: &std::path::Path, user_message: &str) -> String {
+    let ws = workspace.to_string_lossy();
     format!(
         "[Hyperia Ghost run_id={run_id}]\n\
          You are answering a request from the Hyperia Ghost chat pane.\n\
+         Target workspace: {ws}\n\
          Use your Hyperia MCP tools directly to inspect or act inside Hyperia.\n\
          Send your reply back to the Ghost chat pane by calling the `ghost_reply` MCP tool \
          with `run_id` = \"{run_id}\" and `text` = your concise answer (do NOT paste your answer into a terminal).\n\n\
@@ -124,17 +212,21 @@ pub fn clean_n8_stdout(lines: &[String]) -> String {
     out.join("\n").trim().to_string()
 }
 
-/// Spawn `n8 --danger --provider <prov> [--model <m>] run <prompt>` and stream
-/// status milestones + `ghost_reply` deliveries (or cleaned stdout fallback).
+/// Spawn `n8 [--danger] --provider <prov> [--model <m>] run <prompt>` inside the
+/// resolved workspace directory and stream status milestones + `ghost_reply`
+/// deliveries (or cleaned stdout fallback).
+#[allow(clippy::too_many_arguments)]
 pub fn run_n8_turn(
     hub: ReplyHub,
+    session_id: String,
     provider: String,
     model: String,
     user_message: String,
-    stop_requested: Arc<AtomicBool>,
+    danger: bool,
+    req_workspace: Option<String>,
+    cfg_workspace: String,
 ) -> mpsc::UnboundedReceiver<GhostEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
-    stop_requested.store(false, Ordering::Relaxed);
 
     tokio::spawn(async move {
         let prov = provider.trim().to_string();
@@ -160,19 +252,35 @@ pub fn run_n8_turn(
             return;
         };
 
+        let workspace_dir = match resolve_workspace(req_workspace.as_deref(), &cfg_workspace) {
+            Ok(dir) => dir,
+            Err(msg) => {
+                let _ = tx.send(GhostEvent::Error { message: msg });
+                let _ = tx.send(GhostEvent::Done {
+                    stop_reason: "error".into(),
+                    turns: 0,
+                });
+                return;
+            }
+        };
+
         let run_id = next_run_id();
         let replied = Arc::new(AtomicBool::new(false));
-        hub.register(&run_id, tx.clone(), replied.clone()).await;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        hub.register(&run_id, &session_id, tx.clone(), replied.clone(), stop_flag.clone())
+            .await;
 
+        let mode_note = if danger { " [--danger]" } else { "" };
         let _ = tx.send(GhostEvent::Status {
-            text: format!("Launching n8 ({prov})…"),
+            text: format!("Launching n8 ({prov}{mode_note})…"),
         });
 
-        let prompt = build_ghost_run_prompt(&run_id, &user_message);
-        let args = build_n8_run_args(&prov, &model, &prompt);
+        let prompt = build_ghost_run_prompt(&run_id, &workspace_dir, &user_message);
+        let args = build_n8_run_args(&prov, &model, &prompt, danger);
 
         let mut cmd = tokio::process::Command::new(&n8_bin);
-        cmd.args(&args)
+        cmd.current_dir(&workspace_dir)
+            .args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -235,13 +343,13 @@ pub fn run_n8_turn(
             }
         });
 
-        // Wait for child exit while honoring Esc stop requests.
+        // Wait for child exit while honoring ONLY this session's stop flag.
         let mut stopped = false;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break Ok(st),
                 Ok(None) => {
-                    if stop_requested.load(Ordering::Relaxed) {
+                    if stop_flag.load(Ordering::Relaxed) {
                         stopped = true;
                         let _ = child.kill().await;
                         break child.wait().await;
@@ -325,15 +433,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_n8_run_args_omits_default_model() {
+    fn build_n8_run_args_respects_danger_flag_and_model() {
         assert_eq!(
-            build_n8_run_args("antigravity", "default", "hi"),
-            vec!["--danger", "--provider", "antigravity", "run", "hi"]
+            build_n8_run_args("antigravity", "default", "hi", false),
+            vec!["--provider", "antigravity", "run", "hi"]
         );
         assert_eq!(
-            build_n8_run_args("antigravity", "gemini-helium-low", "hi"),
+            build_n8_run_args("antigravity", "gemini-helium-low", "hi", false),
+            vec!["--provider", "antigravity", "--model", "gemini-helium-low", "run", "hi"]
+        );
+        assert_eq!(
+            build_n8_run_args("antigravity", "gemini-helium-low", "hi", true),
             vec!["--danger", "--provider", "antigravity", "--model", "gemini-helium-low", "run", "hi"]
         );
+    }
+
+    #[test]
+    fn resolve_workspace_selects_explicit_and_rejects_missing() {
+        let tmp = std::env::temp_dir();
+        let tmp_str = tmp.to_string_lossy().to_string();
+        assert_eq!(resolve_workspace(Some(&tmp_str), "").unwrap(), tmp);
+        assert_eq!(resolve_workspace(None, &tmp_str).unwrap(), tmp);
+        assert!(resolve_workspace(Some("/definitely/nonexistent/hyperia_ws_12345"), "").is_err());
+        assert!(resolve_workspace(None, "/definitely/nonexistent/hyperia_ws_12345").is_err());
+        assert!(resolve_workspace(None, "").unwrap().is_dir());
     }
 
     #[test]
@@ -352,22 +475,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reply_hub_delivers_to_active_run_only() {
+    async fn reply_hub_isolates_cancellation_per_session() {
         let hub = ReplyHub::new();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let replied = Arc::new(AtomicBool::new(false));
-        hub.register("gh_test1", tx, replied.clone()).await;
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let replied1 = Arc::new(AtomicBool::new(false));
+        let replied2 = Arc::new(AtomicBool::new(false));
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::new(AtomicBool::new(false));
+
+        hub.register("gh_test1", "pane-a", tx1, replied1.clone(), stop1.clone()).await;
+        hub.register("gh_test2", "pane-b", tx2, replied2.clone(), stop2.clone()).await;
+
+        assert!(hub.is_session_running("pane-a").await);
+        assert!(hub.is_session_running("pane-b").await);
+        assert!(!hub.is_session_running("pane-c").await);
+
+        // Stopping pane-a MUST NOT stop pane-b.
+        assert_eq!(hub.request_stop_for_session("pane-a").await, 1);
+        assert!(stop1.load(Ordering::Relaxed));
+        assert!(!stop2.load(Ordering::Relaxed));
 
         assert!(hub.deliver("gh_test1", "Done splitting.".into()).await);
-        assert!(replied.load(Ordering::Relaxed));
+        assert!(replied1.load(Ordering::Relaxed));
         assert!(!hub.deliver("gh_unknown", "Nope".into()).await);
 
-        let ev = rx.recv().await.unwrap();
+        let ev = rx1.recv().await.unwrap();
         match ev {
             GhostEvent::TextDelta { text } => assert_eq!(text, "Done splitting."),
             other => panic!("unexpected event: {other:?}"),
         }
         hub.unregister("gh_test1").await;
+        assert!(!hub.is_session_running("pane-a").await);
+        assert!(hub.is_session_running("pane-b").await);
         assert!(!hub.deliver("gh_test1", "Late".into()).await);
+        hub.unregister("gh_test2").await;
     }
 }

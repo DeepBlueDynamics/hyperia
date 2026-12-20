@@ -183,6 +183,8 @@ pub fn load_config() -> Option<GhostConfig> {
     let tool_doors_mode = cfg["agent"]["tool_doors"].as_str().unwrap_or("auto");
     let doors = crate::doors::resolve_door_config(tool_doors_mode, &provider, &model, &endpoint);
     let context_tokens = cfg["agent"]["context_tokens"].as_u64().unwrap_or(0) as usize;
+    let n8_danger = cfg["agent"]["n8_danger"].as_bool().unwrap_or(false);
+    let n8_workspace = cfg["agent"]["n8_workspace"].as_str().unwrap_or("").trim().to_string();
 
     Some(GhostConfig {
         provider,
@@ -192,6 +194,8 @@ pub fn load_config() -> Option<GhostConfig> {
         max_turns: 25,
         doors,
         context_tokens,
+        n8_danger,
+        n8_workspace,
     })
 }
 
@@ -214,6 +218,8 @@ fn default_local_ollama() -> GhostConfig {
         max_turns: 25,
         doors,
         context_tokens: 0,
+        n8_danger: false,
+        n8_workspace: String::new(),
     }
 }
 
