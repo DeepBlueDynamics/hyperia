@@ -366,6 +366,18 @@ export default class Term extends React.PureComponent<
           groupUid: (this.props as any).groupUid
         } as any);
       },
+      runTerminalCommand: (command: string) => {
+        const launchShell = isWindows ? 'C:\\Windows\\System32\\cmd.exe' : '/bin/sh';
+        const shellArgs = isWindows ? ['/k', command] : ['-lc', `${command}; exec \${SHELL:-/bin/sh}`];
+        rpc.emit('new', {
+          splitDirection: 'VERTICAL',
+          cwd: (this.props as any).sessionCwd || (this.props as any).cwd,
+          activeUid: this.props.uid,
+          profile: command.split(/\s+/)[0] || 'Shell',
+          shell: launchShell,
+          shellArgs
+        } as any);
+      },
       submitUrl: (url: string) => this.submitUrl(url),
       openUrlInPane: (url: string) => {
         const groupUid = (this.props as any).groupUid;

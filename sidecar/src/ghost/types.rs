@@ -49,6 +49,9 @@ pub enum GhostEvent {
     ThinkingDelta { id: String, text: String },
     #[serde(rename = "thinking_end")]
     ThinkingEnd { id: String },
+    /// Live status line (e.g. "Loading gemma4:12b into Ollama…" or "Launching n8 (antigravity)…").
+    #[serde(rename = "status")]
+    Status { text: String },
 }
 
 /// A tool definition in Anthropic API format.
@@ -81,6 +84,7 @@ pub enum ProviderEvent {
     ThinkingStart { id: String },
     ThinkingDelta { id: String, text: String },
     ThinkingEnd { id: String },
+    Status(String),
 }
 
 /// Ghost agent config, loaded from the shared Hyperia config.

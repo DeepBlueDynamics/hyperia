@@ -85,7 +85,7 @@ pub fn find_n8(path_env: Option<&str>, home: Option<&FsPath>, names: &[&str]) ->
     dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 
-fn locate_n8() -> Option<PathBuf> {
+pub(crate) fn locate_n8() -> Option<PathBuf> {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     find_n8(std::env::var("PATH").ok().as_deref(), home.as_deref(), exe_names())
 }
@@ -241,7 +241,7 @@ pub async fn post_run(State(state): State<AppState>, headers: HeaderMap, Json(re
     }
 }
 
-fn safe_id(id: &str) -> bool {
+pub(crate) fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
@@ -461,6 +461,18 @@ pub async fn get_providers(
     };
     let (gw_val, docker_provs) = tokio::join!(gw_fut, docker_built_n8_providers());
     let providers = extract_built_providers(gw_val.as_ref(), &docker_provs);
+    let mut provider_models = serde_json::Map::new();
+    for base_name in ["antigravity", "claude", "codex", "grok", "opencode"] {
+        provider_models.insert(
+            base_name.to_string(),
+            crate::models::n8_provider_models_json(base_name),
+        );
+    }
+    for p in &providers {
+        if !provider_models.contains_key(p) {
+            provider_models.insert(p.clone(), crate::models::n8_provider_models_json(p));
+        }
+    }
     (
         StatusCode::OK,
         Json(json!({
@@ -468,6 +480,7 @@ pub async fn get_providers(
             "installed": bin.is_some(),
             "path": bin.map(|b| b.to_string_lossy().to_string()),
             "providers": providers,
+            "provider_models": provider_models,
             "local_agents": local_agents,
         })),
     )

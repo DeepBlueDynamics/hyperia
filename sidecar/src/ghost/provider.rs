@@ -1258,13 +1258,20 @@ impl OpenAIProvider {
         tools: &[ToolDef],
         max_tokens: u32,
     ) -> anyhow::Result<mpsc::Receiver<ProviderEvent>> {
+        // Route Ollama through native streaming /api/chat so we can request
+        // explicit `options.num_ctx` (avoiding Ollama's 4096 default that causes
+        // 400 prompt-too-long errors with tool doors), check /api/ps to emit live
+        // "Loading <model>…" status while weights warm up, and stream native
+        // `message.thinking` + `message.content` + `message.tool_calls`.
+        if self.provider_label == "ollama" {
+            return self.stream_ollama_native(system, messages, tools, max_tokens).await;
+        }
         // Newer OpenAI models (gpt-5-codex, *-pro, *-deep-research) are only
         // served by the /v1/responses endpoint and 404 on /v1/chat/completions
         // ("Use the v1/responses endpoint instead"). Route them there.
         if needs_responses_api(&self.model) {
             return self.stream_responses(system, messages, tools, max_tokens).await;
         }
-
         let (tx, rx) = mpsc::channel(128);
 
         let openai_messages = build_openai_messages(system, messages);
@@ -1724,8 +1731,333 @@ impl OpenAIProvider {
 
         Ok(rx)
     }
+
+    /// Native Ollama streaming via `POST /api/chat` with explicit `options.num_ctx`,
+    /// native `tools`, native `message.thinking` streaming, and a pre-flight
+    /// `GET /api/ps` probe so the UI displays "Loading <model> into Ollama…"
+    /// while cold weights load into VRAM.
+    async fn stream_ollama_native(
+        &self,
+        system: &str,
+        messages: &[serde_json::Value],
+        tools: &[ToolDef],
+        max_tokens: u32,
+    ) -> anyhow::Result<mpsc::Receiver<ProviderEvent>> {
+        let (tx, rx) = mpsc::channel(128);
+        let base = self.endpoint.trim_end_matches('/').trim_end_matches("/v1");
+        let is_cloud_tag = self.model.to_ascii_lowercase().ends_with("cloud");
+
+        // Pre-flight /api/ps check (fast, best-effort) to show live loading state.
+        if is_cloud_tag {
+            let _ = tx
+                .send(ProviderEvent::Status(format!("Connecting to Ollama Cloud ({})…", self.model)))
+                .await;
+        } else {
+            let ps_loaded = match self
+                .client
+                .get(format!("{base}/api/ps"))
+                .timeout(std::time::Duration::from_millis(450))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|j| {
+                        let want = self.model.as_str();
+                        let want_latest = if want.contains(':') { want.to_string() } else { format!("{want}:latest") };
+                        j["models"].as_array().map(|arr| {
+                            arr.iter().any(|m| {
+                                m["name"]
+                                    .as_str()
+                                    .map(|n| n.eq_ignore_ascii_case(want) || n.eq_ignore_ascii_case(&want_latest))
+                                    .unwrap_or(false)
+                            })
+                        })
+                    })
+                    .unwrap_or(true),
+                _ => true,
+            };
+            if !ps_loaded {
+                let _ = tx
+                    .send(ProviderEvent::Status(format!("Loading {} into Ollama…", self.model)))
+                    .await;
+            }
+        }
+
+        let ollama_messages = build_ollama_native_messages(system, messages);
+        let mut options = serde_json::json!({
+            "num_ctx": 16384,
+            "num_predict": if max_tokens > 0 { max_tokens.max(2048) } else { 4096 },
+        });
+        if self.send_zero_temp && !tools.is_empty() {
+            options["temperature"] = serde_json::json!(0);
+        }
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "messages": ollama_messages,
+            "stream": true,
+            "options": options,
+        });
+        if !tools.is_empty() {
+            let tool_defs: Vec<serde_json::Value> = tools
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.input_schema,
+                        }
+                    })
+                })
+                .collect();
+            body["tools"] = serde_json::json!(tool_defs);
+        }
+
+        let mut req = self
+            .client
+            .post(format!("{base}/api/chat"))
+            .header("Content-Type", "application/json");
+        if !self.api_key.is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", self.api_key));
+        }
+
+        let resp = match req.body(body.to_string()).send().await {
+            Ok(r) => r,
+            Err(_) => {
+                let msg = format!(
+                    "Cannot reach Ollama at {}. Start Ollama ('ollama serve') or run /provider to pick another backend.",
+                    self.endpoint
+                );
+                let _ = tx.send(ProviderEvent::Error(msg)).await;
+                return Ok(rx);
+            }
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let raw = resp.text().await.unwrap_or_default();
+            let api_message = serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|j| j["error"]["message"].as_str().or_else(|| j["error"].as_str()).map(String::from));
+            if status == reqwest::StatusCode::NOT_FOUND || raw.to_ascii_lowercase().contains("not found") {
+                let label = format!(
+                    "Ollama model '{}' isn't pulled yet. Fix: run `ollama pull {}`, or run /provider and press P to pull it in a terminal.",
+                    self.model, self.model
+                );
+                let _ = tx.send(ProviderEvent::Error(label)).await;
+                return Ok(rx);
+            }
+            let detail = api_message.unwrap_or(raw);
+            let _ = tx
+                .send(ProviderEvent::Error(format!("ollama ({base}) error {status} — {detail}")))
+                .await;
+            return Ok(rx);
+        }
+
+        let mut stream = resp.bytes_stream();
+        tokio::spawn(async move {
+            let mut buf = String::new();
+            let mut sent_thinking_start = false;
+            let mut saw_text = false;
+            let mut saw_tool_call = false;
+            let mut thinking_acc = String::new();
+            let mut tool_seq: u64 = 0;
+            let think_id = format!(
+                "think_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+
+            while let Some(chunk) = stream.next().await {
+                let chunk = match chunk {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(ProviderEvent::Error(e.to_string())).await;
+                        return;
+                    }
+                };
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = buf.find('\n') {
+                    let line = buf[..pos].trim().to_string();
+                    buf = buf[pos + 1..].to_string();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    if let Some(err) = val["error"].as_str() {
+                        let _ = tx.send(ProviderEvent::Error(err.to_string())).await;
+                        return;
+                    }
+                    if let Some(msg) = val.get("message") {
+                        if let Some(think) = msg["thinking"].as_str() {
+                            if !think.is_empty() {
+                                thinking_acc.push_str(think);
+                                if !sent_thinking_start {
+                                    let _ = tx.send(ProviderEvent::ThinkingStart { id: think_id.clone() }).await;
+                                    sent_thinking_start = true;
+                                }
+                                let _ = tx
+                                    .send(ProviderEvent::ThinkingDelta {
+                                        id: think_id.clone(),
+                                        text: think.to_string(),
+                                    })
+                                    .await;
+                            }
+                        }
+                        if let Some(content) = msg["content"].as_str() {
+                            if !content.is_empty() {
+                                if sent_thinking_start {
+                                    let _ = tx.send(ProviderEvent::ThinkingEnd { id: think_id.clone() }).await;
+                                    sent_thinking_start = false;
+                                }
+                                saw_text = true;
+                                let _ = tx.send(ProviderEvent::TextDelta(content.to_string())).await;
+                            }
+                        }
+                        if let Some(tcs) = msg["tool_calls"].as_array() {
+                            if !tcs.is_empty() && sent_thinking_start {
+                                let _ = tx.send(ProviderEvent::ThinkingEnd { id: think_id.clone() }).await;
+                                sent_thinking_start = false;
+                            }
+                            for tc in tcs {
+                                let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+                                if name.is_empty() {
+                                    continue;
+                                }
+                                tool_seq += 1;
+                                let call_id = tc["id"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| format!("ollama_call_{tool_seq}"));
+                                let args_val = &tc["function"]["arguments"];
+                                let args_json = if let Some(s) = args_val.as_str() {
+                                    s.to_string()
+                                } else if args_val.is_object() {
+                                    args_val.to_string()
+                                } else {
+                                    "{}".to_string()
+                                };
+                                saw_tool_call = true;
+                                let _ = tx.send(ProviderEvent::ToolCallStart { id: call_id.clone(), name }).await;
+                                let _ = tx
+                                    .send(ProviderEvent::ToolCallDelta {
+                                        id: call_id.clone(),
+                                        json_fragment: args_json,
+                                    })
+                                    .await;
+                                let _ = tx.send(ProviderEvent::ToolCallEnd { id: call_id }).await;
+                            }
+                        }
+                    }
+                    if val["done"].as_bool() == Some(true) {
+                        let input_tokens = val["prompt_eval_count"].as_u64().unwrap_or(0);
+                        let output_tokens = val["eval_count"].as_u64().unwrap_or(0);
+                        if input_tokens > 0 || output_tokens > 0 {
+                            let _ = tx.send(ProviderEvent::Usage { input_tokens, output_tokens }).await;
+                        }
+                    }
+                }
+            }
+
+            if sent_thinking_start {
+                let _ = tx.send(ProviderEvent::ThinkingEnd { id: think_id }).await;
+            }
+            // If a thinking model exhausted output tokens inside `thinking` and
+            // emitted neither text nor tool calls, surface its thought rather
+            // than silently finishing with a blank reply.
+            if !saw_tool_call && !saw_text && !thinking_acc.trim().is_empty() {
+                let _ = tx.send(ProviderEvent::TextDelta(thinking_acc.trim().to_string())).await;
+            }
+            let stop_reason = if saw_tool_call { "tool_use" } else { "end_turn" };
+            let _ = tx
+                .send(ProviderEvent::MessageStop {
+                    stop_reason: stop_reason.to_string(),
+                })
+                .await;
+        });
+
+        Ok(rx)
+    }
 }
 
+/// Convert internal Anthropic-style message blocks into Ollama's native
+/// `/api/chat` message format (where `tool_calls[].function.arguments` is a
+/// JSON object rather than a stringified JSON payload).
+fn build_ollama_native_messages(system: &str, messages: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    if !system.is_empty() {
+        out.push(serde_json::json!({ "role": "system", "content": system }));
+    }
+    for msg in messages {
+        let role = msg["role"].as_str().unwrap_or("user");
+        if let Some(text) = msg["content"].as_str() {
+            out.push(serde_json::json!({ "role": role, "content": text }));
+            continue;
+        }
+        let Some(arr) = msg["content"].as_array() else { continue };
+        if role == "assistant" {
+            let mut text = String::new();
+            let mut calls = Vec::new();
+            for block in arr {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        if let Some(t) = block["text"].as_str() {
+                            text.push_str(t);
+                        }
+                    }
+                    Some("tool_use") => {
+                        let name = block["name"].as_str().unwrap_or("");
+                        let input = block.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
+                        calls.push(serde_json::json!({
+                            "function": { "name": name, "arguments": input }
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            let mut m = serde_json::json!({ "role": "assistant", "content": text });
+            if !calls.is_empty() {
+                m["tool_calls"] = serde_json::json!(calls);
+            }
+            out.push(m);
+        } else if role == "user" {
+            let mut user_text = String::new();
+            for block in arr {
+                match block["type"].as_str() {
+                    Some("tool_result") => {
+                        let content = block["content"]
+                            .as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| block["content"].to_string());
+                        out.push(serde_json::json!({ "role": "tool", "content": content }));
+                    }
+                    Some("text") => {
+                        if let Some(t) = block["text"].as_str() {
+                            if !user_text.is_empty() {
+                                user_text.push('\n');
+                            }
+                            user_text.push_str(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !user_text.is_empty() {
+                out.push(serde_json::json!({ "role": "user", "content": user_text }));
+            }
+        }
+    }
+    out
+}
 /// Models served ONLY by /v1/responses (they 404 on /v1/chat/completions):
 /// the codex, -pro, and deep-research variants. Base chat models and the
 /// standard reasoning models (o1/o3/o4-mini) support both, so they stay on

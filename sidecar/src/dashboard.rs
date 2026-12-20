@@ -104,20 +104,6 @@ impl DashboardState {
                 "reachable": false,
                 "base_url": "http://localhost:8765",
                 "memory_count": serde_json::Value::Null,
-            },
-            "transcription": {
-                "reachable": false,
-                "base_url": "http://localhost:8767",
-                "model": "None",
-                "model_loaded": false,
-                "gpu": false,
-                "queue": {
-                    "queued": 0,
-                    "processing": 0,
-                    "completed": 0,
-                    "failed": 0,
-                    "total": 0
-                }
             }
         })));
         
@@ -434,45 +420,6 @@ async fn get_status_data(client: &reqwest::Client) -> serde_json::Value {
         }
     }
 
-    // Transcription probe — target comes from CONFIG, not a hardcoded localhost
-    // assumption (the actual service may run on another box, e.g. nemesis).
-    // Unconfigured -> honest "not configured" instead of a scary "offline".
-    let transcription_cfg = raw_cfg["config"]["agent"]["services"]["transcription"].clone();
-    let transcription_configured = transcription_cfg.is_object();
-    let transcription_base = if transcription_configured {
-        let host = transcription_cfg["host"].as_str().unwrap_or("localhost").to_string();
-        let port = transcription_cfg["port"].as_u64().unwrap_or(8767);
-        format!("http://{host}:{port}")
-    } else {
-        "http://localhost:8767".to_string()
-    };
-    let transcription_base = transcription_base.as_str();
-    let mut transcription_reachable = false;
-    let mut transcription_model = "None".to_string();
-    let mut transcription_model_loaded = false;
-    let mut transcription_gpu = false;
-    let mut transcription_queue = serde_json::json!({
-        "queued": 0,
-        "processing": 0,
-        "completed": 0,
-        "failed": 0,
-        "total": 0
-    });
-
-    if let Ok(resp) = client.get(format!("{}/health", transcription_base)).send().await {
-        if resp.status().is_success() {
-            transcription_reachable = true;
-            if let Ok(j) = resp.json::<serde_json::Value>().await {
-                transcription_model = j["model_name"].as_str().unwrap_or("None").to_string();
-                transcription_model_loaded = j["model_loaded"].as_bool().unwrap_or(false);
-                transcription_gpu = j["gpu_available"].as_bool().unwrap_or(false);
-                if let Some(q) = j.get("queue") {
-                    transcription_queue = q.clone();
-                }
-            }
-        }
-    }
-
     let level = match (has_frontier, ollama_reachable) {
         (true, true) => "hybrid",
         (true, false) => "frontier",
@@ -517,16 +464,6 @@ async fn get_status_data(client: &reqwest::Client) -> serde_json::Value {
             "reachable": ferricula_reachable,
             "base_url": ferricula_base,
             "memory_count": ferricula_memory_count,
-        },
-        "transcription": {
-            "configured": transcription_configured,
-            "target": transcription_base,
-            "reachable": transcription_reachable,
-            "base_url": transcription_base,
-            "model": transcription_model,
-            "model_loaded": transcription_model_loaded,
-            "gpu": transcription_gpu,
-            "queue": transcription_queue,
         }
     })
 }
@@ -1109,19 +1046,8 @@ fn dashboard_html(initial_widgets_json: &str) -> String {
             <span class="service-meta" id="meta-ferricula">Connecting...</span>
           </div>
         </div>
-
-        <!-- Transcription -->
-        <div class="service-item">
-          <div class="status-lamp" id="lamp-transcription"></div>
-          <div class="service-details">
-            <span class="service-name">Whisper Transcription</span>
-            <span class="service-meta" id="meta-transcription">Connecting...</span>
-            <span class="service-sub" id="sub-transcription"></span>
-          </div>
-        </div>
       </div>
     </div>
-
     <!-- Card 3: Hardware Diagnostics -->
     <div class="card">
       <div class="panel-title">Hardware Diagnostics</div>
@@ -1315,26 +1241,6 @@ function updateSystemUI() {
     } else {
       lampFerricula.className = 'status-lamp fail';
       metaFerricula.textContent = `Unreachable (expected on port 8765)`;
-    }
-  }
-
-  // 6. Transcription Service
-  const lampTrans = document.getElementById('lamp-transcription');
-  const metaTrans = document.getElementById('meta-transcription');
-  const subTrans = document.getElementById('sub-transcription');
-  if (system.transcription) {
-    const tr = system.transcription;
-    if (tr.reachable) {
-      lampTrans.className = 'status-lamp ok';
-      metaTrans.textContent = `Live: Model ${tr.model} (GPU=${tr.gpu})`;
-      
-      const q = tr.queue || {};
-      const activeText = q.processing > 0 ? ` [Processing job]` : '';
-      subTrans.textContent = `Queue: ${q.queued} queued, ${q.processing} active, ${q.completed} done${activeText}`;
-    } else {
-      lampTrans.className = 'status-lamp fail';
-      metaTrans.textContent = 'Unreachable (expected on port 8767)';
-      subTrans.textContent = '';
     }
   }
 

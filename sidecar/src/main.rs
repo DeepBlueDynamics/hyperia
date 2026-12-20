@@ -5400,6 +5400,7 @@ async fn main() -> anyhow::Result<()> {
     let shared_registry = ghost_state.registry.clone();
     let ghost_routes = axum::Router::new()
         .route("/api/ghost/chat", axum::routing::post(ghost::api::ghost_chat))
+        .route("/api/ghost/reply", axum::routing::post(ghost::api::ghost_reply))
         .route("/api/ghost/status", axum::routing::get(ghost::api::ghost_status))
         .route("/api/ghost/debug", axum::routing::get(ghost::api::ghost_debug))
         .route("/api/ghost/history", axum::routing::get(ghost::api::ghost_history))

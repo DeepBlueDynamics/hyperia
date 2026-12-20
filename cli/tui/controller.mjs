@@ -9,15 +9,45 @@ const example = 'What’s blocking Antigravity?'
 const segmenter = new Intl.Segmenter(undefined, {granularity: 'grapheme'})
 
 export const CONFIG_PROVIDERS = [
-	{id: 'anthropic', label: 'Anthropic', cat: 'claude', key: true},
-	{id: 'openai', label: 'OpenAI', cat: 'codex', key: true},
-	{id: 'grok', label: 'Grok', cat: 'grok', key: true},
-	{id: 'gemini', label: 'Gemini', cat: 'gemini', key: true},
-	{id: 'ollama', label: 'Ollama', cat: 'ollama', key: false}
+	{id: 'ollama', label: 'Ollama (Local & Cloud)', kind: 'ollama'},
+	{id: 'n8:antigravity', label: 'Antigravity (n8)', kind: 'n8', n8Name: 'antigravity'},
+	{id: 'n8:claude', label: 'Claude (n8)', kind: 'n8', n8Name: 'claude'},
+	{id: 'n8:codex', label: 'Codex (n8)', kind: 'n8', n8Name: 'codex'},
+	{id: 'n8:grok', label: 'Grok (n8)', kind: 'n8', n8Name: 'grok'}
 ]
 
+const N8_FALLBACK_MODELS = {
+	antigravity: [
+		{id: 'gemini-helium-low', base: 'gemini-helium', label: 'Gemini Helium (Low)', levels: ['low', 'medium', 'high', 'xhigh']},
+		{id: 'gemini-4-hydrogen-low', base: 'gemini-4-hydrogen', label: 'Gemini Hydrogen (Low)', levels: ['low', 'medium', 'high', 'xhigh']},
+		{id: 'gemini-4-carbon-low', base: 'gemini-4-carbon', label: 'Gemini Carbon (Low)', levels: ['low', 'medium', 'high']},
+		{id: 'gemini-4-neon-low', base: 'gemini-4-neon', label: 'Gemini Neon (Low)', levels: ['low', 'medium', 'high', 'xhigh']},
+		{id: 'default', label: 'Provider default (n8 configured)'}
+	],
+	claude: [
+		{id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5 (fast / cheap)'},
+		{id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6'},
+		{id: 'claude-opus-4-6', label: 'Claude Opus 4.6'},
+		{id: 'default', label: 'Provider default (n8 configured)'}
+	],
+	codex: [
+		{id: 'gpt-5-mini', label: 'GPT-5 Mini (fast / cheap)'},
+		{id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini'},
+		{id: 'gpt-5.4', label: 'GPT-5.4'},
+		{id: 'default', label: 'Provider default (n8 configured)'}
+	],
+	grok: [
+		{id: 'grok-4.3', label: 'Grok 4.3 (fast)'},
+		{id: 'grok-4', label: 'Grok 4'},
+		{id: 'default', label: 'Provider default (n8 configured)'}
+	]
+}
+
+const formatN8Name = name => name.charAt(0).toUpperCase() + name.slice(1)
+const formatLevelTitle = lvl => lvl === 'xhigh' ? 'XHigh' : (lvl.charAt(0).toUpperCase() + lvl.slice(1))
+
 const CONFIG_MENU_ITEMS = [
-	{id: 'provider', key: '1', label: 'Provider & Model', cmd: '/provider'},
+	{id: 'provider', key: '1', label: 'Ghost Provider & Model', cmd: '/provider'},
 	{id: 'hertz', key: '2', label: 'Hertz / Radio (Pi Setup)', cmd: '/hertz'},
 	{id: 'services', key: '3', label: 'Services', cmd: '/services'},
 	{id: 'webconfig', key: '4', label: 'Open web config', cmd: '/agent/config'}
@@ -123,6 +153,7 @@ export function controller({
 		provider: live ? '' : 'ollama',
 		model: live ? 'Checking…' : 'qwen3:8b',
 		busy: false,
+		busyLabel: '',
 		waiting: false,
 		notice: live ? warning : '',
 		motion,
@@ -133,15 +164,23 @@ export function controller({
 			items: CONFIG_MENU_ITEMS,
 			selected: 0,
 			returnMode: 'pick',
+			providerStep: 'providers', // 'providers' | 'models'
+			providerList: [],
+			providerIndex: 0,
 			provider: '',
 			savedProvider: '',
 			savedModel: '',
 			keys: {},
 			keyStatus: {},
 			ollamaPort: 11434,
+			ollamaInstalledCount: 0,
+			n8Installed: false,
+			n8Built: [],
+			n8ProviderModels: {},
 			catalog: null,
 			models: [],
 			modelIndex: 0,
+			effortLevel: 'low',
 			promptKind: '', // '' | 'apikey' | 'port' | 'hertz_url'
 			loading: false,
 			hertz: null,
@@ -245,66 +284,219 @@ export function controller({
 	}
 
 	// ── In-TUI /config, /provider, /hertz, /services helpers ─────────────────
+	function buildProviderList() {
+		const c = state.config
+		const ollamaUp = c.services?.ollama?.running === true || c.keyStatus?.ollama === 'ok'
+		const installedCount = c.ollamaInstalledCount || 0
+		const list = [{
+			id: 'ollama',
+			label: 'Ollama (Local & Cloud)',
+			kind: 'ollama',
+			ready: ollamaUp,
+			statusText: ollamaUp
+				? (installedCount ? `running · ${installedCount} installed` : 'running · cloud & local')
+				: 'not running · ollama.com'
+		}]
+		const built = Array.isArray(c.n8Built) ? c.n8Built : []
+		const seenN8 = new Set()
+		// Put built Nemesis8 providers first (including custom ones like opencode2)
+		for (const name of built) {
+			const low = String(name).toLowerCase()
+			if (seenN8.has(low)) continue
+			seenN8.add(low)
+			list.push({
+				id: 'n8:' + name,
+				label: formatN8Name(name) + ' (n8)',
+				kind: 'n8',
+				n8Name: name,
+				ready: true,
+				statusText: 'built in n8 · run mode'
+			})
+		}
+		// Then list standard Nemesis8 providers that aren't built yet (with install/build guidance)
+		for (const std of ['antigravity', 'claude', 'codex', 'grok']) {
+			if (seenN8.has(std)) continue
+			seenN8.add(std)
+			list.push({
+				id: 'n8:' + std,
+				label: formatN8Name(std) + ' (n8)',
+				kind: 'n8',
+				n8Name: std,
+				ready: false,
+				statusText: c.n8Installed ? `not built · n8 build --${std}` : 'install n8 · deepbluedynamics.com/nemesis8'
+			})
+		}
+		c.providerList = list
+		const curIdx = list.findIndex(p => p.id === (c.provider || c.savedProvider))
+		if (curIdx >= 0) c.providerIndex = curIdx
+		else if (c.providerIndex >= list.length) c.providerIndex = 0
+	}
+
+	function applyEffortLevelToItem(item, level) {
+		if (!item?.base || !Array.isArray(item.levels) || !item.levels.length) return item
+		const lvl = item.levels.includes(level) ? level : item.levels[0]
+		const cleanTitle = String(item.label || item.base).replace(/\s*\((low|medium|high|xhigh)\)\s*$/i, '')
+		return {
+			...item,
+			id: `${item.base}-${lvl}`,
+			label: `${cleanTitle} (${formatLevelTitle(lvl)})`,
+			activeLevel: lvl
+		}
+	}
+
 	function computeProviderModels(provId, filterText = '') {
-		const def = CONFIG_PROVIDERS.find(p => p.id === provId) || CONFIG_PROVIDERS[0]
-		const raw = state.config.catalog?.providers?.[def.cat]?.models
+		const c = state.config
+		let raw = []
+		if (provId === 'ollama') {
+			raw = c.catalog?.providers?.ollama?.models || []
+		} else if (provId.startsWith('n8:')) {
+			const n8Name = provId.slice(3)
+			raw = c.n8ProviderModels?.[n8Name]
+				|| N8_FALLBACK_MODELS[n8Name.toLowerCase()]
+				|| [{id: 'default', label: 'Provider default (n8 configured)'}]
+		}
 		const all = Array.isArray(raw)
-			? raw.filter(m => typeof m?.id === 'string' && m.id.trim()).map(m => ({
-				id: single(m.id.trim()),
-				label: single(m.label || m.id).trim()
-			}))
+			? raw.filter(m => typeof m?.id === 'string' && m.id.trim()).map(m => {
+				const baseItem = {
+					id: single(m.id.trim()),
+					label: single(m.label || m.id).trim(),
+					installed: m.installed === true || /\(installed\)|\(cloud · installed\)/.test(String(m.label || '')),
+					cloud: m.cloud === true || /\(cloud/.test(String(m.label || '')) || /cloud$/i.test(String(m.id || '')),
+					base: typeof m.base === 'string' ? single(m.base) : '',
+					levels: Array.isArray(m.levels) ? m.levels.map(single) : null
+				}
+				return baseItem.base && baseItem.levels ? applyEffortLevelToItem(baseItem, c.effortLevel || 'low') : baseItem
+			})
 			: []
 		const q = filterText.trim().toLowerCase()
 		const filtered = q
 			? all.filter(m => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q))
 			: all
-		state.config.models = filtered
-		if (state.config.modelIndex >= filtered.length) state.config.modelIndex = Math.max(0, filtered.length - 1)
-		if (!q && provId === state.config.savedProvider && state.config.savedModel) {
-			const idx = filtered.findIndex(m => m.id === state.config.savedModel)
-			if (idx >= 0) state.config.modelIndex = idx
+		c.models = filtered
+		if (c.modelIndex >= filtered.length) c.modelIndex = Math.max(0, filtered.length - 1)
+		if (!q && provId === c.savedProvider && c.savedModel) {
+			const idx = filtered.findIndex(m => m.id === c.savedModel || (m.base && c.savedModel.startsWith(m.base + '-')))
+			if (idx >= 0) c.modelIndex = idx
 		}
 	}
 
-	function selectConfigProvider(provId) {
-		const found = CONFIG_PROVIDERS.find(p => p.id === provId)
+	function selectConfigProvider(provId, openModels = true) {
+		const c = state.config
+		if (!c.providerList.length) buildProviderList()
+		const idx = c.providerList.findIndex(p => p.id === provId)
+		const found = idx >= 0 ? c.providerList[idx] : null
 		if (!found) return
-		state.config.provider = found.id
-		state.config.promptKind = ''
-		state.config.modelIndex = 0
+		c.providerIndex = idx
+		c.provider = found.id
+		c.promptKind = ''
+		c.modelIndex = 0
+		if (openModels) c.providerStep = 'models'
 		set('')
+		// Infer effort level from saved model if switching to saved provider
+		if (found.id === c.savedProvider && c.savedModel) {
+			const m = /-(low|medium|high|xhigh)$/i.exec(c.savedModel)
+			if (m) c.effortLevel = m[1].toLowerCase()
+		}
 		computeProviderModels(found.id, '')
 		updateProviderNotice()
 		onChange()
 	}
 
+	function cycleEffortLevel() {
+		const c = state.config
+		const item = c.models[c.modelIndex]
+		const levels = item?.levels?.length ? item.levels : ['low', 'medium', 'high', 'xhigh']
+		const cur = levels.indexOf(c.effortLevel)
+		c.effortLevel = levels[(cur + 1) % levels.length]
+		computeProviderModels(c.provider, state.input)
+		updateProviderNotice()
+		onChange()
+	}
+
+	async function runProviderTerminalAction() {
+		const c = state.config
+		const provEntry = c.providerList.find(p => p.id === c.provider)
+		if (c.provider === 'ollama') {
+			const chosen = state.input.trim() || c.models[c.modelIndex]?.id || 'qwen3:8b'
+			if (!provEntry?.ready) {
+				state.notice = 'Install Ollama from https://ollama.com/download then run `ollama serve`.'
+				onChange()
+				return
+			}
+			const cmd = `ollama pull ${chosen}`
+			try {
+				const res = await open('run_command', cmd, live)
+				state.notice = single(res || `Opened terminal to run: ${cmd}`)
+			} catch (err) {
+				state.notice = `Run in terminal: ${cmd}`
+			}
+			onChange()
+			return
+		}
+		if (c.provider.startsWith('n8:')) {
+			const n8Name = c.provider.slice(3)
+			if (!c.n8Installed) {
+				state.notice = 'Install Nemesis8 from https://deepbluedynamics.com/nemesis8 first.'
+				onChange()
+				return
+			}
+			const cmd = `n8 build --${n8Name}`
+			try {
+				const res = await open('run_command', cmd, live)
+				state.notice = single(res || `Opened terminal to run: ${cmd}`)
+			} catch {
+				state.notice = `Run in terminal: ${cmd}`
+			}
+			onChange()
+		}
+	}
+
 	function updateProviderNotice() {
 		if (state.mode !== 'provider') return
 		const c = state.config
-		if (c.promptKind === 'apikey') {
-			state.notice = `Paste ${c.provider} API key (hidden) · Enter save · '-' clears · Esc cancel`
-			return
-		}
 		if (c.promptKind === 'port') {
 			state.notice = `Enter Ollama port (current ${c.ollamaPort}) · Enter save · Esc cancel`
 			return
 		}
 		if (c.loading) {
-			state.notice = 'Loading models & key status…'
+			state.notice = 'Loading Ghost providers & models…'
 			return
 		}
-		const chosen = state.input.trim() || c.models[c.modelIndex]?.id || ''
-		if (c.provider === 'ollama' && chosen) {
-			const selEntry = c.models.find(m => m.id === chosen)
-			const installed = selEntry && /\(installed\)$/.test(selEntry.label)
-			if (!installed) {
-				state.notice = `Not pulled locally — run: ollama pull ${chosen} (or pick an installed model)`
+		if (c.providerStep === 'providers') {
+			state.notice = '↑↓ select Ghost provider · Enter open · Esc back'
+			return
+		}
+		const provEntry = c.providerList.find(p => p.id === c.provider)
+		if (c.provider === 'ollama') {
+			if (!provEntry?.ready) {
+				state.notice = 'Ollama not detected — install from https://ollama.com/download and start `ollama serve`.'
 				return
 			}
+			const chosen = state.input.trim() || c.models[c.modelIndex]?.id || ''
+			const selEntry = c.models.find(m => m.id === chosen)
+			if (chosen && selEntry && !selEntry.installed) {
+				state.notice = selEntry.cloud
+					? `Cloud model not pulled yet — press P to run \`ollama pull ${chosen}\` in a terminal, or Enter to save`
+					: `Not pulled locally — press P to run \`ollama pull ${chosen}\` in a terminal, or pick an installed model`
+				return
+			}
+			state.notice = ''
+			return
 		}
-		const def = CONFIG_PROVIDERS.find(p => p.id === c.provider)
-		if (def?.key && !c.keys?.[c.provider]) {
-			state.notice = `No API key set for ${def.label} — press Ctrl+K (or click Set API key) before saving`
+		if (c.provider.startsWith('n8:')) {
+			const n8Name = c.provider.slice(3)
+			if (!c.n8Installed) {
+				state.notice = 'Nemesis8 (n8) is not installed — get it at https://deepbluedynamics.com/nemesis8'
+				return
+			}
+			if (!provEntry?.ready) {
+				state.notice = `Not built in n8 yet — press B to run \`n8 build --${n8Name}\` in a terminal`
+				return
+			}
+			const sel = c.models[c.modelIndex]
+			state.notice = sel?.levels?.length
+				? `Uses your logged-in n8 session · L cycle level (${c.effortLevel}) · Enter save`
+				: `Runs via \`n8 --danger --provider ${n8Name} run\` using your n8 session · Enter save`
 			return
 		}
 		state.notice = ''
@@ -342,36 +534,46 @@ export function controller({
 		switchTo('provider')
 		state.config.loading = true
 		state.config.promptKind = ''
-		if (preselectProvider && CONFIG_PROVIDERS.some(p => p.id === preselectProvider)) {
-			state.config.provider = preselectProvider
-		} else if (!state.config.provider) {
-			state.config.provider = CONFIG_PROVIDERS.some(p => p.id === state.provider) ? state.provider : 'ollama'
+		state.config.providerStep = preselectProvider ? 'models' : 'providers'
+		if (preselectProvider) {
+			const norm = preselectProvider === 'gemini' ? 'n8:antigravity' : preselectProvider
+			state.config.provider = norm
 		}
+		buildProviderList()
 		updateProviderNotice()
 		onChange()
 		if (!live) {
 			state.config.loading = false
+			state.config.n8Installed = true
+			state.config.n8Built = ['antigravity', 'codex', 'grok']
+			state.config.n8ProviderModels = N8_FALLBACK_MODELS
+			state.config.services = {ollama: {running: true, container: 'daemon'}}
+			state.config.ollamaInstalledCount = 2
 			state.config.catalog = {
 				providers: {
-					claude: {models: [{id: 'claude-haiku-4-5', label: 'claude-haiku-4-5'}, {id: 'claude-sonnet-4-6', label: 'claude-sonnet-4-6'}]},
-					codex: {models: [{id: 'gpt-5-mini', label: 'gpt-5-mini'}, {id: 'gpt-5', label: 'gpt-5'}]},
-					grok: {models: [{id: 'grok-4.3', label: 'grok-4.3'}]},
-					gemini: {models: [{id: 'gemini-3-flash-preview', label: 'gemini-3-flash-preview'}]},
-					ollama: {models: [{id: 'qwen3:8b', label: 'qwen3:8b (installed)'}, {id: 'qwen3:4b', label: 'qwen3:4b'}, {id: 'gemma4:e4b', label: 'gemma4:e4b'}]}
+					ollama: {
+						models: [
+							{id: 'qwen3:8b', label: 'qwen3:8b (installed)', installed: true, cloud: false},
+							{id: 'gemma4:12b', label: 'gemma4:12b (installed)', installed: true, cloud: false},
+							{id: 'gemma4:cloud', label: 'gemma4:cloud (cloud)', installed: false, cloud: true},
+							{id: 'glm-5.3-flash:cloud', label: 'glm-5.3-flash:cloud (cloud)', installed: false, cloud: true}
+						]
+					}
 				}
 			}
-			computeProviderModels(state.config.provider, '')
+			buildProviderList()
+			if (preselectProvider) computeProviderModels(state.config.provider, '')
 			updateProviderNotice()
 			onChange()
 			return
 		}
 		const id = generation
 		try {
-			const [cfgRes, modelsRes, keyRes, svcRes] = await Promise.all([
+			const [cfgRes, modelsRes, svcRes, n8Res] = await Promise.all([
 				fetchApi('/api/agent/config', {signal: timeout(3500)}).then(r => r.json()).catch(() => null),
 				fetchApi('/api/agent/models', {signal: timeout(8000)}).then(r => r.json()).catch(() => null),
-				fetchApi('/api/agent/keycheck', {signal: timeout(5000)}).then(r => r.json()).catch(() => null),
-				fetchApi('/api/agent/services', {signal: timeout(3500)}).then(r => r.json()).catch(() => null)
+				fetchApi('/api/agent/services', {signal: timeout(3500)}).then(r => r.json()).catch(() => null),
+				fetchApi('/api/n8/providers', {signal: timeout(3500)}).then(r => r.json()).catch(() => null)
 			])
 			if (id !== generation || state.mode !== 'provider') return
 			if (cfgRes) {
@@ -380,19 +582,30 @@ export function controller({
 				state.config.keys = cfgRes.keys || {}
 				const port = cfgRes?.services?.ollama?.port
 				if (port) state.config.ollamaPort = Number(port) || 11434
-				if (!preselectProvider && cfgRes.provider && CONFIG_PROVIDERS.some(p => p.id === cfgRes.provider)) {
+				if (!preselectProvider && cfgRes.provider) {
 					state.config.provider = cfgRes.provider
 				}
 			}
-			if (modelsRes) state.config.catalog = modelsRes
-			if (keyRes?.providers) state.config.keyStatus = keyRes.providers
+			if (modelsRes) {
+				state.config.catalog = modelsRes
+				const olModels = modelsRes?.providers?.ollama?.models || []
+				state.config.ollamaInstalledCount = olModels.filter(m => m?.installed === true || /\(installed\)|\(cloud · installed\)/.test(String(m?.label || ''))).length
+			}
 			if (svcRes?.services) {
 				state.config.services = svcRes.services
 				state.config.keyStatus = {...state.config.keyStatus, ollama: svcRes.services.ollama?.running ? 'ok' : 'none'}
 			}
-			computeProviderModels(state.config.provider, state.input)
+			if (n8Res) {
+				state.config.n8Installed = n8Res.installed === true
+				state.config.n8Built = Array.isArray(n8Res.providers) ? n8Res.providers : []
+				state.config.n8ProviderModels = n8Res.provider_models && typeof n8Res.provider_models === 'object' ? n8Res.provider_models : {}
+			}
+			buildProviderList()
+			if (state.config.providerStep === 'models' && state.config.provider) {
+				computeProviderModels(state.config.provider, state.input)
+			}
 		} catch (err) {
-			state.notice = single(err?.message || 'Could not load model catalog.')
+			state.notice = single(err?.message || 'Could not load Ghost provider catalog.')
 		} finally {
 			if (id === generation && state.mode === 'provider') {
 				state.config.loading = false
@@ -619,8 +832,7 @@ export function controller({
 			state.config.loading = false
 			state.config.services = {
 				ollama: {running: true, container: 'daemon'},
-				nemesis8: {running: true, binary: true, mcp: true, containers: ['n8-merry-eel']},
-				transcription: {running: false}
+				nemesis8: {running: true, binary: true, mcp: true, containers: ['n8-merry-eel']}
 			}
 			state.notice = 'Preview · R refresh · Esc back'
 			onChange()
@@ -758,16 +970,38 @@ export function controller({
 		job.sent = true
 		const response = await post('chat', {message}, signal)
 		if (!response.headers.get('content-type')?.includes('text/event-stream')) throw new PublicError('Expected a Ghost event stream.')
+		let sawText = false
 		for await (const ev of events(response.body)) {
 			if (job !== active || signal.aborted) return
 			switch (ev.type) {
+			case 'status':
+				state.busyLabel = single(ev.text || 'Working…').slice(0, 80)
+				break
+			case 'thinking_start':
+				state.busyLabel = 'Thinking…'
+				break
+			case 'thinking_delta': {
+				const snip = single(ev.text || '').trim()
+				if (!state.busyLabel || state.busyLabel.startsWith('Loading') || state.busyLabel.startsWith('Connecting')) {
+					state.busyLabel = 'Thinking…'
+				} else if (snip) {
+					state.busyLabel = 'Thinking…'
+				}
+				break
+			}
+			case 'thinking_end':
+				state.busyLabel = 'Answering…'
+				break
 			case 'text_delta': {
+				sawText = true
+				state.busyLabel = ''
 				if (state.history.at(-1)?.kind !== 'assistant') record('assistant', '')
 				const last = state.history.at(-1)
 				last.text = (last.text + clean(ev.text)).slice(-64000)
 				break
 			}
 			case 'tool_start':
+				state.busyLabel = 'Running ' + single(ev.name).slice(0, 40) + '…'
 				record('tool', single(ev.name).slice(0, 120))
 				break
 			case 'tool_result': {
@@ -793,6 +1027,7 @@ export function controller({
 				record('info', 'HTML widget available in Hyperia.')
 				break
 			case 'retrying':
+				state.busyLabel = 'Retrying…'
 				record('info', 'Provider retrying…')
 				break
 			case 'watercooler':
@@ -801,12 +1036,15 @@ export function controller({
 			case 'error':
 				throw new PublicError(single(ev.message || 'Ghost reported an error. Run /provider to check your config.').slice(0, 260))
 			case 'done':
+				if (!sawText && state.history.at(-1)?.kind !== 'error') {
+					record('info', 'Completed with no text output.')
+				}
 				return
 			}
 			onChange()
 		}
 		// Hyperia can close after a single text_delta on a local command.
-		if (state.history.at(-1)?.kind === 'user') throw new PublicError('No response from Ghost.')
+		if (!sawText && state.history.at(-1)?.kind === 'user') throw new PublicError('No response from Ghost.')
 	}
 	async function send() {
 		const message = state.input.trim() || (!live ? example : '')
@@ -842,6 +1080,7 @@ export function controller({
 		state.waiting = false
 		set('')
 		state.busy = false
+		state.busyLabel = ''
 		state.notice = readyNotice
 		onChange()
 	}
@@ -867,6 +1106,14 @@ export function controller({
 		if (mode === 'motion') { state.motion = !state.motion; return }
 		if (mode === 'align') { state.menuAlign = state.menuAlign === 'center' ? 'left' : 'center'; return }
 		if (mode === 'back') {
+			if (state.mode === 'provider' && state.config.providerStep === 'models') {
+				state.config.providerStep = 'providers'
+				state.config.promptKind = ''
+				set('')
+				updateProviderNotice()
+				onChange()
+				return
+			}
 			const ret = state.config.returnMode || 'pick'
 			if (ret === 'config') return openConfigHub('pick')
 			return switchTo(ret)
@@ -876,7 +1123,9 @@ export function controller({
 		if (mode === 'hertz') return openHertzConfig()
 		if (mode === 'services') return openServicesConfig()
 		if (mode === 'webconfig') return choose('configure', '')
-		if (mode.startsWith('prov:')) return selectConfigProvider(mode.slice(5))
+		if (mode.startsWith('prov:')) return selectConfigProvider(mode.slice(5), true)
+		if (mode === 'cycle_level') return cycleEffortLevel()
+		if (mode === 'prov_action') return runProviderTerminalAction()
 		if (mode.startsWith('model:')) {
 			const idx = Number(mode.slice(6))
 			const item = state.config.models[idx]
@@ -1082,20 +1331,33 @@ export function controller({
 				if (c.promptKind) { c.promptKind = ''; set(''); updateProviderNotice(); return }
 				return activate('back')
 			}
-			if (enter) return saveProviderChoice()
-			if (!c.promptKind) {
-				if (ctrl && name === 'k') {
-					const def = CONFIG_PROVIDERS.find(p => p.id === c.provider)
-					if (def?.key) return activate('apikey')
+			if (c.providerStep === 'providers') {
+				const list = c.providerList || []
+				if (name === 'up' && list.length) {
+					c.providerIndex = (c.providerIndex + list.length - 1) % list.length
 					return
 				}
-				if (ctrl && name === 'p' && c.provider === 'ollama') return activate('port')
-				if (name === 'tab') {
-					const i = CONFIG_PROVIDERS.findIndex(p => p.id === c.provider)
-					return selectConfigProvider(CONFIG_PROVIDERS[(i + 1) % CONFIG_PROVIDERS.length].id)
+				if (name === 'down' && list.length) {
+					c.providerIndex = (c.providerIndex + 1) % list.length
+					return
 				}
-				if (!state.input && ['1', '2', '3', '4', '5'].includes(text)) {
-					return selectConfigProvider(CONFIG_PROVIDERS[Number(text) - 1].id)
+				if (enter && list[c.providerIndex]) {
+					return selectConfigProvider(list[c.providerIndex].id, true)
+				}
+				const num = Number(text)
+				if (num >= 1 && num <= list.length) {
+					return selectConfigProvider(list[num - 1].id, true)
+				}
+				return
+			}
+			if (enter) return saveProviderChoice()
+			if (!c.promptKind) {
+				if (ctrl && name === 'p' && c.provider === 'ollama') return activate('port')
+				if (!state.input && text.toLowerCase() === 'l' && c.models[c.modelIndex]?.levels?.length) {
+					return cycleEffortLevel()
+				}
+				if (!state.input && (text.toLowerCase() === 'p' || text.toLowerCase() === 'b')) {
+					return runProviderTerminalAction()
 				}
 				if (name === 'up' || name === 'down') {
 					const n = c.models.length

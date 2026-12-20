@@ -212,8 +212,8 @@ async fn settings_run_loop(
             match event {
                 ProviderEvent::ThinkingStart { .. }
                 | ProviderEvent::ThinkingDelta { .. }
-                | ProviderEvent::ThinkingEnd { .. } => {
-                    // The settings agent doesn't surface thinking blocks.
+                | ProviderEvent::ThinkingEnd { .. }
+                | ProviderEvent::Status(_) => {
                 }
                 ProviderEvent::TextDelta(text) => {
                     text_parts.push(text.clone());

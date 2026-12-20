@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
 import {controller} from './controller.mjs'
-import {frame, hitTest} from './screen.mjs'
+import {frame, hitTest, providerLabel} from './screen.mjs'
 
 const press = (app, name, ctrl = false) => app.key('', {name, ctrl})
 const type = (app, text) => { for (const c of text) app.key(c, {name: c.toLowerCase()}) }
@@ -11,7 +11,7 @@ const textOf = grid => grid.map(r => r.map(c => c?.[0] || ' ').join('')).join('\
 
 async function mockSidecar(t) {
 	const posts = []
-	let saved = {provider: 'ollama', model: 'glm-5.3-flash', keys: {anthropic: true, openai: false, grok: false, gemini: false}, services: {ollama: {port: 11434}}}
+	let saved = {provider: 'ollama', model: 'glm-5.3-flash:cloud', keys: {}, services: {ollama: {port: 11434}}}
 	const server = createServer(async (req, res) => {
 		let raw = ''
 		for await (const part of req) raw += part
@@ -34,22 +34,39 @@ async function mockSidecar(t) {
 		if (req.url === '/api/agent/config' && req.method === 'POST') {
 			if (body.provider) saved.provider = body.provider
 			if (body.model) saved.model = body.model
-			if (body.keys) {
-				for (const [k, v] of Object.entries(body.keys)) saved.keys[k] = v !== '-'
-			}
 			return res.end(JSON.stringify({ok: true}))
 		}
 		if (req.url === '/api/agent/models') {
 			return res.end(JSON.stringify({
 				ok: true,
 				providers: {
-					ollama: {models: [{id: 'qwen3:8b', label: 'qwen3:8b (installed)'}, {id: 'gemma4:e4b', label: 'gemma4:e4b'}]},
-					claude: {models: [{id: 'claude-haiku-4-5', label: 'claude-haiku-4-5'}, {id: 'claude-sonnet-4-6', label: 'claude-sonnet-4-6'}]}
+					ollama: {
+						models: [
+							{id: 'qwen3:8b', label: 'qwen3:8b (installed)', installed: true, cloud: false},
+							{id: 'gemma4:cloud', label: 'gemma4:cloud (cloud)', installed: false, cloud: true},
+							{id: 'glm-5.3-flash:cloud', label: 'glm-5.3-flash:cloud (cloud)', installed: false, cloud: true}
+						]
+					}
 				}
 			}))
 		}
-		if (req.url === '/api/agent/keycheck') {
-			return res.end(JSON.stringify({ok: true, providers: {anthropic: 'ok', openai: 'none', grok: 'none', gemini: 'none'}}))
+		if (req.url === '/api/n8/providers') {
+			return res.end(JSON.stringify({
+				ok: true,
+				installed: true,
+				path: 'n8',
+				providers: ['antigravity', 'codex', 'opencode2'],
+				provider_models: {
+					antigravity: [
+						{id: 'gemini-helium-low', base: 'gemini-helium', label: 'Gemini Helium (Low)', levels: ['low', 'medium', 'high', 'xhigh']},
+						{id: 'gemini-4-hydrogen-low', base: 'gemini-4-hydrogen', label: 'Gemini Hydrogen (Low)', levels: ['low', 'medium', 'high', 'xhigh']},
+						{id: 'default', label: 'Provider default (n8 configured)'}
+					],
+					codex: [{id: 'gpt-5-mini', label: 'GPT-5 Mini (fast / cheap)'}],
+					opencode2: [{id: 'default', label: 'Provider default (n8 configured)'}]
+				},
+				local_agents: []
+			}))
 		}
 		if (req.url === '/api/agent/services') {
 			return res.end(JSON.stringify({ok: true, services: {ollama: {running: true, container: 'daemon'}, nemesis8: {running: true, containers: ['n8-merry-eel']}}}))
@@ -73,45 +90,65 @@ async function mockSidecar(t) {
 	return {origin, posts, getSaved: () => saved}
 }
 
-test('/config opens top-level hub, /provider switches model, masks API key, and updates shelf', async t => {
-	const {origin, posts, getSaved} = await mockSidecar(t)
-	const app = controller({live: true, inlineConfig: true, sidecarOrigin: origin})
+test('/config shows Ghost Provider & Model, vertical provider list, Ollama cloud pull, and Antigravity level cycling', async t => {
+	const {origin, getSaved} = await mockSidecar(t)
+	const runCmds = []
+	const app = controller({
+		live: true,
+		inlineConfig: true,
+		sidecarOrigin: origin,
+		open: async (mode, value) => {
+			if (mode === 'run_command') {
+				runCmds.push(value)
+				return `Ran ${value}`
+			}
+			return null
+		}
+	})
 	await app.connect()
-	assert.match(app.state.notice, /glm-5\.3-flash.*not pulled/)
+	assert.match(app.state.notice, /glm-5\.3-flash:cloud.*not pulled/)
 
-	// Clicking [C] opens /config hub when inlineConfig is enabled
+	// Clicking [C] opens /config hub with "Ghost Provider & Model"
 	await app.key('c')
 	assert.equal(app.state.mode, 'config')
 	const cfgOut = textOf(frame(app.state, 80, 24).grid)
-	assert.match(cfgOut, /Provider & Model/)
+	assert.match(cfgOut, /Ghost Provider & Model/)
 	assert.match(cfgOut, /Hertz \/ Radio/)
 	assert.match(cfgOut, /Services/)
 
-	// Pressing 1 opens /provider inside TUI
+	// Pressing 1 opens vertical Ghost Provider list
 	await app.key('1')
 	assert.equal(app.state.mode, 'provider')
-	assert.equal(app.state.config.provider, 'ollama')
-	assert.equal(app.state.config.models[0].id, 'qwen3:8b')
+	assert.equal(app.state.config.providerStep, 'providers')
+	const listOut = textOf(frame(app.state, 86, 28).grid)
+	assert.match(listOut, /\[1\] Ollama \(Local & Cloud\)/)
+	assert.match(listOut, /\[2\] Antigravity \(n8\)/)
+	assert.match(listOut, /\[4\] Opencode2 \(n8\)/)
+	assert.match(listOut, /not built · n8 build --claude/)
 
-	// Switch to Anthropic via [1] and test masked API key input
+	// Open Ollama (1) — pre-selects saved model (glm-5.3-flash:cloud), move up to gemma4:cloud, press P to pull
 	await app.key('1')
-	assert.equal(app.state.config.provider, 'anthropic')
-	press(app, 'k', true)
-	assert.equal(app.state.config.promptKind, 'apikey')
-	type(app, 'sk-ant-secret123')
-	const maskedScreen = textOf(frame(app.state, 80, 24).grid)
-	assert.ok(!maskedScreen.includes('sk-ant-secret123'), 'API key must be masked on screen')
-	assert.match(maskedScreen, /••••••/)
-	await press(app, 'return')
-	assert.ok(posts.some(([u, b]) => u === '/api/agent/config' && b.keys?.anthropic === 'sk-ant-secret123'))
+	assert.equal(app.state.config.providerStep, 'models')
+	assert.equal(app.state.config.provider, 'ollama')
+	assert.equal(app.state.config.models[app.state.config.modelIndex].id, 'glm-5.3-flash:cloud')
+	press(app, 'up')
+	assert.equal(app.state.config.models[app.state.config.modelIndex].id, 'gemma4:cloud')
+	await app.key('p')
+	assert.deepEqual(runCmds, ['ollama pull gemma4:cloud'])
 
-	// Save custom model ID directly
-	type(app, 'claude-opus-4-7')
+	// Esc back to vertical provider list, pick Antigravity (2), cycle level low -> medium, save
+	await press(app, 'escape')
+	assert.equal(app.state.config.providerStep, 'providers')
+	await app.key('2')
+	assert.equal(app.state.config.provider, 'n8:antigravity')
+	assert.equal(app.state.config.models[0].id, 'gemini-helium-low')
+	await app.key('l')
+	assert.equal(app.state.config.effortLevel, 'medium')
+	assert.equal(app.state.config.models[0].id, 'gemini-helium-medium')
 	await press(app, 'return')
-	assert.equal(getSaved().provider, 'anthropic')
-	assert.equal(getSaved().model, 'claude-opus-4-7')
-	assert.equal(app.state.provider, 'anthropic')
-	assert.equal(app.state.model, 'claude-opus-4-7')
+	assert.equal(getSaved().provider, 'n8:antigravity')
+	assert.equal(getSaved().model, 'gemini-helium-medium')
+	assert.equal(providerLabel(app.state.provider), 'Antigravity (n8)')
 	assert.equal(app.state.mode, 'pick')
 })
 
@@ -136,13 +173,14 @@ test('Chat slash commands /provider, /hertz, /services and clickable model badge
 	assert.match(hzOut, /HYPERIA_TOKEN=hyp_agent_test/)
 	assert.match(hzOut, /ssh -N -R/)
 
-	// Esc returns to chat, then /services works
+	// Esc returns to chat, then /services works (shows Nemesis8 + Ollama when Ghost uses Ollama, never Transcription)
 	await press(app, 'escape')
 	assert.equal(app.state.mode, 'chat')
 	type(app, '/services')
 	await press(app, 'return')
 	assert.equal(app.state.mode, 'services')
 	const svcOut = textOf(frame(app.state, 80, 24).grid)
-	assert.match(svcOut, /Ollama/)
 	assert.match(svcOut, /Nemesis8/)
+	assert.match(svcOut, /Ollama/)
+	assert.doesNotMatch(svcOut, /Transcription/i)
 })

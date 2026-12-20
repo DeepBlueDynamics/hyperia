@@ -4,6 +4,7 @@ pub mod asset;
 pub mod bootstub;
 pub mod compressor;
 pub mod ferricula;
+pub mod n8_runner;
 pub mod provider;
 pub mod registry;
 pub mod types;
@@ -153,10 +154,10 @@ pub fn load_config() -> Option<GhostConfig> {
         }
     }
 
-    // Local Ollama doesn't need a token. Cloud providers do — without one we
-    // can't honor the user's choice, so fall back to local Ollama and let the
-    // doctor probe surface what's missing.
-    if provider != "ollama" && api_key.is_empty() {
+    // Local Ollama and Nemesis8 (`n8:<provider>`) don't need an API key in
+    // Hyperia (n8 containers carry their own provider auth/OAuth sessions).
+    // Cloud HTTP providers do — without one we fall back to local Ollama.
+    if provider != "ollama" && !provider.starts_with("n8:") && api_key.is_empty() {
         tracing::warn!(
             "agent.provider = '{}' but no token configured at config.providers.{}.token — falling back to local Ollama. Use the settings agent to paste a key.",
             provider, provider
@@ -165,7 +166,15 @@ pub fn load_config() -> Option<GhostConfig> {
     }
 
     if model.is_empty() {
-        model = default_model(&provider).to_string();
+        model = if let Some(n8_prov) = provider.strip_prefix("n8:") {
+            if n8_prov == "antigravity" {
+                "gemini-helium-low".to_string()
+            } else {
+                "default".to_string()
+            }
+        } else {
+            default_model(&provider).to_string()
+        };
     }
 
     // MCP-tool-doors: mode + context budget. `auto` (default) turns doors on

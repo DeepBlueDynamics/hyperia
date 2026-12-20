@@ -392,7 +392,7 @@ const IS_WIN = /Windows/i.test(navigator.userAgent);
 const SVC_DEFS = [
   {id:'nemesis8', label:'Nemesis8', desc:'agent runner + MCP', port:9801, install:'nemesis8'},
   {id:'ollama', label:'Ollama', desc:'local models', port:11434, install:'ollama'},
-  {id:'transcription', label:'Transcription', desc:'local Whisper service', port:8765, install:null},
+  
 ];
 const installLine = (name) => {
   if (name === 'ollama') return IS_WIN ? 'winget install Ollama.Ollama' : 'curl -fsSL https://ollama.com/install.sh | sh';

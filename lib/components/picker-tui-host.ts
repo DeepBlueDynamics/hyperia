@@ -114,6 +114,7 @@ export interface PickerTuiHostCallbacks {
   launchProfile: (profile: string) => void;
   launchN8Provider: (provider: string, n8Path?: string) => void;
   launchLocalAgent: (name: string, binPath: string) => void;
+  runTerminalCommand: (command: string) => void;
   submitUrl: (url: string) => void;
   openUrlInPane: (url: string) => void;
   openCustomModal: (kind: 'shell' | 'agent') => void;
@@ -410,6 +411,12 @@ export class PickerTuiHost {
     }
     if (mode === 'update') {
       return this.checkVersion(origin);
+    }
+    if (mode === 'run_command') {
+      const cmd = value.trim();
+      if (!cmd) return null;
+      this.cb.runTerminalCommand(cmd);
+      return `Opened terminal to run: ${cmd}`;
     }
     if (mode === 'web') {
       const target = value.trim();

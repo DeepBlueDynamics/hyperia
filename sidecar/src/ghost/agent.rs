@@ -620,9 +620,16 @@ After cleanup, reply to the human and end the turn."
         } else {
             crate::models::default_context_tokens(door_config.small)
         };
-        // Reserve headroom for the model's own output. On a small 8k window, the
-        // old fixed 4096 was half the budget — scale it down so the prompt has room.
-        let out_reserve: u32 = if effective_ctx > 0 && effective_ctx <= 16384 { 1024 } else { 4096 };
+        // Reserve headroom for the model's own output (including reasoning tokens
+        // for thinking models like gemma4 / qwen3). On a 16k window, 3072 tokens
+        // leaves ~13k for system + tools + history without truncating answers.
+        let out_reserve: u32 = if effective_ctx > 0 && effective_ctx <= 12288 {
+            1536
+        } else if effective_ctx > 0 && effective_ctx <= 20480 {
+            3072
+        } else {
+            4096
+        };
         let prompt_budget = effective_ctx.saturating_sub(out_reserve as usize);
 
         // Compress older messages via local Ollama before sending to the primary model.
@@ -685,6 +692,9 @@ After cleanup, reply to the human and end the turn."
                 ProviderEvent::ThinkingEnd { id } => {
                     text_parts.push("]\n\n".to_string());
                     let _ = tx.send(GhostEvent::ThinkingEnd { id }).await;
+                }
+                ProviderEvent::Status(text) => {
+                    let _ = tx.send(GhostEvent::Status { text }).await;
                 }
                 ProviderEvent::TextDelta(text) => {
                     text_parts.push(text.clone());

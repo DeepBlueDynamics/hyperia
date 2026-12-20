@@ -27,6 +27,8 @@ pub struct GhostState {
     pub registry: Arc<ToolRegistry>,
     pub ferricula: Arc<FerriculaBackend>,
     pub assets: Arc<AssetStore>,
+    pub reply_hub: super::n8_runner::ReplyHub,
+    pub n8_stop: Arc<std::sync::atomic::AtomicBool>,
     pub http_port: u16,
 }
 
@@ -42,6 +44,8 @@ impl GhostState {
             registry,
             ferricula,
             assets,
+            reply_hub: super::n8_runner::ReplyHub::new(),
+            n8_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             http_port,
         }
     }
@@ -86,6 +90,27 @@ pub async fn ghost_chat(
         }
     };
 
+    // Nemesis8 (`n8:<provider>`) backend: delegate to `n8 --danger --provider <p> run`
+    // so the container agent uses its own Hyperia MCP connector and streams its reply
+    // directly back to this Ghost SSE stream via `ghost_reply`.
+    if let Some(n8_prov) = config.provider.strip_prefix("n8:") {
+        let rx = super::n8_runner::run_n8_turn(
+            state.reply_hub.clone(),
+            n8_prov.to_string(),
+            config.model.clone(),
+            req.message,
+            state.n8_stop.clone(),
+        );
+        let s = async_stream::stream! {
+            let mut rx = rx;
+            while let Some(event) = rx.recv().await {
+                let json = serde_json::to_string(&event).unwrap_or_default();
+                yield Ok::<_, Infallible>(Event::default().data(json));
+            }
+        };
+        return Sse::new(Box::pin(s));
+    }
+
     let provider = Arc::new(AnyProvider::from_config(&config));
     let registry = state.registry.clone();
     let session_mutex = state.session.clone();
@@ -107,6 +132,30 @@ pub async fn ghost_chat(
     };
 
     Sse::new(Box::pin(s))
+}
+
+/// POST /api/ghost/reply — deliver text from an active n8 Ghost run directly
+/// into the Ghost SSE stream (backed by the `ghost_reply` MCP tool).
+pub async fn ghost_reply(
+    State(state): State<GhostState>,
+    Json(body): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let run_id = body["run_id"].as_str().unwrap_or("").trim().to_string();
+    let text = body["text"].as_str().unwrap_or("").to_string();
+    if run_id.is_empty() || text.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "run_id and non-empty text are required" })),
+        );
+    }
+    if state.reply_hub.deliver(&run_id, text).await {
+        (StatusCode::OK, Json(serde_json::json!({ "ok": true, "run_id": run_id })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": format!("no active Ghost run for run_id '{run_id}'") })),
+        )
+    }
 }
 
 /// GET /api/ghost/status — current agent state.
@@ -278,11 +327,11 @@ pub async fn ghost_ui_response(
 
 /// POST /api/ghost/stop — request that the running agent wrap up and stop.
 pub async fn ghost_stop(State(state): State<GhostState>) -> &'static str {
+    state.n8_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let session = state.session.lock().await;
     session.request_stop();
     "stop requested"
 }
-
 /// POST /api/ghost/continue — clear a pending stop request.
 pub async fn ghost_continue(State(state): State<GhostState>) -> &'static str {
     let session = state.session.lock().await;
@@ -814,7 +863,8 @@ pub async fn get_agent_config() -> Json<serde_json::Value> {
     let provider = agent["provider"].as_str().unwrap_or("").to_string();
     let model = agent["model"].as_str().unwrap_or("").to_string();
     // Configured = provider+model chosen, and (local provider OR its key set).
-    let local = provider == "ollama";
+    // Configured = provider+model chosen, and (local/n8 provider OR its key set).
+    let local = provider == "ollama" || provider.starts_with("n8:");
     let configured = !provider.is_empty() && !model.is_empty() && (local || has_key(&provider));
     Json(serde_json::json!({
         "ok": true,
@@ -977,14 +1027,8 @@ pub async fn get_agent_services() -> Json<serde_json::Value> {
     };
     let off = serde_json::json!({"running": false});
 
-    // Nemesis8: binary on PATH + local MCP probe (gateway convention :9801/mcp).
-    let which_cmd = if cfg!(windows) { "where" } else { "which" };
-    let n8_bin = tokio::process::Command::new(which_cmd)
-        .arg("nemesis8")
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    // Nemesis8: binary on PATH / user dirs + local MCP probe (gateway convention :9801/mcp).
+    let n8_bin = crate::n8::locate_n8().is_some();
     let n8_mcp = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         reqwest::Client::new().get("http://localhost:9801/mcp").send(),
@@ -1026,7 +1070,6 @@ pub async fn get_agent_services() -> Json<serde_json::Value> {
             "ollama": {"running": ollama_up, "container": if ollama_up { "daemon" } else { "" }},
             "shivvr": find(&["shivvr"]).unwrap_or_else(|| off.clone()),
             "grub": find(&["grub"]).unwrap_or_else(|| off.clone()),
-            "transcription": find(&["transcri", "whisper"]).unwrap_or_else(|| off.clone()),
             "nemesis8": {
                 "running": n8_bin || !n8_containers.is_empty(),
                 "binary": n8_bin,
@@ -1220,37 +1263,55 @@ pub async fn get_agent_models() -> Json<serde_json::Value> {
         let (ollama_tags, anthropic_live, openai_live, grok_live, gemini_live) =
             tokio::join!(f_ollama, f_anthropic, f_openai, f_grok, f_gemini);
 
-        // Ollama: when local Ollama has installed models, show ONLY models
-        // actually installed in `/api/tags` so every pickable option works
-        // immediately (no surprise 404s from unpulled recommendations).
-        // Fall back to OLLAMA_CURATED only when nothing is installed yet.
-        if let Some(installed) = ollama_tags {
-            if !installed.is_empty() {
-                let mut ready: Vec<serde_json::Value> = Vec::new();
-                for id in installed {
-                    if !ready.iter().any(|m| m["id"].as_str() == Some(id.as_str())) {
-                        ready.push(serde_json::json!({
-                            "id": id,
-                            "label": format!("{} (installed)", id),
-                        }));
-                    }
+        // Ollama: show installed local models first (ready immediately),
+        // followed by common Ollama Cloud tags, followed by recommended local
+        // models that aren't pulled yet (so the UI can offer one-key pull).
+        {
+            let installed_list = ollama_tags.unwrap_or_default();
+            let mut merged: Vec<serde_json::Value> = Vec::new();
+            let seen = |id: &str, list: &[serde_json::Value]| {
+                list.iter().any(|m| {
+                    m["id"]
+                        .as_str()
+                        .map(|s| s.eq_ignore_ascii_case(id))
+                        .unwrap_or(false)
+                })
+            };
+            for id in &installed_list {
+                if !seen(id, &merged) {
+                    let is_cloud = id.to_ascii_lowercase().ends_with("cloud");
+                    merged.push(serde_json::json!({
+                        "id": id,
+                        "label": if is_cloud { format!("{} (cloud · installed)", id) } else { format!("{} (installed)", id) },
+                        "installed": true,
+                        "cloud": is_cloud,
+                    }));
                 }
-                val["providers"]["ollama"]["models"] = serde_json::json!(ready);
-            } else {
-                let fallback: Vec<serde_json::Value> = val["providers"]["ollama"]["models"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|mut item| {
-                        if let Some(id) = item["id"].as_str() {
-                            item["label"] = serde_json::json!(format!("{} (not pulled)", id));
-                        }
-                        item
-                    })
-                    .collect();
-                val["providers"]["ollama"]["models"] = serde_json::json!(fallback);
             }
+            for &id in crate::models::OLLAMA_CLOUD_MODELS {
+                if !seen(id, &merged) {
+                    merged.push(serde_json::json!({
+                        "id": id,
+                        "label": format!("{} (cloud)", id),
+                        "installed": false,
+                        "cloud": true,
+                    }));
+                }
+            }
+            for &id in crate::models::OLLAMA_LOCAL_RECOMMENDED {
+                if !seen(id, &merged) {
+                    merged.push(serde_json::json!({
+                        "id": id,
+                        "label": format!("{} (not pulled)", id),
+                        "installed": false,
+                        "cloud": false,
+                    }));
+                }
+            }
+            if !val["providers"].is_object() {
+                val["providers"] = serde_json::json!({});
+            }
+            val["providers"]["ollama"] = serde_json::json!({ "models": merged });
         }
         let merge_cloud = |val: &mut serde_json::Value, cat: &str, live: Option<Vec<(String, String)>>| {
             let Some(live_models) = live else { return };

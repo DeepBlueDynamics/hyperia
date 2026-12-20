@@ -48,27 +48,83 @@ pub fn model_defaults_json() -> serde_json::Value {
 // Curation / allowlists
 // ---------------------------------------------------------------------------
 
-/// Recommended small local tool-calling Ollama models (plus Ollama cloud tags).
-/// Any locally installed Ollama model from `/api/tags` is ALSO surfaced live in
-/// `/api/agent/models`; hand-extend further via `config.agent.ollama_allow`.
-pub const OLLAMA_CURATED: &[&str] = &[
-    // Best overall small local tool calling (native Ollama tools + strict JSON)
-    "qwen3:4b",
+/// Recommended local Ollama models (native tool calling + compact footprint).
+pub const OLLAMA_LOCAL_RECOMMENDED: &[&str] = &[
     "qwen3:8b",
+    "qwen3:4b",
     "qwen3:14b",
-    // High-precision literal MCP/tool adherence
     "gemma4:e4b",
     "gemma4:12b",
-    // Ultra-low-latency edge / restraint
     "ministral-3:3b",
-    // Reliable workhorse fallback
     "llama3.1:8b",
-    // Ollama cloud tags
+];
+
+/// Common Ollama Cloud model tags (`ollama pull <tag>` downloads a tiny remote
+/// manifest; inference runs in Ollama Cloud with large context windows).
+pub const OLLAMA_CLOUD_MODELS: &[&str] = &[
     "gemma4:cloud",
     "gemma4:31b-cloud",
     "glm-5.3-flash:cloud",
     "glm-5.2:cloud",
+    "qwen3.5:cloud",
+    "qwen3-coder:480b-cloud",
+    "deepseek-v3.2:cloud",
+    "gpt-oss:120b-cloud",
 ];
+
+/// Combined curated Ollama allowlist (local + cloud).
+pub const OLLAMA_CURATED: &[&str] = &[
+    "qwen3:8b",
+    "qwen3:4b",
+    "qwen3:14b",
+    "gemma4:e4b",
+    "gemma4:12b",
+    "ministral-3:3b",
+    "llama3.1:8b",
+    "gemma4:cloud",
+    "gemma4:31b-cloud",
+    "glm-5.3-flash:cloud",
+    "glm-5.2:cloud",
+    "qwen3.5:cloud",
+    "qwen3-coder:480b-cloud",
+    "deepseek-v3.2:cloud",
+    "gpt-oss:120b-cloud",
+];
+
+/// Curated sensible/cheap models for Nemesis8 (`n8`) providers used by Ghost.
+/// Models with `has_levels = true` support selectable effort levels
+/// (`low` / `medium` / `high` / `xhigh`).
+pub fn n8_provider_models_json(provider: &str) -> serde_json::Value {
+    match provider.to_ascii_lowercase().as_str() {
+        "antigravity" => serde_json::json!([
+            {"id": "gemini-helium-low", "base": "gemini-helium", "label": "Gemini Helium (Low)", "levels": ["low", "medium", "high", "xhigh"]},
+            {"id": "gemini-4-hydrogen-low", "base": "gemini-4-hydrogen", "label": "Gemini Hydrogen (Low)", "levels": ["low", "medium", "high", "xhigh"]},
+            {"id": "gemini-4-carbon-low", "base": "gemini-4-carbon", "label": "Gemini Carbon (Low)", "levels": ["low", "medium", "high"]},
+            {"id": "gemini-4-neon-low", "base": "gemini-4-neon", "label": "Gemini Neon (Low)", "levels": ["low", "medium", "high", "xhigh"]},
+            {"id": "default", "label": "Provider default (n8 configured)"}
+        ]),
+        "claude" => serde_json::json!([
+            {"id": "claude-haiku-4-5", "label": "Claude Haiku 4.5 (fast / cheap)"},
+            {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6"},
+            {"id": "claude-opus-4-6", "label": "Claude Opus 4.6"},
+            {"id": "default", "label": "Provider default (n8 configured)"}
+        ]),
+        "codex" => serde_json::json!([
+            {"id": "gpt-5-mini", "label": "GPT-5 Mini (fast / cheap)"},
+            {"id": "gpt-5.4-mini", "label": "GPT-5.4 Mini"},
+            {"id": "gpt-5.4", "label": "GPT-5.4"},
+            {"id": "default", "label": "Provider default (n8 configured)"}
+        ]),
+        "grok" => serde_json::json!([
+            {"id": "grok-4.3", "label": "Grok 4.3 (fast)"},
+            {"id": "grok-4", "label": "Grok 4"},
+            {"id": "default", "label": "Provider default (n8 configured)"}
+        ]),
+        _ => serde_json::json!([
+            {"id": "default", "label": "Provider default (n8 configured)"}
+        ]),
+    }
+}
 
 /// Models served ONLY by OpenAI's /v1/responses endpoint (they 404 on
 /// /v1/chat/completions): the codex, -pro, and deep-research variants. Base
@@ -107,10 +163,10 @@ pub fn is_small_model(provider: &str, model: &str, endpoint: &str) -> bool {
 }
 
 /// Assumed context window when config.agent.context_tokens is unset (0).
-/// Small/local models get the known 8k llama.cpp default so the budget
-/// guard engages; cloud models manage themselves (0 = no trim).
+/// Local Ollama requests `num_ctx: 16384` explicitly via `/api/chat`, so 16k
+/// gives tool doors + thinking models (gemma4/qwen3) comfortable headroom.
 pub fn default_context_tokens(small: bool) -> usize {
-    if small { 8192 } else { 0 }
+    if small { 16384 } else { 0 }
 }
 
 #[cfg(test)]

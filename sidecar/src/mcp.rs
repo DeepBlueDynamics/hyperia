@@ -1064,6 +1064,13 @@ pub struct SpokenSummaryRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct GhostReplyRequest {
+    /// The active Hyperia Ghost run_id passed in the prompt (e.g. "gh_...").
+    pub run_id: String,
+    /// The response text to deliver straight into the Ghost chat pane.
+    pub text: String,
+}
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct RadioDeliverRequest {
     /// The two-word call sign heard on the radio, e.g. "Bravo Tango".
     pub callsign: String,
@@ -2338,6 +2345,42 @@ impl HyperiaMcp {
         } else {
             let err = v["error"].as_str().unwrap_or("unknown error");
             Err(ErrorData::internal_error(format!("TTS failed: {err}"), None))
+        }
+    }
+    #[tool(description = "Deliver a response directly into the active Hyperia Ghost chat pane for a delegated `n8 run` session (hidden from terminal pasting). Pass the `run_id` given in your `[Hyperia Ghost run_id=...]` prompt and the `text` you want shown to the user. May be called one or more times during a run.")]
+    async fn ghost_reply(
+        &self,
+        Parameters(req): Parameters<GhostReplyRequest>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let run_id = req.run_id.trim().to_string();
+        let text = req.text;
+        if run_id.is_empty() || text.trim().is_empty() {
+            return Err(ErrorData::invalid_params("run_id and non-empty text are required", None));
+        }
+        let body = serde_json::json!({ "run_id": run_id, "text": text });
+        let mut rb = self
+            .client
+            .post(format!("{}/api/ghost/reply", self.base_url))
+            .json(&body);
+        if let Some(a) = forwarded_auth(&ctx) {
+            rb = rb.header(reqwest::header::AUTHORIZATION, a);
+        }
+        let resp = rb
+            .send()
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("ghost_reply failed: {e}"), None))?;
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("ghost_reply parse error: {e}"), None))?;
+        if v["ok"].as_bool().unwrap_or(false) {
+            Ok(CallToolResult::success(vec![Content::text(format!(
+                "Delivered reply to Ghost run {run_id}."
+            ))]))
+        } else {
+            let err = v["error"].as_str().unwrap_or("unknown error");
+            Err(ErrorData::internal_error(format!("ghost_reply failed: {err}"), None))
         }
     }
 

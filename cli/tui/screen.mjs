@@ -25,6 +25,10 @@ const PROVIDER_LABELS = {
 export function providerLabel(provider) {
 	const key = String(provider || '').trim().toLowerCase()
 	if (!key) return 'Hyperia'
+	if (key.startsWith('n8:')) {
+		const inner = key.slice(3)
+		return (inner ? inner.charAt(0).toUpperCase() + inner.slice(1) : 'Nemesis8') + ' (n8)'
+	}
 	return PROVIDER_LABELS[key] || key.charAt(0).toUpperCase() + key.slice(1)
 }
 const safe = str => String(str ?? '').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/gu, '')
@@ -269,9 +273,11 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		if (y < base - 1) putCol(y++, s.mode === 'restore' ? 'Enter a name to restore' : s.live ? 'Open beside the focused pane' : 'Preview beside the focused pane', C.low)
 	} else if (cfgMode) {
 		const c = s.config || {}
-		const backLabel = s.mode === 'config' ? '‹ Esc  Picker' : (c.returnMode === 'config' ? '‹ Esc  Config' : '‹ Esc  Back')
+		const backLabel = s.mode === 'config' ? '‹ Esc  Picker'
+			: (s.mode === 'provider' && c.providerStep === 'models') ? '‹ Esc  Providers'
+				: (c.returnMode === 'config' ? '‹ Esc  Config' : '‹ Esc  Back')
 		const rightTitle = s.mode === 'config' ? 'Hyperia  /  Config'
-			: s.mode === 'provider' ? 'Hyperia  /  Provider'
+			: s.mode === 'provider' ? 'Hyperia  /  Ghost Provider'
 				: s.mode === 'hertz' ? 'Hyperia  /  Hertz Pi'
 					: 'Hyperia  /  Services'
 		if (h >= 14) {
@@ -282,9 +288,12 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		y = large ? 2 : 1
 		if (s.mode === 'config') {
 			const items = c.items || []
-			const provSummary = (c.savedProvider || s.provider) ? providerLabel(c.savedProvider || s.provider) + ' / ' + (c.savedModel || s.model || '') : 'Unconfigured'
+			const activeProv = c.savedProvider || s.provider || ''
+			const provSummary = activeProv ? providerLabel(activeProv) + ' / ' + (c.savedModel || s.model || '') : 'Unconfigured'
 			const hzSummary = c.hertz ? ((c.hertz.has_token ? 'token set' : 'no token') + ' · ' + (c.hertz.bind_active || '127.0.0.1')) : 'Pi radio pairing'
-			const svcSummary = c.services ? (c.services.ollama?.running ? 'Ollama ●' : 'Ollama ○') + (c.services.nemesis8?.running ? ' · n8 ●' : '') : 'Local daemons'
+			const n8Part = c.services ? (c.services.nemesis8?.running ? 'Nemesis8 ●' : 'Nemesis8 ○ setup') : 'Nemesis8'
+			const olPart = (activeProv === 'ollama' && c.services) ? (c.services.ollama?.running ? ' · Ollama ●' : ' · Ollama ○') : ''
+			const svcSummary = n8Part + olPart
 			const details = {provider: provSummary, hertz: hzSummary, services: svcSummary, webconfig: '/agent/config'}
 			putCol(y++, 'Hyperia Config', C.mint, undefined, true)
 			if (large && y < base - 2) y++
@@ -297,62 +306,103 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				y++
 			}
 		} else if (s.mode === 'provider') {
-			// Provider tabs strip inside centered column
-			const tabWidths = CFG_PROVS.map(p => ('[' + p.key + '] ' + p.label + ' ●').length)
-			const totalTabW = tabWidths.reduce((a, b) => a + b, 0) + (CFG_PROVS.length - 1) * 2
-			let px = centeredText && totalTabW <= bodyWidth ? start + floor((bodyWidth - totalTabW) / 2) : start
-			for (let idxP = 0; idxP < CFG_PROVS.length; idxP++) {
-				const p = CFG_PROVS[idxP]
-				const active = c.provider === p.id
-				const st = c.keyStatus?.[p.id]
-				const dotColor = st === 'ok' ? C.green : (st === 'payment' || st === 'error') ? C.gold : (p.needKey ? (c.keys?.[p.id] ? C.green : C.red) : (st === 'none' ? C.red : C.dim))
-				const text = '[' + p.key + '] ' + p.label + ' '
-				const width = text.length + 1
-				if (px + width > start + bodyWidth && px > start) { px = start; y++ }
-				if (y >= base - 2) break
-				const bg = active ? '12332f' : undefined
-				put(px, y, text, active ? C.mint : C.dim, bg, active)
-				put(px + text.length, y, '●', dotColor, bg)
-				link(px, y, width, 'prov:' + p.id)
-				px += width + 2
-			}
-			y += 2
-			// Action bar for active provider
-			const def = CFG_PROVS.find(p => p.id === c.provider) || CFG_PROVS[4]
-			if (y < base - 1) {
-				const leftLbl = def.needKey
-					? ((c.keys?.[def.id] || c.keyStatus?.[def.id] === 'ok') ? '[Ctrl+K] Update API key (set)' : '[Ctrl+K] Set API key')
-					: ('[Ctrl+P] Port: ' + (c.ollamaPort || 11434))
-				const leftColor = def.needKey ? ((c.keys?.[def.id] || c.keyStatus?.[def.id] === 'ok') ? C.mint : C.gold) : C.blue
-				const saveLbl = '[Enter] Save'
-				const pairW = leftLbl.length + 3 + saveLbl.length
-				let ax = centeredText && pairW <= bodyWidth ? start + floor((bodyWidth - pairW) / 2) : start
-				put(ax, y, leftLbl, leftColor)
-				link(ax, y, min(leftLbl.length, w - ax), def.needKey ? 'apikey' : 'port')
-				ax += leftLbl.length + 3
-				if (ax + saveLbl.length <= start + bodyWidth) {
-					put(ax, y, saveLbl, C.mint)
-					link(ax, y, saveLbl.length, 'save_provider')
+			const provList = c.providerList || []
+			if (c.providerStep !== 'models') {
+				// Step 1: vertical list of Ghost providers (Ollama + Nemesis8 run providers)
+				putCol(y++, 'Ghost Provider & Model', C.mint, undefined, true)
+				if (large && y < base - 2) y++
+				if (c.loading && !provList.length && y < base - 1) {
+					putCol(y++, 'Detecting Ollama & Nemesis8 providers…', C.dim)
+				} else {
+					const room = max(0, base - y - (s.notice ? 3 : 1))
+					const count = min(provList.length, room, 12)
+					const selIdx = clampIdx(c.providerIndex ?? 0, max(1, provList.length))
+					const offset = max(0, min(provList.length - count, selIdx - floor(count / 2)))
+					for (let i = offset; i < offset + count; i++) {
+						const p = provList[i]
+						const curr = i === selIdx
+						const bg = curr ? '12332f' : undefined
+						const dot = p.ready ? '● ' : '○ '
+						const isSaved = p.id === (c.savedProvider || s.provider)
+						const leftText = (curr ? '› ' : '  ') + '[' + (i + 1) + '] ' + p.label + (isSaved ? ' ★' : '')
+						const rightText = dot + (p.statusText || '')
+						link(start, y, bodyWidth, 'prov:' + p.id)
+						if (!centeredText && bodyWidth - cells(rightText).length - 2 >= 16) {
+							if (bg) put(start, y, ' '.repeat(bodyWidth), curr ? C.mint : C.ink, bg, curr)
+							put(start, y, clip(leftText, bodyWidth - cells(rightText).length - 2), curr ? C.mint : (p.ready ? C.ink : C.dim), bg, curr)
+							put(start + bodyWidth - cells(rightText).length, y, rightText, p.ready ? C.green : C.low, bg, false)
+						} else {
+							putCol(y, leftText + '  ' + dot, curr ? C.mint : (p.ready ? C.ink : C.dim), bg, curr)
+						}
+						y++
+					}
 				}
-				y += 2
-			}
-			// Scrollable model list
-			const list = c.models || []
-			const room = max(0, base - y - (s.notice ? 3 : 1))
-			if (c.loading && !list.length && y < base - 1) {
-				putCol(y++, 'Loading models…', C.dim)
-			} else if (!list.length && y < base - 1) {
-				putCol(y++, 'No matching models — type any model ID below and press Enter.', C.dim)
-			} else if (room > 0) {
-				const count = min(list.length, room, 10)
-				const selIdx = clampIdx(c.modelIndex ?? 0, list.length)
-				const offset = max(0, min(list.length - count, selIdx - floor(count / 2)))
-				for (let i = offset; i < offset + count; i++) {
-					const item = list[i], curr = i === selIdx
-					const installed = /\(installed\)$/.test(item.label)
-					putCol(y, (curr ? '› ' : '  ') + item.label, curr ? C.mint : (installed ? C.ink : C.dim), curr ? '12332f' : undefined, curr)
-					link(start, y, bodyWidth, 'model:' + i)
+			} else {
+				// Step 2: selected provider's models, level toggle, and pull/build action
+				const provEntry = provList.find(p => p.id === c.provider) || {id: c.provider, label: providerLabel(c.provider), ready: true}
+				putCol(y++, provEntry.label + (provEntry.ready ? '  ●' : '  ○'), provEntry.ready ? C.mint : C.gold, undefined, true)
+				if (large && y < base - 2) y++
+				if (!provEntry.ready && y < base - 2) {
+					if (c.provider === 'ollama') {
+						putCol(y++, 'Install Ollama: https://ollama.com/download · Start: ollama serve', C.gold)
+					} else if (c.provider.startsWith('n8:')) {
+						const n8Name = c.provider.slice(3)
+						putCol(y++, c.n8Installed
+							? `Not built in Nemesis8 yet. Run: n8 build --${n8Name}`
+							: 'Install Nemesis8 first: https://deepbluedynamics.com/nemesis8', C.gold)
+					}
 					y++
+				}
+				// Action bar
+				const list = c.models || []
+				const selIdx = clampIdx(c.modelIndex ?? 0, max(1, list.length))
+				const selItem = list[selIdx]
+				if (y < base - 1) {
+					const acts = []
+					if (c.provider === 'ollama') {
+						acts.push({lbl: `[Ctrl+P] Port: ${c.ollamaPort || 11434}`, col: C.blue, id: 'port'})
+						if (provEntry.ready && selItem && !selItem.installed) {
+							acts.push({lbl: '[P] Pull in terminal', col: C.gold, id: 'prov_action'})
+						}
+					} else if (c.provider.startsWith('n8:')) {
+						if (!provEntry.ready && c.n8Installed) {
+							acts.push({lbl: '[B] Build in terminal', col: C.gold, id: 'prov_action'})
+						}
+						if (selItem?.levels?.length) {
+							acts.push({lbl: `[L] Level: ${c.effortLevel || 'low'}`, col: C.blue, id: 'cycle_level'})
+						}
+					}
+					if (provEntry.ready) {
+						acts.push({lbl: '[Enter] Save', col: C.mint, id: 'save_provider'})
+					}
+					if (acts.length) {
+						const totalW = acts.reduce((acc, a) => acc + a.lbl.length, 0) + (acts.length - 1) * 3
+						let ax = centeredText && totalW <= bodyWidth ? start + floor((bodyWidth - totalW) / 2) : start
+						for (const a of acts) {
+							if (ax + a.lbl.length > start + bodyWidth && ax > start) break
+							put(ax, y, a.lbl, a.col)
+							link(ax, y, min(a.lbl.length, w - ax), a.id)
+							ax += a.lbl.length + 3
+						}
+						y += 2
+					}
+				}
+				// Scrollable model list
+				const room = max(0, base - y - (s.notice ? 3 : 1))
+				if (c.loading && !list.length && y < base - 1) {
+					putCol(y++, 'Loading models…', C.dim)
+				} else if (!list.length && y < base - 1) {
+					putCol(y++, 'No matching models — type any model ID below and press Enter.', C.dim)
+				} else if (room > 0) {
+					const count = min(list.length, room, 12)
+					const offset = max(0, min(list.length - count, selIdx - floor(count / 2)))
+					for (let i = offset; i < offset + count; i++) {
+						const item = list[i], curr = i === selIdx
+						const fg = curr ? C.mint : item.installed ? C.ink : item.cloud ? C.blue : C.dim
+						putCol(y, (curr ? '› ' : '  ') + item.label, fg, curr ? '12332f' : undefined, curr)
+						link(start, y, bodyWidth, 'model:' + i)
+						y++
+					}
 				}
 			}
 		} else if (s.mode === 'hertz') {
@@ -400,18 +450,29 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				}
 			}
 		} else if (s.mode === 'services') {
-			putCol(y++, 'Local Services', C.mint, undefined, true)
+			putCol(y++, 'Local Services (Nemesis8)', C.mint, undefined, true)
 			if (large && y < base - 2) y++
 			const sv = c.services || {}
-			const list = [
-				['Ollama', sv.ollama?.running, sv.ollama?.container || 'daemon', 'ollama serve'],
-				['Nemesis8', sv.nemesis8?.running, (sv.nemesis8?.containers?.length || 0) + ' container(s)', 'deepbluedynamics.com/nemesis8'],
-				['Transcription', sv.transcription?.running, sv.transcription?.container || '', 'port 8765']
-			]
-			for (const [name, up, detail, hintTxt] of list) {
-				if (y >= base - 2) break
-				const line = (up ? '● ' : '○ ') + name + ' — ' + (up ? ('running' + (detail ? ' · ' + detail : '')) : ('not detected · ' + hintTxt))
-				putCol(y++, line, up ? C.mint : C.dim)
+			const n8 = sv.nemesis8 || {}
+			const n8Up = n8.running === true
+			const n8Detail = [
+				n8.binary ? 'n8 CLI' : '',
+				n8.mcp ? 'gateway :9801' : '',
+				(n8.containers?.length || 0) + ' container(s)'
+			].filter(Boolean).join(' · ')
+			if (y < base - 2) {
+				putCol(y++, (n8Up ? '● ' : '○ ') + 'Nemesis8 — ' + (n8Up ? ('running · ' + n8Detail) : 'not installed'), n8Up ? C.mint : C.gold)
+			}
+			if (!n8Up && y < base - 2) {
+				putCol(y++, 'Install: https://deepbluedynamics.com/nemesis8', C.dim)
+				if (y < base - 2) putCol(y++, 'Start gateway: n8 serve --background', C.dim)
+				if (y < base - 2) putCol(y++, 'Build a provider: n8 build --antigravity', C.dim)
+			}
+			// Only show Ollama in Services when Ghost is configured to use Ollama.
+			const activeProv = c.savedProvider || s.provider || ''
+			if (activeProv === 'ollama' && y < base - 2) {
+				const olUp = sv.ollama?.running === true
+				putCol(y++, (olUp ? '● ' : '○ ') + 'Ollama (Ghost backend) — ' + (olUp ? 'running · port ' + (c.ollamaPort || 11434) : 'not detected · run `ollama serve`'), olUp ? C.mint : C.gold)
 			}
 			if (y < base - 1) {
 				y++
@@ -446,7 +507,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			if (transcript.length && kind !== 'tool') transcript.push(null)
 			for (const [i, line] of messageLines(message, w - inset * 2 - 3).entries()) transcript.push({tag: i ? '' : tag, fg, line, content})
 		}
-		if (working) transcript.push({tag: Array.from('⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏')[s.motion === false ? 0 : floor(t * 10) % 10], fg: C.mint, line: 'Working…', content: C.mint})
+		if (working) transcript.push({tag: Array.from('⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏')[s.motion === false ? 0 : floor(t * 10) % 10], fg: C.mint, line: s.busyLabel || 'Working…', content: C.mint})
 		if (transcript.length) transcript.push(null)
 		const room = max(0, bottom - y)
 		const scroll = max(0, min(s.scroll || 0, transcript.length - room)), end = transcript.length - scroll
@@ -483,18 +544,18 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 	const hint = picker ? 'Ask Hyperia about this tab…'
 		: chat ? 'Ask Hyperia… (/provider, /config, /help)'
 			: s.mode === 'config' ? 'Pick 1–4 or click a section'
-				: s.mode === 'provider' ? (cfgPromptKind === 'apikey' ? 'Paste API key (masked)…' : cfgPromptKind === 'port' ? '11434' : 'Filter models or type any model ID…')
+				: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? 'Pick a provider (↑↓ + Enter or 1–9)' : (cfgPromptKind === 'port' ? '11434' : 'Filter models or type any model ID…'))
 					: s.mode === 'hertz' ? (cfgPromptKind === 'hertz_url' ? 'http://192.168.1.50:8770' : 'M mint · R rotate · B toggle bind · U set URL')
 						: s.mode === 'services' ? 'R refresh · Esc back'
 							: s.mode === 'web' ? 'https://' : s.mode === 'restore' ? 'Workspace name' : 'Profile name'
-	const prompt = picker ? '[Tab]' : (edit || (s.mode === 'provider' && !working) || cfgPromptKind) ? '[Enter]' : ''
+	const prompt = picker ? '[Tab]' : (edit || (s.mode === 'provider' && s.config?.providerStep === 'models' && !working) || cfgPromptKind) ? '[Enter]' : ''
 	const avail = w - 2 * inset - 2 - prompt.length - (prompt ? 1 : 0)
 	put(inset, inputY, '❯', C.mint, undefined, true)
 	if (picker) link(inset, inputY, w - inset * 2, 'chat')
 	if (prompt) right(inputY, prompt, selected === 4 ? C.mint : C.blue)
 	if (edit) link(w - inset - 7, inputY, 7, 'submit')
-	if (s.mode === 'provider') link(w - inset - 7, inputY, 7, 'save_provider')
-	const canType = chat || edit || s.mode === 'provider' || !!cfgPromptKind
+	if (s.mode === 'provider' && s.config?.providerStep === 'models') link(w - inset - 7, inputY, 7, 'save_provider')
+	const canType = chat || edit || (s.mode === 'provider' && s.config?.providerStep === 'models') || !!cfgPromptKind
 	const focus = ((!picker && canType) || selected === 4) && !working
 	const rawInput = (picker || !canType) ? '' : safe(s.input || '')
 	const input = cfgPromptKind === 'apikey' ? '•'.repeat(cells(rawInput).length) : rawInput
@@ -511,7 +572,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		? (picker ? '↑↓ pick   Tab ask' : cfgMode ? 'Enter save  Esc back' : edit ? 'Enter open  Esc back' : working ? 'Esc stop' : 'Enter send  Esc back')
 		: picker ? '↑↓ select   Enter open   Tab ask'
 			: s.mode === 'config' ? '↑↓ select   1-4 jump   Esc picker'
-				: s.mode === 'provider' ? 'Tab provider   ↑↓ model   Ctrl+K key   Enter save   Esc back'
+				: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? '↑↓ provider   Enter open   1-9 jump   Esc back' : '↑↓ model   L level   P/B pull·build   Enter save   Esc providers')
 					: s.mode === 'hertz' ? 'M mint   R rotate   B bind   U url   Esc back'
 						: s.mode === 'services' ? 'R refresh   Esc back'
 							: edit ? '↑↓ choose   Enter open   Esc back'
