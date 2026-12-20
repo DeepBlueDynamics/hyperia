@@ -230,6 +230,7 @@ export class PickerTuiHost {
         agent: defaults.agent,
         restore: defaults.restore,
         restoreTitle: 'Saved Tabs',
+        inPane: true,
         menuAlign: readStore(LS_MENU_ALIGN) === 'center' ? 'center' : 'left'
       },
       options: (mode: string) => this.loadOptions(mode),
@@ -599,9 +600,10 @@ export class PickerTuiHost {
   private paint() {
     if (this.disposed) return;
     const now = performance.now();
-    if (this.app.state.motion) this.elapsed += (now - this.prevMs) / 1000;
+    const isLoading = this.app.state.busy || this.app.state.loadingOptions || Boolean(this.app.state.config?.loading);
+    if (this.app.state.motion || isLoading) this.elapsed += (now - this.prevMs) / 1000;
     this.prevMs = now;
-    if (!this.dirty && !this.app.state.motion && !this.app.state.busy) return;
+    if (!this.dirty && !this.app.state.motion && !isLoading) return;
     const cols = this.term.cols || 0;
     const rows = this.term.rows || 0;
     if (cols < 1 || rows < 1) return;

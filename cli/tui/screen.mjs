@@ -169,6 +169,33 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		if (bg) put(start, rowY, ' '.repeat(bodyWidth), fg, bg, em)
 		put(tx, rowY, clipped, fg, bg, em)
 	}
+	const putBar = (bx, rowY, barW) => {
+		if (rowY < 0 || rowY >= h || barW < 4) return
+		const seg = max(3, floor(barW * 0.34))
+		const span = max(1, barW - seg)
+		const pos = s.motion === false ? floor(span / 2) : round(((sin(t * 3.1) + 1) / 2) * span)
+		for (let i = 0; i < barW; i++) {
+			if (i >= pos && i < pos + seg) {
+				const u = seg > 1 ? (i - pos) / (seg - 1) : 0.5
+				const hueIdx = clampIdx(floor((i / max(1, barW - 1)) * 47), 48)
+				const edge = i === pos && pos > 0 ? '╺' : (i === pos + seg - 1 && pos + seg < barW ? '╸' : '━')
+				const level = u > 0.2 && u < 0.8 ? 16 : 12
+				put(bx + i, rowY, edge, ramp[hueIdx][level], undefined, level >= 15)
+			} else {
+				put(bx + i, rowY, '─', C.line)
+			}
+		}
+	}
+	const putLoader = (rowY, label) => {
+		if (rowY >= base - 1) return rowY
+		const spin = Array.from('⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏')[s.motion === false ? 0 : floor(t * 10) % 10]
+		putCol(rowY++, spin + ' ' + label, C.mint)
+		if (rowY >= base - 1) return rowY
+		const barW = max(8, min(bodyWidth - 2, 36))
+		const bx = centeredText ? start + max(0, floor((bodyWidth - barW) / 2)) : start
+		putBar(bx, rowY, barW)
+		return rowY + 1
+	}
 	if (picker) {
 		const hasSpace = w >= 46
 		const labelWidth = hasSpace ? 14 : 0
@@ -216,7 +243,15 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		const options = s.choices || []
 		const meta = Array.isArray(s.choiceMeta) ? s.choiceMeta : []
 		const hasGroups = meta.some(m => m && (m.group || m.badge))
-		if (!hasGroups) {
+		if (working) {
+			y = putLoader(y, s.busyLabel || 'Opening…')
+		} else if (s.loadingOptions && !options.length) {
+			const loadLbl = s.mode === 'agent' ? 'Detecting local & Nemesis8 agents…'
+				: s.mode === 'shell' ? 'Loading shell profiles…'
+					: s.mode === 'restore' ? 'Loading saved tabs…'
+						: 'Loading…'
+			y = putLoader(y, loadLbl)
+		} else if (!hasGroups) {
 			const count = max(0, min(options.length, base - y - (s.notice ? 3 : 1), 8))
 			const offset = max(0, min(options.length - count, (s.choiceIndex ?? 0) - count + 1))
 			for (let n = offset; n < offset + count; n++) {
@@ -270,7 +305,12 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				}
 			}
 		}
-		if (y < base - 1) putCol(y++, s.mode === 'restore' ? 'Enter a name to restore' : s.live ? 'Open beside the focused pane' : 'Preview beside the focused pane', C.low)
+		if (!working && !s.loadingOptions && y < base - 1) {
+			const sub = s.mode === 'restore'
+				? 'Enter a name to restore'
+				: s.inPane ? '' : (s.live ? 'Open beside the focused pane' : 'Preview beside the focused pane')
+			if (sub) putCol(y++, sub, C.low)
+		}
 	} else if (cfgMode) {
 		const c = s.config || {}
 		const backLabel = s.mode === 'config' ? '‹ Esc  Picker'
@@ -314,7 +354,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				putCol(y++, 'Ghost Provider & Model', C.mint, undefined, true)
 				if (large && y < base - 2) y++
 				if (c.loading && !provList.length && y < base - 1) {
-					putCol(y++, 'Detecting Ollama & Nemesis8 providers…', C.dim)
+					y = putLoader(y, 'Detecting Ollama & Nemesis8 providers…')
 				} else {
 					const room = max(0, base - y - (s.notice ? 3 : 1))
 					const count = min(provList.length, room, 12)
@@ -392,7 +432,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				// Scrollable model list
 				const room = max(0, base - y - (s.notice ? 3 : 1))
 				if (c.loading && !list.length && y < base - 1) {
-					putCol(y++, 'Loading models…', C.dim)
+					y = putLoader(y, 'Loading models…')
 				} else if (!list.length && y < base - 1) {
 					putCol(y++, 'No matching models — type any model ID below and press Enter.', C.dim)
 				} else if (room > 0) {
@@ -412,7 +452,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			putCol(y++, 'Hertz / Radio (Pi Setup)', C.mint, undefined, true)
 			if (large && y < base - 2) y++
 			if (c.loading && !hData) {
-				putCol(y++, 'Loading Hertz / Radio Pi setup…', C.dim)
+				y = putLoader(y, 'Loading Hertz / Radio Pi setup…')
 			} else {
 				const rowsData = [
 					['Radio token', hData?.has_token ? ('set (' + (hData.token_scope || 'radio') + ' scope)') : 'not minted', hData?.has_token ? C.green : C.gold],
@@ -454,6 +494,9 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		} else if (s.mode === 'services') {
 			putCol(y++, 'Local Services (Nemesis8)', C.mint, undefined, true)
 			if (large && y < base - 2) y++
+			if (c.loading && !c.services) {
+				y = putLoader(y, 'Checking Nemesis8 & local services…')
+			} else {
 			const sv = c.services || {}
 			const n8 = sv.nemesis8 || {}
 			const n8Up = n8.running === true
@@ -484,6 +527,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					link(rx, y, 11, 'services_refresh')
 					y++
 				}
+			}
 			}
 		} else if (s.mode === 'add_profile') {
 			const ap = s.addProfile || {}
@@ -557,7 +601,10 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			if (transcript.length && kind !== 'tool') transcript.push(null)
 			for (const [i, line] of messageLines(message, w - inset * 2 - 3).entries()) transcript.push({tag: i ? '' : tag, fg, line, content})
 		}
-		if (working) transcript.push({tag: Array.from('⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏')[s.motion === false ? 0 : floor(t * 10) % 10], fg: C.mint, line: s.busyLabel || 'Working…', content: C.mint})
+		if (working) {
+			transcript.push({tag: Array.from('⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏')[s.motion === false ? 0 : floor(t * 10) % 10], fg: C.mint, line: s.busyLabel || 'Working…', content: C.mint})
+			transcript.push({bar: true})
+		}
 		if (transcript.length) transcript.push(null)
 		const room = max(0, bottom - y)
 		const scroll = max(0, min(s.scroll || 0, transcript.length - room)), end = transcript.length - scroll
@@ -566,6 +613,11 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		bottom -= lines.length
 		lines.forEach((row, i) => {
 			if (!row) return
+			if (row.bar) {
+				const barW = max(8, min(w - inset * 2 - 4, 34))
+				putBar(inset + 3, bottom + i, barW)
+				return
+			}
 			put(inset, bottom + i, row.tag, row.fg)
 			put(inset + 3, bottom + i, row.line, row.content)
 		})

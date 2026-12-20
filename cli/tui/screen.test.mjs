@@ -175,3 +175,23 @@ test('Background renders waves without ghost sprite and stars across full height
 	const topBand = asText(grid.slice(0, 10))
 	assert.match(topBand, /[·⋆✦]/, 'stars should extend into the top band of the pane')
 })
+test('In-pane picker hides beside-focused-pane text and renders animated themed progress loader', () => {
+	const s = {...controller().state, live: true, inPane: true, mode: 'agent', choices: ['Claude Code']}
+	const idleText = asText(frame(s, 86, 36, 0).grid)
+	assert.doesNotMatch(idleText, /beside the focused pane/)
+
+	const loadingState = {...s, choices: [], loadingOptions: true}
+	const f0 = asText(frame(loadingState, 86, 36, 0).grid)
+	const f1 = asText(frame(loadingState, 86, 36, 0.7).grid)
+	assert.match(f0, /Detecting local & Nemesis8 agents/)
+	assert.match(f0, /━/)
+	assert.match(f0, /─/)
+	assert.notEqual(f0, f1, 'progress bar should animate across frames')
+
+	const chatBusy = {...controller().state, live: true, inPane: true, mode: 'chat', busy: true, busyLabel: 'Loading gemma4:12b into Ollama…'}
+	const c0 = asText(frame(chatBusy, 86, 36, 0).grid)
+	const c1 = asText(frame(chatBusy, 86, 36, 0.7).grid)
+	assert.match(c0, /Loading gemma4:12b into Ollama/)
+	assert.match(c0, /━/)
+	assert.notEqual(c0, c1, 'chat progress bar should animate across frames')
+})

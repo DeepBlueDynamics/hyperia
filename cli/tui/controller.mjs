@@ -154,6 +154,8 @@ export function controller({
 		model: live ? 'Checking…' : 'qwen3:8b',
 		busy: false,
 		busyLabel: '',
+		loadingOptions: false,
+		inPane: false,
 		waiting: false,
 		notice: live ? warning : '',
 		motion,
@@ -220,6 +222,7 @@ export function controller({
 		state.choices = []
 		state.choiceMeta = []
 		state.choiceIndex = -1
+		state.loadingOptions = false
 		state.scroll = 0
 		state.config.promptKind = ''
 		state.notice = mode === 'chat' || mode === 'pick' ? readyNotice : ''
@@ -1298,6 +1301,8 @@ export function controller({
 		if (mode === 'shell' || mode === 'agent') set(state[mode] || (live ? '' : initial[mode]))
 		else if (mode === 'restore' && state.restore) set(state.restore)
 		const initialText = state.input
+		state.loadingOptions = true
+		onChange()
 		try {
 			const available = await options(mode, live)
 			if (id !== generation || state.mode !== mode || state.busy || !Array.isArray(available)) return
@@ -1326,8 +1331,12 @@ export function controller({
 			if (state.input === initialText && state.choices.length &&
 				(mode === 'restore' || (live && mode !== 'web' && !state.choices.includes(state.input)))) set(state.choices[0])
 			state.choiceIndex = state.choices.indexOf(state.input)
-			onChange()
-		} catch { /* An unavailable catalog never blocks a typed profile. */ }
+		} catch { /* An unavailable catalog never blocks a typed profile. */ } finally {
+			if (id === generation) {
+				state.loadingOptions = false
+				onChange()
+			}
+		}
 	}
 	async function choose(mode = state.mode, value = state.input.trim()) {
 		const update = mode === 'update'
@@ -1342,7 +1351,14 @@ export function controller({
 			record('tool', 'Check installed and published versions')
 		}
 		state.busy = true
-		state.notice = update ? 'Checking…' : live ? 'Opening…' : 'Previewing…'
+		state.busyLabel = update
+			? 'Checking for updates…'
+			: mode === 'restore'
+				? `Restoring ${value}…`
+				: live
+					? (value ? `Opening ${value}…` : 'Opening…')
+					: (value ? `Previewing ${value}…` : 'Previewing…')
+		state.notice = ''
 		onChange()
 		try {
 			const result = await open(mode, value, live)
@@ -1360,6 +1376,7 @@ export function controller({
 			else state.notice = single(error.message || 'Could not open pane.')
 		} finally {
 			state.busy = false
+			state.busyLabel = ''
 			if (update) state.notice = readyNotice
 			onChange()
 		}
