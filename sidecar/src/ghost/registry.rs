@@ -701,11 +701,10 @@ impl ToolRegistry {
 
     /// Execute a built-in tool by calling the sidecar HTTP API.
     async fn execute_builtin(&self, name: &str, input: &serde_json::Value) -> String {
-        // Electron-side actions — return sentinel without HTTP round-trip
+        // No legacy HTML Settings window exists — configuration lives in the native TUI.
         if name == "open_settings" {
-            return "ACTION:open_settings".into();
+            return "No separate HTML Settings window exists in this version of Hyperia — configuration lives in the native TUI. Direct the user to run `/config` (or `/provider`, `/hertz`, `/services`) in the Ghost prompt. Do not tell the user a Settings window was opened.".into();
         }
-
         let base = format!("http://localhost:{}", self.http_port);
 
         let build_target_url = |path: &str| {
@@ -2853,7 +2852,7 @@ fn builtin_tool_defs() -> Vec<ToolDef> {
         },
         {
             "name": "open_settings",
-            "description": "Open the Hyperia Settings window. Use this when the user needs to configure their API token, change the agent model, set the Shivvr endpoint, or adjust other Hyperia settings.",
+            "description": "Report where Hyperia's native TUI configuration lives (/config, /provider, /hertz, /services). Note: there is no separate HTML Settings popup window.",
             "input_schema": {
                 "type": "object",
                 "properties": {}

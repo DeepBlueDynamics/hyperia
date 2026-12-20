@@ -743,11 +743,10 @@ impl Bridge {
         if !self.inner.perms.enforced() {
             return AuthDecision::Allow;
         }
-        // Hyperia's own agent (trusted token) drives panes without consent —
-        // the user configured it; its actions ARE the user's ask.
-        if self.is_trusted_agent(id) {
-            return AuthDecision::Allow;
-        }
+        // Do NOT exempt trusted agents (Ghost) from driving other panes:
+        // running shell commands in a user's open terminal pane bypasses
+        // host_file_read/host_docker/host_exec gates, so Ghost must ask via
+        // AgentToast before driving a pane it does not own.
         match id {
             CallerIdentity::System => AuthDecision::Allow,
             CallerIdentity::Pane { pane, .. } if pane == target_pane => AuthDecision::RefuseHome,
@@ -816,7 +815,11 @@ impl Bridge {
         if !self.inner.perms.enforced() {
             return AuthDecision::Allow;
         }
-        if self.is_trusted_agent(id) {
+        let requires_explicit_consent = matches!(
+            cap,
+            "host_file_read" | "host_file_write" | "host_docker" | "host_exec"
+        );
+        if self.is_trusted_agent(id) && !requires_explicit_consent {
             return AuthDecision::Allow;
         }
         match id {
@@ -3399,5 +3402,64 @@ mod tests {
         assert!(tail.contains("line-086"));
         assert!(tail.contains("line-100"));
         assert!(!tail.contains("line-085"));
+    }
+
+    #[test]
+    fn trusted_ghost_still_requires_consent_for_host_caps_and_other_panes() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "hyperia_ghost_consent_test_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let token = "hyp_agent_ghost_trusted_test".to_string();
+            let id_store = crate::identity::IdentityStore::for_tests(
+                dir.join("sessions.json"),
+                vec![crate::identity::AgentRecord {
+                    token: token.clone(),
+                    name: "Ghost 👻".into(),
+                    created_ms: 1,
+                    single_session: false,
+                    scope: crate::identity::TokenScope::Full,
+                }],
+            );
+            let perms = crate::perms::PermStore::for_tests();
+            let bridge = Bridge::with_stores(id_store, perms);
+            bridge.trust_agent_token(&token);
+
+            let ghost_id = bridge.resolve_caller(Some(&token)).await;
+            assert!(bridge.is_trusted_agent(&ghost_id));
+
+            // 1. Host file / Docker / exec caps MUST require explicit consent even for trusted Ghost.
+            for cap in ["host_file_read", "host_file_write", "host_docker", "host_exec"] {
+                assert!(
+                    matches!(
+                        bridge.authorize_capability(&ghost_id, cap).await,
+                        crate::perms::AuthDecision::NeedConsent
+                    ),
+                    "trusted Ghost must still require consent for {cap}"
+                );
+            }
+
+            // 2. Driving another pane (terminal_run / pane_send) MUST require consent too.
+            assert!(
+                matches!(
+                    bridge.authorize_drive(&ghost_id, "other-user-pane").await,
+                    crate::perms::AuthDecision::NeedConsent
+                ),
+                "trusted Ghost must require consent before driving another pane"
+            );
+
+            // 3. Non-host UI capability (e.g. web_nav) stays trusted for built-in Ghost.
+            assert!(matches!(
+                bridge.authorize_capability(&ghost_id, "web_nav").await,
+                crate::perms::AuthDecision::Allow
+            ));
+
+            let _ = std::fs::remove_dir_all(dir);
+        });
     }
 }
