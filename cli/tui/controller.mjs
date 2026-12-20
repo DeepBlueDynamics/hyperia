@@ -194,6 +194,20 @@ export function controller({
 			hertzSsh: '',
 			services: null
 		},
+		// Workspace-mapped durable Sessions browser state (/sessions or Sessions ▾ row)
+		session: {
+			id: '',
+			workspace: '',
+			workspaceLabel: '',
+			generation: 0,
+			lastSeq: 0,
+			returnMode: 'agent',
+			loading: false,
+			workspaces: [],
+			sessions: [],
+			index: 0,
+			view: 'sessions' // 'sessions' | 'workspaces'
+		},
 		// In-TUI Add / Edit Custom Agent or Shell form state
 		addProfile: {
 			kind: 'agent',
@@ -210,7 +224,16 @@ export function controller({
 	const resolveOrigin = () => (typeof sidecarOrigin === 'function' ? sidecarOrigin() : sidecarOrigin)
 	const origin = () => resolveOrigin()
 	const url = live ? origin() + '/api/ghost/' : null
-	const sid = single(sessionId || ('tui-' + Math.random().toString(36).slice(2, 10) + '-' + Date.now().toString(36)))
+	let sid = single(sessionId || ('tui-' + Math.random().toString(36).slice(2, 10) + '-' + Date.now().toString(36)))
+	const folderLabel = p => {
+		const cleanPath = String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+		if (!cleanPath) return 'current folder'
+		return cleanPath.split('/').filter(Boolean).pop() || cleanPath
+	}
+	const currentWs = () => (typeof getWorkspace === 'function' ? String(getWorkspace() || '').trim() : '')
+	state.session.id = sid
+	state.session.workspace = currentWs()
+	state.session.workspaceLabel = folderLabel(state.session.workspace)
 	let past = [], recall = 0, draft = '', savedChat = '', active = null, widget = null, paste = false, probe = 0
 	let generation = 0, readyNotice = live ? warning : ''
 
@@ -271,6 +294,8 @@ export function controller({
 		if (id === probe) {
 			state.provider = single(prov).slice(0, 40)
 			state.model = cleanModel
+			state.endpoint = typeof dbg.endpoint === 'string' ? single(dbg.endpoint).slice(0, 160) : ''
+			state.session.v2 = dbg.v2_sessions === true
 			readyNotice = warning
 		}
 		if (prov === 'ollama' && dbg.ollama_reachable === false) {
@@ -287,10 +312,238 @@ export function controller({
 		}
 		return status
 	}
+	async function attachSession(targetSid, hydrateHistory = true) {
+		if (!live || !targetSid) return null
+		try {
+			const ws = state.session.workspace || currentWs()
+			const res = await fetchGhost('v2/sessions/' + encodeURIComponent(targetSid) + '/attach', {
+				method: 'POST',
+				headers: {'content-type': 'application/json'},
+				body: JSON.stringify(ws ? {workspace: ws} : {}),
+				signal: timeout(3000)
+			})
+			const data = await res.json()
+			if (!data?.ok) return null
+			sid = targetSid
+			state.session.id = sid
+			state.session.generation = Number(data.generation || 0)
+			state.session.lastSeq = Number(data.last_seq || 0)
+			if (data.session?.workspace_path) {
+				state.session.workspace = data.session.workspace_path
+				state.session.workspaceLabel = folderLabel(data.session.workspace_path)
+			}
+			if (hydrateHistory && Array.isArray(data.history) && data.history.length && !state.history.length) {
+				for (const item of data.history.slice(-160)) {
+					if (item && typeof item.kind === 'string' && typeof item.text === 'string') {
+						record(item.kind, item.text)
+					}
+				}
+			}
+			if (data.running && !active) {
+				void resumeStream(sid, state.session.lastSeq)
+			}
+			onChange()
+			return data
+		} catch {
+			return null
+		}
+	}
+
+	async function resumeStream(targetSid, afterSeq = 0) {
+		if (!live || active) return
+		const job = {abort: new AbortController(), sent: true}
+		active = job
+		state.busy = true
+		state.busyLabel = 'Reconnecting…'
+		state.notice = 'Esc stop'
+		onChange()
+		try {
+			const response = await fetchGhost(
+				'v2/sessions/' + encodeURIComponent(targetSid) + '/events?after=' + Math.max(0, Number(afterSeq) || 0),
+				{signal: job.abort.signal}
+			)
+			if (!response.headers.get('content-type')?.includes('text/event-stream')) return
+			for await (const ev of events(response.body)) {
+				if (job !== active || job.abort.signal.aborted) return
+				if (ev.type === 'text_delta') {
+					state.busyLabel = ''
+					if (state.history.at(-1)?.kind !== 'assistant') record('assistant', '')
+					const last = state.history.at(-1)
+					last.text = (last.text + clean(ev.text)).slice(-64000)
+				} else if (ev.type === 'tool_start') {
+					state.busyLabel = 'Running ' + single(ev.name).slice(0, 40) + '…'
+					record('tool', single(ev.name).slice(0, 120))
+				} else if (ev.type === 'status') {
+					state.busyLabel = single(ev.text || 'Working…').slice(0, 80)
+				} else if (ev.type === 'error') {
+					record('error', single(ev.message || 'Ghost error.').slice(0, 260))
+					return
+				} else if (ev.type === 'done') {
+					if (ev.stop_reason === 'error') {
+						record('error', single(ev.message || 'Ghost turn ended with an error.').slice(0, 260))
+					}
+					return
+				}
+				onChange()
+			}
+		} catch {
+			/* Reconnect aborted or unavailable */
+		} finally {
+			if (active === job && !job.abort.signal.aborted) finish()
+		}
+	}
+
+	async function openSessions(returnMode = null) {
+		const ret = returnMode ?? (state.mode === 'chat' ? 'chat' : state.mode === 'agent' ? 'agent' : 'pick')
+		state.session.returnMode = ret
+		state.session.view = 'sessions'
+		state.session.index = 0
+		switchTo('sessions')
+		set('')
+		state.session.loading = true
+		const curPath = state.session.workspace || currentWs()
+		if (curPath) {
+			state.session.workspace = curPath
+			state.session.workspaceLabel = folderLabel(curPath)
+		}
+		state.notice = 'Loading workspace sessions…'
+		onChange()
+		if (!live) {
+			const label = state.session.workspaceLabel || 'hyperia'
+			state.session.loading = false
+			state.session.workspaces = [
+				{id: 'ws_demo', label, display_path: curPath || '/workspace/' + label, pinned: true, current: true, session_count: 1, active_count: 0}
+			]
+			state.session.sessions = [
+				{id: sid, workspace_id: 'ws_demo', workspace_path: curPath || '/workspace/' + label, title: 'Current session', active_turn_id: null, message_count: state.history.length}
+			]
+			state.notice = 'Preview · Enter resume · N new · Tab directories · Esc back'
+			onChange()
+			return
+		}
+		const id = generation
+		try {
+			const wsRes = await (await fetchGhost('v2/workspaces?current=' + encodeURIComponent(curPath), {signal: timeout(3500)})).json()
+			if (id !== generation || state.mode !== 'sessions') return
+			const workspaces = Array.isArray(wsRes?.workspaces) ? wsRes.workspaces : []
+			state.session.workspaces = workspaces
+			const activeWs = workspaces.find(w => w.current) || workspaces[0] || null
+			const wsQuery = activeWs ? ('?workspace_id=' + encodeURIComponent(activeWs.id)) : ''
+			const sRes = await (await fetchGhost('v2/sessions' + wsQuery, {signal: timeout(3500)})).json()
+			if (id !== generation || state.mode !== 'sessions') return
+			state.session.sessions = Array.isArray(sRes?.sessions) ? sRes.sessions : []
+			state.session.index = 0
+			state.notice = 'Enter open · N new session · Tab directories · P pin · F forget · Esc back'
+		} catch (err) {
+			state.notice = single(err?.message || 'Could not load sessions.')
+		} finally {
+			if (id === generation && state.mode === 'sessions') {
+				state.session.loading = false
+				onChange()
+			}
+		}
+	}
+
+	async function createNewSession() {
+		const ws = state.session.workspace || currentWs()
+		if (!live) {
+			sid = 'demo-' + Date.now().toString(36)
+			state.session.id = sid
+			state.history = []
+			switchTo('chat')
+			state.notice = 'Started new session in ' + (state.session.workspaceLabel || 'current folder') + '.'
+			onChange()
+			return
+		}
+		try {
+			const res = await (await post('v2/sessions', {workspace: ws})).json()
+			if (res?.ok && res.session?.id) {
+				sid = res.session.id
+				state.session.id = sid
+				state.session.generation = Number(res.session.generation || 0)
+				state.session.lastSeq = Number(res.session.last_seq || 0)
+				state.history = []
+				switchTo('chat')
+				state.notice = 'Started new session in ' + (state.session.workspaceLabel || 'current folder') + '.'
+				onChange()
+			}
+		} catch (err) {
+			state.notice = single(err?.message || 'Could not create session.')
+			onChange()
+		}
+	}
+
+	async function resumeSelectedSession(sess) {
+		if (!sess?.id) return
+		state.history = []
+		if (live) {
+			await attachSession(sess.id, true)
+		} else {
+			sid = sess.id
+			state.session.id = sid
+		}
+		switchTo('chat')
+		state.notice = 'Resumed session · ' + single(sess.title || sess.id)
+		onChange()
+	}
+
+	async function selectWorkspaceInSessions(ws) {
+		if (!ws?.display_path) return
+		state.session.workspace = ws.display_path
+		state.session.workspaceLabel = ws.label || folderLabel(ws.display_path)
+		state.session.view = 'sessions'
+		state.session.index = 0
+		set('')
+		if (live) {
+			try {
+				const sRes = await (await fetchGhost('v2/sessions?workspace_id=' + encodeURIComponent(ws.id), {signal: timeout(3500)})).json()
+				state.session.sessions = Array.isArray(sRes?.sessions) ? sRes.sessions : []
+			} catch { /* keep list */ }
+		}
+		state.notice = 'Directory context: ' + state.session.workspaceLabel + ' · Enter resume · N new'
+		onChange()
+	}
+
+	async function mutateSelectedWorkspace(action) {
+		const list = filteredSessionRows()
+		const item = list[state.session.index]
+		const targetWs = state.session.view === 'workspaces' ? item : state.session.workspaces.find(w => w.current)
+		if (!targetWs?.id) return
+		if (live) {
+			const act = action === 'pin' ? (targetWs.pinned ? 'unpin' : 'pin') : 'forget'
+			try {
+				await post('v2/workspaces', {id: targetWs.id, action: act})
+				await openSessions(state.session.returnMode)
+				state.session.view = 'workspaces'
+				onChange()
+			} catch (err) {
+				state.notice = single(err?.message || 'Workspace action failed.')
+				onChange()
+			}
+		} else {
+			if (action === 'pin') targetWs.pinned = !targetWs.pinned
+			else state.session.workspaces = state.session.workspaces.filter(w => w.id !== targetWs.id)
+			onChange()
+		}
+	}
+
+	function filteredSessionRows() {
+		const q = state.input.trim().toLowerCase()
+		if (state.session.view === 'workspaces') {
+			return (state.session.workspaces || []).filter(w =>
+				!q || String(w.label || '').toLowerCase().includes(q) || String(w.display_path || '').toLowerCase().includes(q)
+			)
+		}
+		return (state.session.sessions || []).filter(s =>
+			!q || String(s.title || '').toLowerCase().includes(q) || String(s.workspace_path || '').toLowerCase().includes(q) || String(s.id || '').toLowerCase().includes(q)
+		)
+	}
+
 	async function connect() {
 		if (!live) return
 		try {
 			await check(timeout(3500))
+			if (state.session.v2) void attachSession(sid, true)
 		} catch (error) {
 			if (probe > 1) return
 			if (state.model === 'Checking…') state.model = 'Offline'
@@ -718,7 +971,7 @@ export function controller({
 		}
 
 		const typed = state.input.trim()
-		const picked = explicitModel || (typed && !c.models.some(m => m.id === typed) ? typed : (c.models[c.modelIndex]?.id || typed))
+		const picked = explicitModel || c.models[c.modelIndex]?.id || typed
 		if (!picked) {
 			state.notice = 'Select a model or type a model ID first.'
 			onChange()
@@ -921,12 +1174,16 @@ export function controller({
 			void openServicesConfig('chat')
 			return true
 		}
+		if (cmd === '/sessions' || cmd === '/session') {
+			void openSessions('chat')
+			return true
+		}
 		if (cmd === '/update' || cmd === '/updates') {
 			void choose('update', '')
 			return true
 		}
 		if (cmd === '/help') {
-			record('info', 'Slash commands: /provider (pick provider, model & API key) · /config (top-level settings) · /hertz (Pi radio setup) · /services · /update')
+			record('info', 'Slash commands: /sessions (workspace sessions & directories) · /provider (provider, model & API key) · /config · /hertz · /services · /update')
 			onChange()
 			return true
 		}
@@ -1082,15 +1339,16 @@ export function controller({
 			case 'error':
 				throw new PublicError(single(ev.message || 'Ghost reported an error. Run /provider to check your config.').slice(0, 260))
 			case 'done':
-				if (!sawText && state.history.at(-1)?.kind !== 'error') {
+				if (ev.stop_reason === 'error') {
+					record('error', single(ev.message || 'Ghost turn ended with an error.').slice(0, 260))
+				} else if (!sawText && state.history.at(-1)?.kind !== 'error') {
 					record('info', 'Completed with no text output.')
 				}
 				return
 			}
 			onChange()
 		}
-		// Hyperia can close after a single text_delta on a local command.
-		if (!sawText && state.history.at(-1)?.kind === 'user') throw new PublicError('No response from Ghost.')
+		throw new PublicError(sawText ? 'Stream ended unexpectedly before completion.' : 'No response from Ghost.')
 	}
 	async function send(explicitMessage = '') {
 		const isExplicit = typeof explicitMessage === 'string' && explicitMessage.trim().length > 0
@@ -1131,6 +1389,17 @@ export function controller({
 		state.busy = false
 		state.busyLabel = ''
 		state.notice = readyNotice
+		onChange()
+	}
+	function detach() {
+		const job = active
+		if (!job) return
+		job.abort.abort()
+		active = null
+		widget = null
+		state.waiting = false
+		state.busy = false
+		state.busyLabel = ''
 		onChange()
 	}
 	async function stop() {
@@ -1328,6 +1597,11 @@ export function controller({
 		if (mode === 'motion') { state.motion = !state.motion; return }
 		if (mode === 'align') { state.menuAlign = state.menuAlign === 'center' ? 'left' : 'center'; return }
 		if (mode === 'back') {
+			if (state.mode === 'sessions') {
+				const ret = state.session.returnMode || 'pick'
+				if (ret === 'agent') return activate('agent')
+				return switchTo(ret)
+			}
 			if (state.mode === 'add_profile') {
 				return activate(state.addProfile.returnMode || 'pick')
 			}
@@ -1342,6 +1616,29 @@ export function controller({
 			const ret = state.config.returnMode || 'pick'
 			if (ret === 'config') return openConfigHub('pick')
 			return switchTo(ret)
+		}
+		if (mode === 'sessions') return openSessions()
+		if (mode === 'sessions:new') return createNewSession()
+		if (mode === 'sessions:toggle') {
+			state.session.view = state.session.view === 'sessions' ? 'workspaces' : 'sessions'
+			state.session.index = 0
+			set('')
+			onChange()
+			return
+		}
+		if (mode === 'ws_pin') return mutateSelectedWorkspace('pin')
+		if (mode === 'ws_forget') return mutateSelectedWorkspace('forget')
+		if (mode.startsWith('session:')) {
+			const idx = Number(mode.slice(8))
+			const rows = filteredSessionRows()
+			if (rows[idx]) return resumeSelectedSession(rows[idx])
+			return
+		}
+		if (mode.startsWith('ws:')) {
+			const idx = Number(mode.slice(3))
+			const rows = filteredSessionRows()
+			if (rows[idx]) return selectWorkspaceInSessions(rows[idx])
+			return
 		}
 		if (mode === 'add_agent') return openAddProfile('agent')
 		if (mode === 'add_shell') return openAddProfile('shell', state.addProfile.defaultBaseShell || '')
@@ -1448,7 +1745,7 @@ export function controller({
 			state.choices = nextChoices
 			state.choiceMeta = nextMeta
 			if (state.input === initialText && state.choices.length &&
-				(mode === 'restore' || (live && mode !== 'web' && !state.choices.includes(state.input)))) set(state.choices[0])
+				((mode === 'restore' && !state.choices.includes(state.input)) || (live && mode !== 'web' && !state.choices.includes(state.input)))) set(state.choices[0])
 			state.choiceIndex = state.choices.indexOf(state.input)
 		} catch { /* An unavailable catalog never blocks a typed profile. */ } finally {
 			if (id === generation) {
@@ -1661,6 +1958,37 @@ export function controller({
 			return
 		}
 
+		// ── /sessions view ───────────────────────────────────────────────────
+		if (state.mode === 'sessions') {
+			if (name === 'escape') return activate('back')
+			if (name === 'tab') return activate('sessions:toggle')
+			const rows = filteredSessionRows()
+			if (name === 'up' || name === 'down' || name === 'pageup' || name === 'pagedown') {
+				const n = rows.length
+				if (n > 0) {
+					const dir = name === 'up' || name === 'pageup' ? -1 : 1
+					const step = name === 'pageup' || name === 'pagedown' ? Math.max(1, page) : 1
+					state.session.index = name === 'pageup' || name === 'pagedown'
+						? clamp(state.session.index + dir * step, 0, n - 1)
+						: (state.session.index + dir + n) % n
+				}
+				return
+			}
+			if (enter) {
+				const item = rows[state.session.index]
+				if (!item) return createNewSession()
+				return state.session.view === 'workspaces'
+					? selectWorkspaceInSessions(item)
+					: resumeSelectedSession(item)
+			}
+			if (!state.input && text.toLowerCase() === 'n') return createNewSession()
+			if (!state.input && text.toLowerCase() === 'p') return mutateSelectedWorkspace('pin')
+			if (!state.input && text.toLowerCase() === 'f') return mutateSelectedWorkspace('forget')
+			edit(text, name, ctrl)
+			state.session.index = 0
+			return
+		}
+
 		// ── /services view ───────────────────────────────────────────────────
 		if (state.mode === 'services') {
 			if (name === 'escape') return activate('back')
@@ -1717,6 +2045,9 @@ export function controller({
 			else if (text) { switchTo('chat'); edit(text) }
 			return
 		}
+		if (state.mode === 'agent' && ctrl && name === 'o') {
+			return openSessions('agent')
+		}
 		if ((state.mode === 'shell' || state.mode === 'agent') && ctrl && name === 'e') {
 			return openEditSelectedProfile()
 		}
@@ -1748,5 +2079,5 @@ export function controller({
 		}
 		if (changed) onChange()
 	}
-	return {state, key, connect, stop, activate, setDefaults, openAddProfile}
+	return {state, key, connect, stop, detach, activate, setDefaults, openAddProfile}
 }

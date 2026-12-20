@@ -31,113 +31,157 @@ const SS3_MAP = {
 	R: 'f3'
 }
 
-export function decodeVtInput(chunk) {
-	const events = []
-	const data = String(chunk ?? '')
-	let i = 0
-	while (i < data.length) {
-		const ch = data[i]
-		const code = data.charCodeAt(i)
+const MAX_PENDING = 256
 
-		// Escape sequence
-		if (code === 0x1b) {
-			if (i + 1 >= data.length) {
+/**
+ * Stateful VT/ANSI input decoder for xterm.js `term.onData(chunk)`.
+ * Buffers incomplete ESC/CSI/SGR/bracketed-paste sequences and split UTF-16
+ * surrogate pairs across chunks so a split `\x1b[200~` paste never leaks a
+ * live Enter key.
+ */
+export function createVtDecoder() {
+	let pending = ''
+
+	function feed(chunk) {
+		const events = []
+		const data = pending + String(chunk ?? '')
+		pending = ''
+		let i = 0
+		while (i < data.length) {
+			const code = data.charCodeAt(i)
+
+			// Escape sequence
+			if (code === 0x1b) {
+				if (i + 1 >= data.length) {
+					// Lone ESC at end of chunk: emit immediately so Esc key stays snappy.
+					events.push({type: 'key', ch: '', key: {name: 'escape'}})
+					i++
+					continue
+				}
+				const next = data[i + 1]
+				// CSI: ESC [ ...
+				if (next === '[') {
+					const rest = data.slice(i)
+					// SGR mouse: ESC [ < btn ; x ; y (M|m)
+					if (data[i + 2] === '<') {
+						const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(rest)
+						if (m) {
+							events.push({
+								type: 'mouse',
+								button: Number(m[1]),
+								x: Number(m[2]),
+								y: Number(m[3]),
+								press: m[4] === 'M'
+							})
+							i += m[0].length
+							continue
+						}
+						if (/^\x1b\[<[0-9;]*$/.test(rest) && rest.length < MAX_PENDING) {
+							pending = rest
+							break
+						}
+					}
+					const m = /^\x1b\[([0-9;]*[A-Za-z~])/.exec(rest)
+					if (m) {
+						const body = m[1]
+						if (body === 'Z') {
+							events.push({type: 'key', ch: '', key: {name: 'tab', shift: true}})
+							i += m[0].length
+							continue
+						}
+						const direct = CSI_MAP[body]
+						if (direct) {
+							events.push({type: 'key', ch: '', key: {name: direct}})
+						} else {
+							const tail = body.replace(/^\d+;\d+/, '')
+							const mapped = CSI_MAP[tail]
+							if (mapped) events.push({type: 'key', ch: '', key: {name: mapped}})
+						}
+						i += m[0].length
+						continue
+					}
+					// Incomplete CSI prefix (e.g. split `\x1b[20` + `0~`): buffer for next chunk.
+					if (/^\x1b\[[0-9;<?]*$/.test(rest) && rest.length < MAX_PENDING) {
+						pending = rest
+						break
+					}
+					i += 2
+					continue
+				}
+				// SS3: ESC O <letter>
+				if (next === 'O') {
+					if (i + 2 >= data.length) {
+						pending = data.slice(i)
+						break
+					}
+					const mapped = SS3_MAP[data[i + 2]]
+					if (mapped) events.push({type: 'key', ch: '', key: {name: mapped}})
+					i += 3
+					continue
+				}
+				// Bare Escape followed by another char: treat as escape key
 				events.push({type: 'key', ch: '', key: {name: 'escape'}})
 				i++
 				continue
 			}
-			const next = data[i + 1]
-			// CSI: ESC [ ...
-			if (next === '[') {
-				// SGR mouse: ESC [ < btn ; x ; y (M|m)
-				if (data[i + 2] === '<') {
-					const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(data.slice(i))
-					if (m) {
-						events.push({
-							type: 'mouse',
-							button: Number(m[1]),
-							x: Number(m[2]),
-							y: Number(m[3]),
-							press: m[4] === 'M'
-						})
-						i += m[0].length
-						continue
-					}
-				}
-				const m = /^\x1b\[([0-9;]*[A-Za-z~])/.exec(data.slice(i))
-				if (m) {
-					const body = m[1]
-					if (body === 'Z') {
-						events.push({type: 'key', ch: '', key: {name: 'tab', shift: true}})
-						i += m[0].length
-						continue
-					}
-					// Strip modifier prefix like "1;2A" -> "A" for simple nav keys
-					const direct = CSI_MAP[body]
-					if (direct) {
-						events.push({type: 'key', ch: '', key: {name: direct}})
-					} else {
-						const tail = body.replace(/^\d+;\d+/, '')
-						const mapped = CSI_MAP[tail]
-						if (mapped) events.push({type: 'key', ch: '', key: {name: mapped}})
-					}
-					i += m[0].length
-					continue
-				}
-				i += 2
+
+			// Control characters
+			if (code === 0x0d) {
+				events.push({type: 'key', ch: '\r', key: {name: 'return'}})
+				i++
 				continue
 			}
-			// SS3: ESC O <letter> (xterm F2 = ESC O Q, Home/End = ESC O H / F)
-			if (next === 'O' && i + 2 < data.length) {
-				const mapped = SS3_MAP[data[i + 2]]
-				if (mapped) events.push({type: 'key', ch: '', key: {name: mapped}})
-				i += 3
+			if (code === 0x0a) {
+				events.push({type: 'key', ch: '\n', key: {name: 'enter'}})
+				i++
 				continue
 			}
-			// Bare Escape followed by another char: treat as escape key
-			events.push({type: 'key', ch: '', key: {name: 'escape'}})
-			i++
-			continue
-		}
+			if (code === 0x09) {
+				events.push({type: 'key', ch: '\t', key: {name: 'tab'}})
+				i++
+				continue
+			}
+			if (code === 0x7f || code === 0x08) {
+				events.push({type: 'key', ch: '', key: {name: 'backspace'}})
+				i++
+				continue
+			}
+			if (code >= 0x01 && code <= 0x1a) {
+				const letter = String.fromCharCode(code + 96)
+				events.push({type: 'key', ch: '', key: {name: letter, ctrl: true}})
+				i++
+				continue
+			}
+			if (code < 0x20) {
+				i++
+				continue
+			}
 
-		// Control characters
-		if (code === 0x0d) {
-			events.push({type: 'key', ch: '\r', key: {name: 'return'}})
-			i++
-			continue
-		}
-		if (code === 0x0a) {
-			events.push({type: 'key', ch: '\n', key: {name: 'enter'}})
-			i++
-			continue
-		}
-		if (code === 0x09) {
-			events.push({type: 'key', ch: '\t', key: {name: 'tab'}})
-			i++
-			continue
-		}
-		if (code === 0x7f || code === 0x08) {
-			events.push({type: 'key', ch: '', key: {name: 'backspace'}})
-			i++
-			continue
-		}
-		if (code >= 0x01 && code <= 0x1a) {
-			const letter = String.fromCharCode(code + 96)
-			events.push({type: 'key', ch: '', key: {name: letter, ctrl: true}})
-			i++
-			continue
-		}
-		if (code < 0x20) {
-			i++
-			continue
-		}
+			// Split high surrogate at end of chunk: wait for low surrogate in next chunk.
+			if (code >= 0xd800 && code <= 0xdbff && i + 1 >= data.length) {
+				pending = data[i]
+				break
+			}
 
-		// Printable Unicode (handle surrogate pairs safely)
-		const cp = data.codePointAt(i)
-		const step = cp > 0xffff ? 2 : 1
-		const glyph = data.slice(i, i + step)
-		events.push({type: 'key', ch: glyph, key: {name: glyph.toLowerCase()}})
-		i += step
+			// Printable Unicode (handle surrogate pairs safely)
+			const cp = data.codePointAt(i)
+			const step = cp > 0xffff ? 2 : 1
+			const glyph = data.slice(i, i + step)
+			events.push({type: 'key', ch: glyph, key: {name: glyph.toLowerCase()}})
+			i += step
+		}
+		return events
 	}
-	return events
+
+	function reset() {
+		pending = ''
+	}
+
+	return {feed, reset}
+}
+
+const sharedDecoder = createVtDecoder()
+
+export function decodeVtInput(chunk) {
+	return sharedDecoder.feed(chunk)
 }

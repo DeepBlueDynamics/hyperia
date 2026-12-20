@@ -49,6 +49,7 @@ fn session_id_from_query_or_bytes(q: &SessionQuery, body: &[u8]) -> Option<Strin
 #[derive(Clone)]
 pub struct GhostState {
     pub sessions: Arc<Mutex<HashMap<String, Arc<Mutex<GhostSession>>>>>,
+    pub store: super::store::GhostStore,
     pub registry: Arc<ToolRegistry>,
     pub ferricula: Arc<FerriculaBackend>,
     pub assets: Arc<AssetStore>,
@@ -58,6 +59,10 @@ pub struct GhostState {
 
 impl GhostState {
     pub fn new(http_port: u16, ghost_token: String) -> Self {
+        Self::with_store(http_port, ghost_token, super::store::GhostStore::open_default())
+    }
+
+    pub fn with_store(http_port: u16, ghost_token: String, store: super::store::GhostStore) -> Self {
         let mut sessions = HashMap::new();
         sessions.insert("default".to_string(), Arc::new(Mutex::new(GhostSession::new(25))));
         let fc_config = load_ferricula_config();
@@ -66,6 +71,7 @@ impl GhostState {
         let assets = Arc::new(AssetStore::new());
         Self {
             sessions: Arc::new(Mutex::new(sessions)),
+            store,
             registry,
             ferricula,
             assets,
@@ -74,7 +80,8 @@ impl GhostState {
         }
     }
 
-    /// Return the isolated session handle for `session_id` (creating it on demand).
+    /// Return the isolated session handle for `session_id` (creating & hydrating from
+    /// the durable store on demand).
     pub async fn session_for(&self, raw_id: Option<&str>) -> (String, Arc<Mutex<GhostSession>>) {
         let sid = normalize_session_id(raw_id);
         let mut map = self.sessions.lock().await;
@@ -101,10 +108,105 @@ impl GhostState {
                 map.remove(&k);
             }
         }
-        let fresh = Arc::new(Mutex::new(GhostSession::new(25)));
+        let mut fresh_sess = GhostSession::new(25);
+        let restored = self.store.load_conversation_messages(&sid);
+        if !restored.is_empty() {
+            fresh_sess.set_messages(restored);
+        }
+        let fresh = Arc::new(Mutex::new(fresh_sess));
         map.insert(sid.clone(), fresh.clone());
         (sid, fresh)
     }
+}
+
+/// Start a turn in a detached background task that pumps every `GhostEvent` into
+/// `state.store` (monotonic journal + live broadcast), so renderer reloads never
+/// abort an in-flight model or tool turn.
+async fn start_durable_turn(
+    state: &GhostState,
+    config: &super::GhostConfig,
+    session_id: &str,
+    workspace: Option<String>,
+    message: String,
+    expected_generation: Option<u64>,
+    idempotency_key: Option<&str>,
+) -> Result<super::store::TurnReceipt, super::store::TurnBeginError> {
+    let receipt = state
+        .store
+        .begin_turn(
+            session_id,
+            workspace.as_deref(),
+            &message,
+            &config.provider,
+            &config.model,
+            expected_generation,
+            idempotency_key,
+        )
+        .await?;
+    if receipt.duplicate {
+        return Ok(receipt);
+    }
+
+    let (sid, session_mutex) = state.session_for(Some(session_id)).await;
+    let store = state.store.clone();
+    let turn_id = receipt.turn_id.clone();
+    let generation = receipt.generation;
+    if let Some(n8_prov) = config.provider.strip_prefix("n8:") {
+        let mut rx = super::n8_runner::run_n8_turn(
+            state.reply_hub.clone(),
+            sid.clone(),
+            n8_prov.to_string(),
+            config.model.clone(),
+            message,
+            config.n8_danger,
+            workspace,
+            config.n8_workspace.clone(),
+        );
+        tokio::spawn(async move {
+            let mut saw_terminal = false;
+            while let Some(event) = rx.recv().await {
+                if matches!(event, GhostEvent::Done { .. } | GhostEvent::Error { .. }) {
+                    saw_terminal = true;
+                }
+                let _ = store.append_ghost_event(&sid, &turn_id, generation, event).await;
+            }
+            if !saw_terminal {
+                store.finish_turn(&sid, &turn_id, generation).await;
+            }
+        });
+    } else {
+        let provider = Arc::new(AnyProvider::from_config(config));
+        let registry = state.registry.clone();
+        let ferricula = state.ferricula.clone();
+        let door_config = config.doors;
+        let context_tokens = config.context_tokens;
+        let mut rx = {
+            let mut session = session_mutex.lock().await;
+            session.run(
+                message,
+                registry,
+                provider,
+                session_mutex.clone(),
+                ferricula,
+                door_config,
+                context_tokens,
+            )
+        };
+        tokio::spawn(async move {
+            let mut saw_terminal = false;
+            while let Some(event) = rx.recv().await {
+                if matches!(event, GhostEvent::Done { .. } | GhostEvent::Error { .. }) {
+                    saw_terminal = true;
+                }
+                let _ = store.append_ghost_event(&sid, &turn_id, generation, event).await;
+            }
+            if !saw_terminal {
+                store.finish_turn(&sid, &turn_id, generation).await;
+            }
+        });
+    }
+
+    Ok(receipt)
 }
 
 /// POST /api/ghost/chat — send a message, get SSE stream back.
@@ -127,6 +229,12 @@ pub async fn ghost_chat(
             };
             let json = serde_json::to_string(&event).unwrap_or_default();
             yield Ok::<_, Infallible>(Event::default().data(json));
+            let done = GhostEvent::Done {
+                stop_reason: "end_turn".into(),
+                turns: 0,
+            };
+            let done_json = serde_json::to_string(&done).unwrap_or_default();
+            yield Ok::<_, Infallible>(Event::default().data(done_json));
         };
         return Sse::new(Box::pin(s));
     }
@@ -146,52 +254,100 @@ pub async fn ghost_chat(
         }
     };
 
-    let (session_id, session_mutex) = state.session_for(req.session_id.as_deref()).await;
-
-    // Nemesis8 (`n8:<provider>`) backend: delegate to `n8 [--danger] --provider <p> run`
-    // inside the explicitly resolved target workspace so the container agent uses its
-    // own Hyperia MCP connector and streams its reply back via `ghost_reply`.
-    if let Some(n8_prov) = config.provider.strip_prefix("n8:") {
-        let rx = super::n8_runner::run_n8_turn(
-            state.reply_hub.clone(),
-            session_id,
-            n8_prov.to_string(),
-            config.model.clone(),
-            req.message,
-            config.n8_danger,
-            req.workspace,
-            config.n8_workspace,
-        );
-        let s = async_stream::stream! {
-            let mut rx = rx;
-            while let Some(event) = rx.recv().await {
+    let session_id = normalize_session_id(req.session_id.as_deref());
+    let receipt = match start_durable_turn(
+        &state,
+        &config,
+        &session_id,
+        req.workspace,
+        req.message,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let s = async_stream::stream! {
+                let event = GhostEvent::Error {
+                    message: err.to_string(),
+                };
                 let json = serde_json::to_string(&event).unwrap_or_default();
                 yield Ok::<_, Infallible>(Event::default().data(json));
-            }
-        };
-        return Sse::new(Box::pin(s));
-    }
-
-    let provider = Arc::new(AnyProvider::from_config(&config));
-    let registry = state.registry.clone();
-    let ferricula = state.ferricula.clone();
-    let door_config = config.doors;
-    let context_tokens = config.context_tokens;
-
-    let rx = {
-        let mut session = session_mutex.lock().await;
-        session.run(req.message, registry, provider, session_mutex.clone(), ferricula, door_config, context_tokens)
-    };
-
-    let s = async_stream::stream! {
-        let mut rx = rx;
-        while let Some(event) = rx.recv().await {
-            let json = serde_json::to_string(&event).unwrap_or_default();
-            yield Ok::<_, Infallible>(Event::default().data(json));
+            };
+            return Sse::new(Box::pin(s));
         }
     };
 
+    let (replay, rx, running) = state
+        .store
+        .subscribe_after(&session_id, receipt.start_seq)
+        .await;
+    let turn_id = receipt.turn_id;
+    let s = stream_session_events(replay, rx, running, Some(turn_id), false);
     Sse::new(Box::pin(s))
+}
+
+fn stream_session_events(
+    replay: Vec<super::store::JournalEvent>,
+    mut rx: tokio::sync::broadcast::Receiver<super::store::JournalEvent>,
+    running: bool,
+    only_turn_id: Option<String>,
+    follow: bool,
+) -> impl Stream<Item = Result<Event, Infallible>> + Send {
+    async_stream::stream! {
+        let mut last_seq: u64 = 0;
+        let mut saw_terminal = false;
+        for rec in replay {
+            if rec.seq <= last_seq {
+                continue;
+            }
+            if let Some(ref tid) = only_turn_id {
+                if &rec.turn_id != tid {
+                    continue;
+                }
+            }
+            last_seq = rec.seq;
+            if let super::store::JournalPayload::Ghost { event } = rec.payload {
+                if matches!(event, GhostEvent::Done { .. } | GhostEvent::Error { .. }) {
+                    saw_terminal = true;
+                }
+                let json = serde_json::to_string(&event).unwrap_or_default();
+                yield Ok::<_, Infallible>(Event::default().id(rec.seq.to_string()).data(json));
+            }
+        }
+        if saw_terminal && !follow {
+            return;
+        }
+        if !running && !follow {
+            return;
+        }
+        loop {
+            match rx.recv().await {
+                Ok(rec) => {
+                    if rec.seq <= last_seq {
+                        continue;
+                    }
+                    if let Some(ref tid) = only_turn_id {
+                        if &rec.turn_id != tid {
+                            continue;
+                        }
+                    }
+                    last_seq = rec.seq;
+                    if let super::store::JournalPayload::Ghost { event } = rec.payload {
+                        let is_term = matches!(event, GhostEvent::Done { .. } | GhostEvent::Error { .. });
+                        let json = serde_json::to_string(&event).unwrap_or_default();
+                        yield Ok::<_, Infallible>(Event::default().id(rec.seq.to_string()).data(json));
+                        if is_term && !follow {
+                            break;
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
 }
 
 /// POST /api/ghost/reply — deliver text from an active n8 Ghost run directly
@@ -289,12 +445,11 @@ pub async fn ghost_debug(
                 Ok(r) if r.status().is_success() => {
                     ollama_reachable = Some(true);
                     if let Ok(j) = r.json::<serde_json::Value>().await {
-                        installed_models = j["models"]
+                        let all_models: Vec<String> = j["models"]
                             .as_array()
                             .map(|arr| {
                                 arr.iter()
                                     .filter_map(|m| m["name"].as_str().map(String::from))
-                                    .take(12)
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -307,10 +462,11 @@ pub async fn ghost_debug(
                         };
                         model_installed = Some(
                             is_cloud
-                                || installed_models
+                                || all_models
                                     .iter()
                                     .any(|m| m.eq_ignore_ascii_case(want) || m.eq_ignore_ascii_case(&want_latest)),
                         );
+                        installed_models = all_models.into_iter().take(24).collect();
                     }
                 }
                 _ => {
@@ -333,6 +489,7 @@ pub async fn ghost_debug(
         "ollama_reachable": ollama_reachable,
         "model_installed": model_installed,
         "installed_models": installed_models,
+        "v2_sessions": true,
         "turns": super::agent::ghost_debug_snapshot(),
     }))
 }
@@ -440,9 +597,11 @@ pub async fn ghost_reset(
     body: axum::body::Bytes,
 ) -> &'static str {
     let sid_opt = session_id_from_query_or_bytes(&q, &body);
-    let (_, session_mutex) = state.session_for(sid_opt.as_deref()).await;
+    let (sid, session_mutex) = state.session_for(sid_opt.as_deref()).await;
+    state.reply_hub.request_stop_for_session(&sid).await;
     let mut session = session_mutex.lock().await;
     session.reset();
+    let _ = state.store.reset_session(&sid).await;
     "ok"
 }
 
@@ -1513,6 +1672,243 @@ pub async fn get_agent_models() -> Json<serde_json::Value> {
     // Cache the nemesis8-derived catalog, then inject the fresh local probes.
     *cache.lock().unwrap() = Some((Instant::now(), val.clone()));
     Json(inject_live(val).await)
+}
+
+// ─── /api/ghost/v2 — Durable workspace-mapped sessions & reload-safe SSE ────
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct V2WorkspacesQuery {
+    #[serde(default)]
+    pub current: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct V2SessionsQuery {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct V2EventsQuery {
+    #[serde(default)]
+    pub after: u64,
+    #[serde(default)]
+    pub follow: Option<u8>,
+}
+
+/// GET /api/ghost/v2/workspaces — pinned, current, then recent directories.
+pub async fn v2_list_workspaces(
+    State(state): State<GhostState>,
+    Query(q): Query<V2WorkspacesQuery>,
+) -> Json<serde_json::Value> {
+    if let Some(ref cur) = q.current {
+        if !cur.trim().is_empty() {
+            let _ = state.store.touch_workspace(cur).await;
+        }
+    }
+    let workspaces = state.store.list_workspaces(q.current.as_deref()).await;
+    Json(serde_json::json!({ "ok": true, "workspaces": workspaces }))
+}
+
+/// POST /api/ghost/v2/workspaces — touch, pin, unpin, or forget a directory shortcut.
+pub async fn v2_mutate_workspace(
+    State(state): State<GhostState>,
+    Json(body): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let action = body["action"].as_str().unwrap_or("touch");
+    let target = body["id"]
+        .as_str()
+        .or_else(|| body["path"].as_str())
+        .unwrap_or("")
+        .trim();
+    if target.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "id or path is required" })),
+        );
+    }
+    match action {
+        "touch" => match state.store.touch_workspace(target).await {
+            Some(ws) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "workspace": ws }))),
+            None => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": "invalid path" }))),
+        },
+        "pin" | "unpin" => match state.store.set_workspace_pinned(target, action == "pin").await {
+            Some(ws) => (StatusCode::OK, Json(serde_json::json!({ "ok": true, "workspace": ws }))),
+            None => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "ok": false, "error": "workspace not found" }))),
+        },
+        "forget" => {
+            if state.store.forget_workspace(target).await {
+                (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+            } else {
+                (StatusCode::NOT_FOUND, Json(serde_json::json!({ "ok": false, "error": "workspace not found" })))
+            }
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": format!("unsupported action '{other}'") })),
+        ),
+    }
+}
+
+/// GET /api/ghost/v2/workspaces/{id}/sessions — sessions mapped to one workspace.
+pub async fn v2_workspace_sessions(
+    State(state): State<GhostState>,
+    Path(workspace_id): Path<String>,
+    Query(q): Query<V2SessionsQuery>,
+) -> Json<serde_json::Value> {
+    let sessions = state
+        .store
+        .list_sessions(Some(&workspace_id), q.q.as_deref())
+        .await;
+    Json(serde_json::json!({ "ok": true, "workspace_id": workspace_id, "sessions": sessions }))
+}
+
+/// GET /api/ghost/v2/sessions — search/list sessions (optionally filtered by workspace_id & q).
+pub async fn v2_list_sessions(
+    State(state): State<GhostState>,
+    Query(q): Query<V2SessionsQuery>,
+) -> Json<serde_json::Value> {
+    let sessions = state
+        .store
+        .list_sessions(q.workspace_id.as_deref(), q.q.as_deref())
+        .await;
+    Json(serde_json::json!({ "ok": true, "sessions": sessions }))
+}
+
+/// POST /api/ghost/v2/sessions — create a new session in a workspace.
+pub async fn v2_create_session(
+    State(state): State<GhostState>,
+    Json(body): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let workspace = body["workspace"].as_str().unwrap_or("").trim();
+    let title = body["title"].as_str();
+    let explicit_id = body["session_id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let session = match explicit_id {
+        Some(sid) => state.store.ensure_session(sid, (!workspace.is_empty()).then_some(workspace), title).await,
+        None => state.store.create_session(workspace, title).await,
+    };
+    (StatusCode::CREATED, Json(serde_json::json!({ "ok": true, "session": session })))
+}
+
+/// POST /api/ghost/v2/sessions/{id}/attach — snapshot state, history, generation & cursor.
+pub async fn v2_attach_session(
+    State(state): State<GhostState>,
+    Path(session_id): Path<String>,
+    body: Option<Json<serde_json::Value>>,
+) -> Json<serde_json::Value> {
+    let workspace = body
+        .as_ref()
+        .and_then(|b| b["workspace"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let session = state.store.ensure_session(&session_id, workspace, None).await;
+    let history = state.store.load_history_entries(&session.id, 160);
+    let running = session.active_turn_id.is_some();
+    Json(serde_json::json!({
+        "ok": true,
+        "session": session,
+        "generation": session.generation,
+        "last_seq": session.last_seq,
+        "running": running,
+        "active_turn_id": session.active_turn_id,
+        "history": history,
+    }))
+}
+
+/// POST /api/ghost/v2/sessions/{id}/turns — start a turn with single-writer + idempotency guard.
+pub async fn v2_start_turn(
+    State(state): State<GhostState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let message = body["message"].as_str().unwrap_or("").trim().to_string();
+    if message.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "message is required" })),
+        );
+    }
+    let Some(config) = super::load_config() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "ok": false, "error": "No agent provider configured." })),
+        );
+    };
+    let workspace = body["workspace"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let expected_gen = body["generation"].as_u64();
+    let idem_key = body["idempotency_key"].as_str();
+    match start_durable_turn(
+        &state,
+        &config,
+        &session_id,
+        workspace,
+        message,
+        expected_gen,
+        idem_key,
+    )
+    .await
+    {
+        Ok(receipt) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "ok": true,
+                "session_id": receipt.session_id,
+                "turn_id": receipt.turn_id,
+                "generation": receipt.generation,
+                "start_seq": receipt.start_seq,
+                "duplicate": receipt.duplicate,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        ),
+    }
+}
+
+/// GET /api/ghost/v2/sessions/{id}/events?after=N — replay + live SSE stream by sequence.
+pub async fn v2_session_events(
+    State(state): State<GhostState>,
+    Path(session_id): Path<String>,
+    Query(q): Query<V2EventsQuery>,
+) -> Sse<Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>> {
+    let (replay, rx, running) = state.store.subscribe_after(&session_id, q.after).await;
+    let follow = q.follow.unwrap_or(0) != 0;
+    let s = stream_session_events(replay, rx, running, None, follow);
+    Sse::new(Box::pin(s))
+}
+
+/// POST /api/ghost/v2/sessions/{id}/cancel — cancel only this session's active turn.
+pub async fn v2_cancel_session(
+    State(state): State<GhostState>,
+    Path(session_id): Path<String>,
+) -> Json<serde_json::Value> {
+    let (sid, session_mutex) = state.session_for(Some(&session_id)).await;
+    state.reply_hub.request_stop_for_session(&sid).await;
+    let session = session_mutex.lock().await;
+    session.request_stop();
+    Json(serde_json::json!({ "ok": true, "session_id": sid, "cancelled": true }))
+}
+
+/// POST /api/ghost/v2/sessions/{id}/reset — bump generation and clear session history.
+pub async fn v2_reset_session(
+    State(state): State<GhostState>,
+    Path(session_id): Path<String>,
+) -> Json<serde_json::Value> {
+    let (sid, session_mutex) = state.session_for(Some(&session_id)).await;
+    state.reply_hub.request_stop_for_session(&sid).await;
+    {
+        let mut session = session_mutex.lock().await;
+        session.reset();
+    }
+    let rec = state.store.reset_session(&sid).await;
+    Json(serde_json::json!({
+        "ok": true,
+        "session_id": sid,
+        "generation": rec.as_ref().map(|r| r.generation).unwrap_or(0),
+    }))
 }
 
 #[cfg(test)]

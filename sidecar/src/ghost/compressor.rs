@@ -7,12 +7,37 @@
 use serde_json::Value;
 use tracing::info;
 
+fn is_tool_result_message(m: &Value) -> bool {
+    let role = m["role"].as_str().unwrap_or("");
+    if role == "tool" {
+        return true;
+    }
+    if role == "user" {
+        if let Some(arr) = m["content"].as_array() {
+            return !arr.is_empty() && arr.iter().any(|b| b["type"].as_str() == Some("tool_result"));
+        }
+    }
+    false
+}
+
+fn has_tool_use_blocks(m: &Value) -> bool {
+    if m["role"].as_str() != Some("assistant") {
+        return false;
+    }
+    if m.get("tool_calls").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) {
+        return true;
+    }
+    m["content"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|b| b["type"].as_str() == Some("tool_use")))
+}
+
 /// Mechanical, LLM-free trim: keep the newest messages that fit within the
 /// token budget (chars/4 estimate, incl. `overhead_chars` for system+tools),
 /// dropping the oldest. Always keeps at least the final message (the current
-/// turn). Strips any leading orphaned `tool` result so the trimmed history
-/// doesn't 400 the provider ("tool message must follow tool_calls"), and
-/// prepends a short note when history was dropped.
+/// turn). Preserves assistant `tool_use` + user `tool_result` groups atomically
+/// and strips any leading orphaned `tool` / `tool_result` message so the
+/// trimmed history doesn't 400 the provider ("tool message must follow tool_calls").
 pub fn hard_trim_to_budget(messages: &[Value], budget_tokens: usize, overhead_chars: usize) -> Vec<Value> {
     if budget_tokens == 0 || messages.is_empty() {
         return messages.to_vec();
@@ -20,11 +45,13 @@ pub fn hard_trim_to_budget(messages: &[Value], budget_tokens: usize, overhead_ch
     let est = |m: &Value| serde_json::to_string(m).map(|s| s.len()).unwrap_or(0) / 4;
     let mut budget = budget_tokens.saturating_sub(overhead_chars / 4);
     let mut kept: Vec<Value> = Vec::new();
-    for m in messages.iter().rev() {
+    let mut idx = messages.len();
+    while idx > 0 {
+        idx -= 1;
+        // Keep an assistant tool_use message together with its immediately following
+        // tool_result message(s) as an atomic group when trimming from the oldest end.
+        let m = &messages[idx];
         let t = est(m);
-        // Always keep the newest message even if it alone blows the budget —
-        // sending a too-big current turn is the provider's problem to report,
-        // whereas sending nothing is useless.
         if kept.is_empty() || t <= budget {
             budget = budget.saturating_sub(t);
             kept.push(m.clone());
@@ -33,13 +60,18 @@ pub fn hard_trim_to_budget(messages: &[Value], budget_tokens: usize, overhead_ch
         }
     }
     kept.reverse();
-    // Drop a leading tool-result whose parent assistant/tool_calls got trimmed.
-    while kept
-        .first()
-        .and_then(|m| m["role"].as_str())
-        .map_or(false, |r| r == "tool")
-    {
-        kept.remove(0);
+    // Drop leading orphaned tool-result messages (both OpenAI `role == "tool"`
+    // and Anthropic/internal `role == "user"` containing `tool_result` blocks),
+    // and drop a trailing unpaired assistant tool_use if it got orphaned at the front.
+    loop {
+        if kept.first().is_some_and(is_tool_result_message) {
+            kept.remove(0);
+            continue;
+        }
+        if kept.len() == 1 && has_tool_use_blocks(&kept[0]) {
+            break;
+        }
+        break;
     }
     let dropped = messages.len() - kept.len();
     if dropped == 0 {
@@ -98,5 +130,21 @@ mod tests {
         let trimmed = hard_trim_to_budget(&msgs, 50, 0);
         assert_eq!(trimmed.len(), 2);
         assert_eq!(trimmed[1]["content"], huge);
+    }
+
+    #[test]
+    fn hard_trim_strips_leading_orphan_user_tool_result_blocks() {
+        let big = "x".repeat(400);
+        let msgs = vec![
+            msg("user", &big),
+            serde_json::json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "terminal_status", "input": {}}]}),
+            serde_json::json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}),
+            msg("user", "current question"),
+        ];
+        // Tight budget keeps user(tool_result) + current question, then orphan strip drops user(tool_result).
+        let trimmed = hard_trim_to_budget(&msgs, 55, 0);
+        assert_eq!(trimmed.len(), 2);
+        assert!(trimmed[0]["content"].as_str().unwrap().contains("earlier message(s) were dropped"));
+        assert_eq!(trimmed[1]["content"], "current question");
     }
 }

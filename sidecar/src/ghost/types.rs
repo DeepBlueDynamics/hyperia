@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// What the SSE stream sends to the Ghost browser window.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum GhostEvent {
     #[serde(rename = "text_delta")]

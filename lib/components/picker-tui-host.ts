@@ -2,7 +2,7 @@ import type {Terminal} from '@xterm/xterm';
 
 import {controller} from '../../cli/tui/controller.mjs';
 import {createRenderer, hitTest} from '../../cli/tui/screen.mjs';
-import {decodeVtInput} from '../../cli/tui/vt-input.mjs';
+import {createVtDecoder} from '../../cli/tui/vt-input.mjs';
 import rpc from '../rpc';
 import {profileFitsPlatform as fitsPlatform} from '../utils/native-shell';
 import {LS_LAST_SHELL, reportLastUsedShell, resolvePickerShell} from '../utils/picker-shell';
@@ -139,6 +139,7 @@ export class PickerTuiHost {
   private cb: PickerTuiHostCallbacks;
   private renderer: TuiRenderer;
   private app: TuiController;
+  private vtDecoder = createVtDecoder();
   private tick: ReturnType<typeof setInterval> | null = null;
   private dirty = true;
   private disposed = false;
@@ -638,7 +639,7 @@ export class PickerTuiHost {
 
   handleData(chunk: string) {
     if (this.disposed) return;
-    const events = decodeVtInput(chunk);
+    const events = this.vtDecoder.feed(chunk);
     const cols = Math.max(1, this.term.cols || 80);
     const rows = Math.max(1, this.term.rows || 24);
     const page = Math.max(1, rows - 9);
@@ -716,7 +717,8 @@ export class PickerTuiHost {
       this.boundEl = null;
     }
     rpc.removeListener('tab workspaces list', this.onWsList);
-    void this.app.stop();
+    this.vtDecoder.reset();
+    this.app.detach();
     try {
       this.term.write('\x1b[?2004l\x1b[?25h\x1b[0m\x1b[2J\x1b[H');
     } catch {

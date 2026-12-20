@@ -123,7 +123,7 @@ function words(str, width) {
 	return result
 }
 export function frame(s, columns, rows, t = 0, layoutOnly = false) {
-	const w = max(1, min(floor(columns), 500)), h = max(1, min(floor(rows), 180))
+	const w = max(1, min(floor(columns), 500)), h = max(1, min(floor(rows), 1000))
 	const grid = Array.from({length: h}, () => new Array(w))
 	const hits = []
 	const put = (x, y, str, fg = C.ink, bg, em = false) => {
@@ -151,7 +151,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		return {grid, hits}
 	}
 	const picker = s.mode === 'pick', chat = s.mode === 'chat'
-	const cfgMode = s.mode === 'config' || s.mode === 'provider' || s.mode === 'hertz' || s.mode === 'services' || s.mode === 'add_profile'
+	const cfgMode = s.mode === 'config' || s.mode === 'provider' || s.mode === 'hertz' || s.mode === 'services' || s.mode === 'add_profile' || s.mode === 'sessions'
 	const edit = !chat && !picker && !cfgMode
 	const selected = s.selected ?? 4
 	const large = h >= 27 && w >= 41
@@ -291,11 +291,21 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		if (h >= 14) {
 			put(inset, 0, '‹ Esc  Picker', C.dim)
 			link(inset, 0, 13, 'pick')
+			if (y === 0) y = 1
 		}
 		const i = actions.indexOf(s.mode)
 		const title = ['Open webpane', 'Shell profile', 'Agent profile', s.live && !s.restoreTitle ? 'Restore in new windows' : 'Saved Tabs'][i]
 		putCol(y++, title, C.mint, undefined, true)
 		if (large && y < base - 3) y++
+		if (!working && s.mode === 'agent' && y < base - 2) {
+			const wsLbl = s.session?.workspaceLabel || 'current folder'
+			const sessTxt = clip(`Sessions ▾  ${wsLbl}`, max(8, bodyWidth - 10))
+			put(start, y, ' '.repeat(bodyWidth), C.ink, C.field)
+			put(start + 1, y, sessTxt, C.mint, C.field)
+			if (bodyWidth >= 24) put(start + bodyWidth - 9, y, '[Ctrl+O]', C.blue, C.field)
+			link(start, y, bodyWidth, 'sessions')
+			y++
+		}
 		if (!working && y < base - 1) {
 			const fieldLbl = s.mode === 'web' ? 'URL' : s.mode === 'restore' ? 'Name' : 'Profile'
 			const fieldPh = s.mode === 'web' ? 'https://' : s.mode === 'restore' ? 'Workspace name' : 'Pick below or type name'
@@ -707,6 +717,58 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					y++
 				}
 			}
+		} else if (s.mode === 'sessions') {
+			const sess = s.session || {}
+			const view = sess.view === 'workspaces' ? 'workspaces' : 'sessions'
+			const wsLbl = sess.workspaceLabel || 'current folder'
+			putCol(y++, view === 'workspaces' ? 'Directories' : `Sessions · ${wsLbl}`, C.mint, undefined, true)
+			if (large && y < base - 3) y++
+			if (y < base - 1) {
+				y = putInlineInput(y, 'Filter', s.input || '', view === 'workspaces' ? 'Filter directories…' : 'Filter sessions…', true)
+				if (y < base - 2) y++
+			}
+			if (y < base - 1) {
+				const acts = [
+					{lbl: view === 'workspaces' ? '[Tab] Sessions' : '[Tab] Directories', col: C.blue, id: 'sessions:toggle'},
+					{lbl: '[N] New session', col: C.mint, id: 'sessions:new'},
+					{lbl: '[P] Pin', col: C.dim, id: 'ws_pin'},
+					{lbl: '[F] Forget', col: C.dim, id: 'ws_forget'}
+				]
+				let ax = start
+				for (const a of acts) {
+					if (ax + a.lbl.length > start + bodyWidth && ax > start) break
+					put(ax, y, a.lbl, a.col)
+					link(ax, y, min(a.lbl.length, w - ax), a.id)
+					ax += a.lbl.length + 2
+				}
+				y += y + 2 < base ? 2 : 1
+			}
+			if (sess.loading) {
+				y = putLoader(y, 'Loading sessions…')
+			} else {
+				const q = (s.input || '').trim().toLowerCase()
+				const rows = view === 'workspaces'
+					? (sess.workspaces || []).filter(wRow => !q || String(wRow.label || '').toLowerCase().includes(q) || String(wRow.display_path || '').toLowerCase().includes(q))
+					: (sess.sessions || []).filter(sRow => !q || String(sRow.title || '').toLowerCase().includes(q) || String(sRow.workspace_path || '').toLowerCase().includes(q))
+				const availRows = max(0, base - y - (s.notice ? 3 : 1))
+				const win = scrollWindow(rows.length, availRows, sess.index ?? 0)
+				if (win.above > 0 && y < base - 1) putCol(y++, `↑ ${win.above} more`, C.low)
+				if (!rows.length && y < base - 1) {
+					putCol(y++, view === 'workspaces' ? 'No saved directories yet.' : 'No sessions yet — press N to start one.', C.dim)
+				}
+				for (let n = win.offset; n < win.offset + win.count && y < base - 1; n++) {
+					const row = rows[n]
+					const curr = n === (sess.index ?? 0)
+					const badge = view === 'workspaces'
+						? ((row.pinned ? '★ ' : '') + (row.active_count ? `● ${row.active_count} active` : `${row.session_count || 0} sess`))
+						: (row.active_turn_id ? '● running' : `${row.message_count || 0} msg`)
+					const title = view === 'workspaces' ? (row.label || row.display_path) : (row.title || row.id)
+					const lineText = `${curr ? '› ' : '  '}${title}${badge ? '  ' + badge : ''}`
+					link(start, y, bodyWidth, (view === 'workspaces' ? 'ws:' : 'session:') + n)
+					putCol(y++, lineText, curr ? C.mint : C.dim, curr ? '12332f' : undefined, curr)
+				}
+				if (win.below > 0 && y < base - 1) putCol(y++, `↓ ${win.below} more`, C.low)
+			}
 		}
 	} else {
 		if (h >= 14) {
@@ -761,7 +823,12 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		const header = shelf === 6 ? base + 1 : base
 		const name = working && w >= 44 ? 'Hyperia · working' : 'Hyperia'
 		put(inset, header, '◆ ' + name, C.mint, undefined, true)
-		const provName = providerLabel(s.provider || 'ollama')
+		const prov = s.provider || 'ollama'
+		const provName = prov === 'ollama'
+			? (String(s.model || '').toLowerCase().endsWith('cloud')
+				? (String(s.endpoint || '').includes('ollama.com') ? 'Ollama Cloud · Direct' : 'Cloud via Ollama')
+				: 'Ollama · Local')
+			: providerLabel(prov)
 		const model = (!s.live ? 'Demo  ·  ' : '') + (['Checking…', 'Offline', 'Unconfigured'].includes(s.model) ? s.model : provName + (s.model ? ' / ' + s.model : ''))
 		const clippedModel = clip(model, w - inset * 2 - name.length - 4)
 		const modelLen = cells(clippedModel).length

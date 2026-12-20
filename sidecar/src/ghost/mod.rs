@@ -7,6 +7,7 @@ pub mod ferricula;
 pub mod n8_runner;
 pub mod provider;
 pub mod registry;
+pub mod store;
 pub mod types;
 pub mod widget;
 pub mod gpu;

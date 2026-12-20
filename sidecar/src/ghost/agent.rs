@@ -144,6 +144,9 @@ pub struct GhostSession {
     turn: usize,
     max_turns: usize,
     state: SessionState,
+    /// Monotonic generation bumped on `reset()` so late writes from an older
+    /// turn can never clobber a freshly reset session.
+    generation: u64,
     /// Cumulative tool calls across all messages this conversation — drives throttle tier.
     tool_call_count: usize,
     /// Recent (name+input, output) pairs for repeat detection — persists across messages.
@@ -168,6 +171,7 @@ impl GhostSession {
             turn: 0,
             max_turns,
             state: SessionState::Idle,
+            generation: 0,
             tool_call_count: 0,
             recent_calls: Vec::new(),
             door_state: crate::doors::DoorState::new(crate::doors::Surface::Ghost),
@@ -175,6 +179,10 @@ impl GhostSession {
             window_closed: Arc::new(AtomicBool::new(false)),
             pending_injects: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Queue a user message to be picked up by the running agent loop on
@@ -253,6 +261,7 @@ impl GhostSession {
         let messages = self.messages.clone();
         let max_turns = self.max_turns;
         let turn_start = self.turn;
+        let run_gen = self.generation;
         let initial_tool_call_count = self.tool_call_count;
         let initial_recent_calls = self.recent_calls.clone();
         let initial_door_state = self.door_state.clone();
@@ -278,24 +287,27 @@ impl GhostSession {
             ).await;
             match result {
                 Ok((final_messages, stop_reason, final_tool_call_count, final_recent_calls, final_door_state)) => {
-                    // Write the full conversation history and throttle state back to the session
+                    // Guard commit by generation so a late write can never overwrite a reset().
                     let mut session = session_mutex.lock().await;
-                    session.set_messages(final_messages);
-                    session.set_throttle_state(final_tool_call_count, final_recent_calls);
-                    session.set_door_state(final_door_state);
-                    session.set_state(SessionState::Completed(stop_reason));
+                    if session.generation == run_gen {
+                        session.set_messages(final_messages);
+                        session.set_throttle_state(final_tool_call_count, final_recent_calls);
+                        session.set_door_state(final_door_state);
+                        session.set_state(SessionState::Completed(stop_reason));
+                    }
                 }
                 Err(e) => {
-                    let _ = tx
-                        .send(GhostEvent::Error {
-                            message: e.to_string(),
-                        })
-                        .await;
+                    let msg = e.to_string();
+                    {
+                        let mut session = session_mutex.lock().await;
+                        if session.generation == run_gen {
+                            session.set_state(SessionState::Error(msg.clone()));
+                        }
+                    }
+                    let _ = tx.send(GhostEvent::Error { message: msg }).await;
                 }
             }
-        });
-
-        rx
+        }); rx
     }
 
     /// Update messages after the agent loop completes.
@@ -319,13 +331,14 @@ impl GhostSession {
     }
 
     pub fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.messages.clear();
         self.turn = 0;
         self.state = SessionState::Idle;
         self.tool_call_count = 0;
         self.recent_calls.clear();
         self.door_state = crate::doors::DoorState::new(crate::doors::Surface::Ghost);
-        self.stop_requested.store(false, Ordering::Relaxed);
+        self.stop_requested.store(true, Ordering::Relaxed);
         self.window_closed.store(false, Ordering::Relaxed);
     }
 }
@@ -421,14 +434,14 @@ async fn run_loop(
     door_state.set_enabled(doors_enabled);
     door_state.set_cap(door_config.cap);
 
-    // Progressive throttle counters — seeded from session so they persist across messages.
-    // Reset only when the user explicitly resets the conversation.
-    let mut tool_call_count: usize = initial_tool_call_count;
-    let mut screen_poll_streak: usize = 0; // consecutive iterations where ONLY terminal_screen was called (resets per message)
-    let mut view_open_count: usize = 0; // panes/tabs/windows created this message — runaway-open guard (resets per message)
+    // Per-turn runaway throttle counters (reset each user turn so long sessions don't wedge).
+    let _ = (initial_tool_call_count, initial_recent_calls);
+    let mut tool_call_count: usize = 0;
+    let mut screen_poll_streak: usize = 0; // consecutive iterations where ONLY terminal_screen was called
+    let mut view_open_count: usize = 0; // panes/tabs/windows created this message — runaway-open guard
 
-    // Track recent tool calls for repeat detection — seeded from session
-    let mut recent_calls: Vec<(String, String)> = initial_recent_calls;
+    // Track recent tool calls for repeat detection (per turn)
+    let mut recent_calls: Vec<(String, String)> = Vec::new();
 
     // Recall memories from Ferricula before the first model call
     let mut system = SYSTEM_PROMPT.to_string();
@@ -1024,7 +1037,7 @@ After cleanup, reply to the human and end the turn."
                     if is_repeat {
                         ferricula.remember(
                             &format!("Tool '{}' looped — same input produced same output twice. May be broken or stuck. Input: {}",
-                                tool.name, &input.to_string()[..input.to_string().len().min(200)]),
+                                tool.name, input.to_string().chars().take(200).collect::<String>()),
                             "tool-health",
                         ).await;
                     }
