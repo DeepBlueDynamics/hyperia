@@ -136,7 +136,13 @@ pub struct ChatRequest {
     /// keep isolated conversation histories and cancellation flags.
     #[serde(default)]
     pub session_id: Option<String>,
-    /// Explicit target workspace directory for `n8:<provider>` turns.
+    /// Explicit target workspace directory for `n8:<provider>` and session turns.
     #[serde(default)]
     pub workspace: Option<String>,
+    /// Optional expected session generation for stale-write protection.
+    #[serde(default)]
+    pub generation: Option<u64>,
+    /// Optional per-turn idempotency key so retries never duplicate execution.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }

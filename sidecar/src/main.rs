@@ -2666,16 +2666,19 @@ async fn post_perm_respond(State(state): State<AppState>, body: String) -> (Stat
             }
             // Always notify the requesting agent of the approval/denial outcome
             // so it never sits waiting for the human to relay it.
+            let (outcome_msg, _) = build_approval_outcome(&req, allow, &delivery_operations);
             let _ = notify_approval_outcome(&state.bridge, &req, allow, &delivery_operations).await;
             let _ = state
                 .bridge
                 .notify(serde_json::json!({
                     "type": "PermissionResolved",
                     "id": req.id,
+                    "requester": req.requester,
                     "targetPane": req.target_pane,
                     "requesterPane": req.requester_pane,
                     "action": req.action,
                     "decision": if allow { "allow" } else { "deny" },
+                    "message": outcome_msg,
                 }))
                 .await;
             (StatusCode::OK, serde_json::json!({"ok": true, "operations": delivery_operations}).to_string())

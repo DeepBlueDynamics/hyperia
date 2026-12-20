@@ -394,7 +394,7 @@ impl GhostStore {
             .entry(sid.clone())
             .and_modify(|s| {
                 if let Some(ref w) = ws_rec {
-                    if s.workspace_id.is_empty() || s.workspace_id == "ws_unassigned" {
+                    if s.workspace_id.is_empty() || s.workspace_id == "ws_unassigned" || s.message_count == 0 {
                         s.workspace_id = w.id.clone();
                         s.workspace_path = w.display_path.clone();
                     }

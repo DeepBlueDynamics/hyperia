@@ -134,3 +134,23 @@ test('Main picker shows Harness and Sessions cards, Harness excludes sessions, a
 		globalThis.fetch = origFetch
 	}
 })
+
+test('Ghost approval wake-up records notice in transcript and /cd rotates session when prior dir had messages', async () => {
+	const app = controller({
+		motion: false,
+		sessionId: 'pane-alpha',
+		getWorkspace: () => '/workspace/hyperia'
+	})
+	app.notifyApproval('[Hyperia] Your request was approved (message:agent:nemesis8/n8-nimble-weasel).', true)
+	assert.equal(app.state.history.at(-1)?.kind, 'info')
+	assert.ok(app.state.history.at(-1)?.text.includes('approved'))
+	assert.ok(app.state.notice.includes('approved'))
+
+	// Switching directory after history exists rotates sid so old dir history stays isolated
+	const prevSid = app.state.session.id
+	await app.activate('chat')
+	for (const ch of '/cd /workspace/dbd-site') await app.key(ch, {name: ch})
+	await enter(app)
+	assert.equal(app.state.session.workspaceLabel, 'dbd-site')
+	assert.notEqual(app.state.session.id, prevSid)
+})

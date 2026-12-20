@@ -329,16 +329,16 @@ export default class Term extends React.PureComponent<
       getWorkspace: () => (this.props as any).sessionCwd || (this.props as any).cwd || '',
       getProfiles: () => (this.props as any).profiles || [],
       getDefaultProfile: () => (this.props as any).defaultProfile || undefined,
-      launchProfile: (profile: string) => {
+      launchProfile: (profile: string, cwd?: string) => {
         rpc.emit('new', {
           isNewGroup: false,
-          cwd: (this.props as any).sessionCwd || (this.props as any).cwd,
+          cwd: cwd || (this.props as any).sessionCwd || (this.props as any).cwd,
           activeUid: this.props.uid,
           profile,
           groupUid: (this.props as any).groupUid
         });
       },
-      launchN8Provider: (provider: string, n8Path?: string) => {
+      launchN8Provider: (provider: string, n8Path?: string, cwd?: string) => {
         const bin = n8Path || 'n8';
         const args = ['--provider', provider, 'interactive'];
         const useCmdWrap = isWindows && (!n8Path || /\.(cmd|bat)$/i.test(n8Path));
@@ -346,7 +346,7 @@ export default class Term extends React.PureComponent<
         const shellArgs = useCmdWrap ? ['/c', bin, ...args] : args;
         rpc.emit('new', {
           isNewGroup: false,
-          cwd: (this.props as any).sessionCwd || (this.props as any).cwd,
+          cwd: cwd || (this.props as any).sessionCwd || (this.props as any).cwd,
           activeUid: this.props.uid,
           profile: `n8: ${provider}`,
           shell: launchShell,
@@ -354,13 +354,13 @@ export default class Term extends React.PureComponent<
           groupUid: (this.props as any).groupUid
         } as any);
       },
-      launchLocalAgent: (name: string, binPath: string) => {
+      launchLocalAgent: (name: string, binPath: string, cwd?: string) => {
         const useCmdWrap = isWindows && (!binPath.includes('\\') || /\.(cmd|bat)$/i.test(binPath));
         const launchShell = useCmdWrap ? 'C:\\Windows\\System32\\cmd.exe' : binPath;
         const shellArgs = useCmdWrap ? ['/c', binPath] : [];
         rpc.emit('new', {
           isNewGroup: false,
-          cwd: (this.props as any).sessionCwd || (this.props as any).cwd,
+          cwd: cwd || (this.props as any).sessionCwd || (this.props as any).cwd,
           activeUid: this.props.uid,
           profile: name,
           shell: launchShell,
@@ -368,12 +368,12 @@ export default class Term extends React.PureComponent<
           groupUid: (this.props as any).groupUid
         } as any);
       },
-      runTerminalCommand: (command: string) => {
+      runTerminalCommand: (command: string, cwd?: string) => {
         const launchShell = isWindows ? 'C:\\Windows\\System32\\cmd.exe' : '/bin/sh';
         const shellArgs = isWindows ? ['/k', command] : ['-lc', `${command}; exec \${SHELL:-/bin/sh}`];
         rpc.emit('new', {
           splitDirection: 'VERTICAL',
-          cwd: (this.props as any).sessionCwd || (this.props as any).cwd,
+          cwd: cwd || (this.props as any).sessionCwd || (this.props as any).cwd,
           activeUid: this.props.uid,
           profile: command.split(/\s+/)[0] || 'Shell',
           shell: launchShell,

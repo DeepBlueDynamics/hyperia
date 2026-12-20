@@ -839,8 +839,11 @@ function handleCommand(msg: Record<string, unknown>) {
     case 'PermissionResolved': {
       const payload = {
         id: msg.id as string,
+        requester: (msg.requester as string) || undefined,
+        action: (msg.action as string) || undefined,
         targetPane: msg.targetPane as string,
-        decision: (msg.decision as string) || 'deny'
+        decision: (msg.decision as string) || 'deny',
+        message: (msg.message as string) || undefined
       };
       for (const w of (app as any).getWindows?.() || []) {
         if (w?.rpc) w.rpc.emit('permission resolved', payload);

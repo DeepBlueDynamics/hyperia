@@ -123,10 +123,10 @@ export interface PickerTuiHostCallbacks {
   getWorkspace?: () => string;
   getProfiles: () => any[];
   getDefaultProfile: () => string | undefined;
-  launchProfile: (profile: string) => void;
-  launchN8Provider: (provider: string, n8Path?: string) => void;
-  launchLocalAgent: (name: string, binPath: string) => void;
-  runTerminalCommand: (command: string) => void;
+  launchProfile: (profile: string, cwd?: string) => void;
+  launchN8Provider: (provider: string, n8Path?: string, cwd?: string) => void;
+  launchLocalAgent: (name: string, binPath: string, cwd?: string) => void;
+  runTerminalCommand: (command: string, cwd?: string) => void;
   submitUrl: (url: string) => void;
   openUrlInPane: (url: string) => void;
   getDefaultBaseShell: () => string;
@@ -152,6 +152,16 @@ export class PickerTuiHost {
   private pendingCustom: Array<{kind: 'shell' | 'agent'; name: string}> = [];
   private pendingRemoved: Set<string> = new Set();
   private onWsList: (payload: {rows?: Array<{name: string; updatedAt?: string}>}) => void;
+  private onPermResolved: (payload: {
+    targetPane: string;
+    decision: string;
+    id?: string;
+    requester?: string;
+    action?: string;
+    message?: string;
+  }) => void;
+  private paneStorageKey = '';
+  private lastPersisted = '';
   private downPos: {x: number; y: number} | null = null;
   private boundEl: HTMLElement | null = null;
   private onDomMouseDown = (e: MouseEvent) => {
@@ -200,7 +210,7 @@ export class PickerTuiHost {
       this.paint();
       return;
     }
-    if (['shell', 'agent', 'web', 'restore', 'provider', 'config', 'add_profile'].includes(mode)) {
+    if (['shell', 'agent', 'sessions', 'web', 'restore', 'provider', 'config', 'add_profile'].includes(mode)) {
       e.preventDefault();
       void this.app.key('', {name: e.deltaY < 0 ? 'up' : 'down'}, 1);
       this.dirty = true;
@@ -234,12 +244,29 @@ export class PickerTuiHost {
 
     const origin = () => `http://localhost:${process.env.HYPERIA_PORT || '9800'}`;
     const defaults = this.computeDefaults();
+    this.paneStorageKey = cb.sessionId ? `hyperia.picker.pane.${cb.sessionId}` : '';
+    let restoredSid = cb.sessionId || '';
+    let restoredWorkspace = '';
+    if (this.paneStorageKey) {
+      try {
+        const raw = window.sessionStorage.getItem(this.paneStorageKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (typeof parsed?.sid === 'string' && parsed.sid.trim()) restoredSid = parsed.sid.trim();
+          if (typeof parsed?.workspace === 'string' && parsed.workspace.trim()) {
+            restoredWorkspace = parsed.workspace.trim();
+          }
+        }
+      } catch {
+        /* sessionStorage unavailable */
+      }
+    }
 
     this.app = controller({
       live: true,
       inlineConfig: true,
-      sessionId: cb.sessionId || '',
-      getWorkspace: () => cb.getWorkspace?.() || '',
+      sessionId: restoredSid,
+      getWorkspace: () => restoredWorkspace || cb.getWorkspace?.() || '',
       motion: readStoredMotion(),
       sidecarOrigin: origin(),
       initialState: {
@@ -254,6 +281,7 @@ export class PickerTuiHost {
       open: (mode: string, value: string) => this.handleOpen(mode, value),
       onChange: () => {
         this.dirty = true;
+        this.persistPaneSession();
       }
     } as any);
 
@@ -261,7 +289,16 @@ export class PickerTuiHost {
       this.savedWorkspaces = Array.isArray(rows) ? rows : [];
       this.syncDefaults();
     };
+    this.onPermResolved = (payload) => {
+      if (this.disposed) return;
+      if (payload?.requester === 'agent:Ghost 👻' && payload.message) {
+        this.app.notifyApproval(payload.message, payload.decision === 'allow');
+        this.dirty = true;
+        this.paint();
+      }
+    };
     rpc.on('tab workspaces list', this.onWsList);
+    rpc.on('permission resolved', this.onPermResolved);
     try {
       rpc.emit('list tab workspaces');
     } catch {
@@ -465,7 +502,7 @@ export class PickerTuiHost {
     if (mode === 'run_command') {
       const cmd = value.trim();
       if (!cmd) return null;
-      this.cb.runTerminalCommand(cmd);
+      this.cb.runTerminalCommand(cmd, this.activeCwd());
       return `Opened terminal to run: ${cmd}`;
     }
     if (mode === 'web') {
@@ -563,11 +600,11 @@ export class PickerTuiHost {
       }
       writeStore(LS_LAST_SHELL, value);
       reportLastUsedShell(value);
-      this.cb.launchProfile(value);
+      this.cb.launchProfile(value, this.activeCwd());
       return null;
     }
     if (mode === 'agent') {
-      if (value === ADD_AGENT_LABEL) {
+      if (value === ADD_AGENT_LABEL || value === '+ add an agent') {
         this.app.openAddProfile('agent');
         return null;
       }
@@ -577,7 +614,7 @@ export class PickerTuiHost {
           throw new Error('Invalid Nemesis8 provider name.');
         }
         writeStore(LS_DEFAULT_AGENT, value);
-        this.cb.launchN8Provider(provider, this.n8Path || undefined);
+        this.cb.launchN8Provider(provider, this.n8Path || undefined, this.activeCwd());
         return null;
       }
       writeStore(LS_DEFAULT_AGENT, value);
@@ -587,11 +624,11 @@ export class PickerTuiHost {
       if (!hasProfile) {
         const local = this.localAgents.find((a) => a.name.toLowerCase() === value.toLowerCase());
         if (local) {
-          this.cb.launchLocalAgent(local.name, local.path || local.bin);
+          this.cb.launchLocalAgent(local.name, local.path || local.bin, this.activeCwd());
           return null;
         }
       }
-      this.cb.launchProfile(value);
+      this.cb.launchProfile(value, this.activeCwd());
       return null;
     }
     if (mode === 'restore') {
@@ -603,6 +640,26 @@ export class PickerTuiHost {
       return `Restored ${value}.`;
     }
     return null;
+  }
+
+  private activeCwd(): string | undefined {
+    const ws = String(this.app?.state?.session?.workspace || this.cb.getWorkspace?.() || '').trim();
+    return ws || undefined;
+  }
+
+  private persistPaneSession() {
+    if (!this.paneStorageKey || !this.app?.state?.session) return;
+    const payload = JSON.stringify({
+      sid: String(this.app.state.session.id || ''),
+      workspace: String(this.app.state.session.workspace || '')
+    });
+    if (payload === this.lastPersisted) return;
+    this.lastPersisted = payload;
+    try {
+      window.sessionStorage.setItem(this.paneStorageKey, payload);
+    } catch {
+      /* sessionStorage unavailable */
+    }
   }
 
   private async checkVersion(origin: string): Promise<string> {
@@ -717,6 +774,7 @@ export class PickerTuiHost {
       this.boundEl = null;
     }
     rpc.removeListener('tab workspaces list', this.onWsList);
+    rpc.removeListener('permission resolved', this.onPermResolved);
     this.vtDecoder.reset();
     this.app.detach();
     try {

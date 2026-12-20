@@ -345,8 +345,19 @@ export function controller({
 	async function switchDirectory(rawPath) {
 		const cleanPath = String(rawPath || '').trim()
 		if (!cleanPath) return false
+		const prevWs = state.session.workspace || ''
+		const dirChanged = prevWs.toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '') !==
+			cleanPath.toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '')
 		state.session.workspace = cleanPath
 		state.session.workspaceLabel = folderLabel(cleanPath)
+		// If we already have conversation history in a different directory, rotate to a
+		// fresh session ID so prior-directory turns stay cleanly filed under their own folder.
+		if (dirChanged && state.history.length > 0) {
+			sid = 'sess_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6)
+			state.session.id = sid
+			state.session.generation = 0
+			state.session.lastSeq = 0
+		}
 		if (live) {
 			try {
 				await post('v2/workspaces', {action: 'touch', path: cleanPath})
@@ -1354,6 +1365,10 @@ export function controller({
 		job.sent = true
 		const ws = state.session.workspace || currentWs()
 		const chatBody = ws ? {message, session_id: sid, workspace: ws} : {message, session_id: sid}
+		if (state.session.v2) {
+			chatBody.generation = Number(state.session.generation || 0)
+			chatBody.idempotency_key = 'turn_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8)
+		}
 		const response = await post('chat', chatBody, signal)
 		if (!response.headers.get('content-type')?.includes('text/event-stream')) throw new PublicError('Expected a Ghost event stream.')
 		let sawText = false
@@ -2175,5 +2190,12 @@ export function controller({
 		}
 		if (changed) onChange()
 	}
-	return {state, key, connect, stop, detach, activate, setDefaults, openAddProfile}
+	function notifyApproval(message, allowed = true) {
+		const text = single(message || '')
+		if (!text) return
+		record(allowed ? 'info' : 'error', text)
+		state.notice = text
+		onChange()
+	}
+	return {state, key, connect, stop, detach, notifyApproval, activate, setDefaults, openAddProfile}
 }

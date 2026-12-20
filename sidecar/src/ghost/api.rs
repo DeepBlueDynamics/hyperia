@@ -261,8 +261,8 @@ pub async fn ghost_chat(
         &session_id,
         req.workspace,
         req.message,
-        None,
-        None,
+        req.generation,
+        req.idempotency_key.as_deref(),
     )
     .await
     {
