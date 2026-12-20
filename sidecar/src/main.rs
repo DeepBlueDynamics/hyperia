@@ -1045,7 +1045,7 @@ fn check_inject_cap(addr: &PaneAddress, keys: &str) -> Result<(), (StatusCode, S
 fn delivery_message(state: delivery::State) -> &'static str {
     use delivery::DeliveryState::*;
     match state {
-        AwaitingApproval => "Waiting for the human to approve this in Hyperia; approval sends it automatically. Inspect delivery_status for the outcome.",
+        AwaitingApproval => "Waiting for the human to approve this — the prompt is already visible in Hyperia; approval sends it automatically and you will be notified automatically if you are running in Hyperia. Inspect delivery_status for the outcome — no need to ask the user unless you verify the prompt was unseen or expired.",
         Queued | Submitting => "Queued for delivery; no approval needed. Hyperia sends it shortly (held only while a human is typing in that pane). Inspect delivery_status to confirm.",
         Submitted => "Delivered.",
         Denied => "Not delivered: the human denied it.",
@@ -1924,8 +1924,9 @@ async fn enforce_audio(
                 serde_json::json!({
                     "ok": false,
                     "pending": true,
-                    "message": "The human is considering your audio request in the Hyperia approval prompt. \
-                                Wait a moment and call this again — the grant persists once approved."
+                    "message": "The audio approval prompt is already visible in Hyperia. If you are running \
+                                in Hyperia, you will be notified automatically on approval or denial — no need to ask \
+                                the user unless you verify the prompt was unseen or expired. Once approved, call this again."
                 })
                 .to_string(),
             ))
@@ -1942,11 +1943,10 @@ fn pending_202() -> (StatusCode, String) {
         serde_json::json!({
             "ok": false,
             "pending": true,
-            "message": "The human is considering your request in the Hyperia approval prompt — give them \
-                        a moment (set a short timer and check back). Your command is HELD and will run \
-                        AUTOMATICALLY the instant they approve (you'll see it execute in the pane), or be \
-                        dropped if they deny. Do NOT re-call this tool and do NOT try a workaround — just \
-                        wait. To see the result, read the pane after a bit with terminal_screen."
+            "message": "The approval prompt is already visible in Hyperia. Your command is HELD and will run \
+                        AUTOMATICALLY on approval (and you will be notified automatically if you are running in \
+                        Hyperia), or be dropped on denial. Do NOT re-call this tool, try a workaround, or ask the \
+                        user unless you verify the prompt was unseen or expired."
         })
         .to_string(),
     )
@@ -1961,9 +1961,9 @@ fn pending_retry_202() -> (StatusCode, String) {
         serde_json::json!({
             "ok": false,
             "pending": true,
-            "message": "The human hasn't answered the Hyperia approval prompt yet. Nothing is held: \
-                        once they approve, call this tool AGAIN and it will go through. Give them a \
-                        moment before retrying, and don't work around it."
+            "message": "The approval prompt is already visible in Hyperia. If you are running in Hyperia, you \
+                        will be notified automatically on approval or denial — no need to ask the user unless you \
+                        verify the prompt was unseen or expired. Nothing is held: once approved, call this tool again."
         })
         .to_string(),
     )
@@ -2331,6 +2331,197 @@ async fn post_perm_request(
     (StatusCode::OK, serde_json::json!({"ok": true, "id": req.id}).to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ApprovalNotifyDelivery {
+    PaneNotice(String),
+    Mailbox,
+    LegacyPane(String),
+    LegacyBus,
+    Skipped,
+}
+
+fn build_approval_outcome(
+    req: &perms::PermRequest,
+    allow: bool,
+    delivery_operations: &[delivery::Operation],
+) -> (String, &'static str) {
+    if req.action.starts_with("bind:") {
+        let subject = if allow {
+            "Mailbox binding approved"
+        } else {
+            "Mailbox binding denied"
+        };
+        let body = if allow {
+            format!(
+                "[Hyperia] Your mailbox binding request was approved ({}) for pane {}. You are now bound and will receive pane-addressed mail and notifications automatically.",
+                req.action, req.target_pane
+            )
+        } else {
+            format!(
+                "[Hyperia] ⛔ Your mailbox binding request was denied ({}). Don't retry — ask the human if you still need it.",
+                req.action
+            )
+        };
+        return (body, subject);
+    }
+    if !delivery_operations.is_empty() {
+        let ids = delivery_operations
+            .iter()
+            .map(|op| op.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let subject = "Delivery approval outcome";
+        let body = if allow {
+            format!(
+                "[Hyperia] Your request was approved ({}). Operation(s) {} have been released and will execute automatically — inspect delivery_status for the outcome; do not resend.",
+                req.action, ids
+            )
+        } else {
+            format!(
+                "[Hyperia] ⛔ Your request was denied ({}). Operation(s) {} were cancelled — don't retry; ask the human if you still need it.",
+                req.action, ids
+            )
+        };
+        return (body, subject);
+    }
+    let subject = if allow {
+        "access request approved"
+    } else {
+        "access request denied"
+    };
+    let body = if allow {
+        if req.action.starts_with("create")
+            || req.action == sticky_runs::APPROVAL_ACTION
+            || req.action == browser_open::ACTION
+        {
+            format!(
+                "[Hyperia] Your request was approved ({}). Any held action executes automatically.",
+                req.action
+            )
+        } else {
+            format!(
+                "[Hyperia] Your request was approved ({}). You can proceed now.",
+                req.action
+            )
+        }
+    } else {
+        format!(
+            "[Hyperia] ⛔ Your access request was denied ({}). Don't retry — ask the human if you still need it.",
+            req.action
+        )
+    };
+    (body, subject)
+}
+
+async fn notify_approval_outcome(
+    bridge: &Bridge,
+    req: &perms::PermRequest,
+    allow: bool,
+    delivery_operations: &[delivery::Operation],
+) -> ApprovalNotifyDelivery {
+    let store = messaging::context().ok();
+    notify_approval_outcome_in(bridge, store, req, allow, delivery_operations).await
+}
+
+async fn notify_approval_outcome_in(
+    bridge: &Bridge,
+    store: Option<&messaging::MailContext>,
+    req: &perms::PermRequest,
+    allow: bool,
+    delivery_operations: &[delivery::Operation],
+) -> ApprovalNotifyDelivery {
+    if req.requester.is_empty() || req.requester == "system" {
+        return ApprovalNotifyDelivery::Skipped;
+    }
+    let (outcome, subject) = build_approval_outcome(req, allow, delivery_operations);
+    let is_bind = req.action.starts_with("bind:");
+    let resolved_pane = if is_bind && !req.target_pane.is_empty() {
+        Some(req.target_pane.clone())
+    } else if !req.requester_pane.is_empty() && req.requester_pane != req.target_pane {
+        Some(req.requester_pane.clone())
+    } else if let Some(mail) = store {
+        messaging::bound_pane_for_requester_in(bridge, mail, &req.requester)
+            .await
+            .filter(|pane| is_bind || pane != &req.target_pane)
+    } else {
+        None
+    };
+
+    // Modern canonical requesters (`agent:*`, `pane:*`): prefer a direct in-pane
+    // notice (never steals the 1-shot `msg_notify` mail slot, never types into a
+    // plain shell), and fall back to durable canonical mail whenever the pane is
+    // absent, focus-protected, or non-agent.
+    let canonical = delivery_operations
+        .first()
+        .map(|op| op.requester.as_str())
+        .unwrap_or(req.requester.as_str());
+    if let Ok(recipient) = msgbus::mailbox::Principal::parse(canonical) {
+        if recipient == msgbus::mailbox::Principal::System {
+            return ApprovalNotifyDelivery::Skipped;
+        }
+        if let Some(pane) = resolved_pane.as_deref() {
+            if bridge.deliver_agent_notice(pane, &outcome).await {
+                // On denied retained deliveries, still keep an inbox audit record
+                // without re-arming `msg_notify` (already delivered live in-pane).
+                if !delivery_operations.is_empty() && !allow {
+                    if let Some(mail) = store {
+                        let notice = messaging::PreparedMessage {
+                            sender: messaging::MailActor {
+                                principal: msgbus::mailbox::Principal::System,
+                                label: "Hyperia".into(),
+                                pane: None,
+                                requester: "system".into(),
+                                parent: None,
+                            },
+                            recipient,
+                            recipient_label: req.requester.clone(),
+                            target_pane: None,
+                            subject: subject.into(),
+                            body: outcome,
+                            idempotency_key: Some(format!("approval:{}", req.id)),
+                        };
+                        if messaging::store_approved_in(bridge, mail, &notice).await.is_err() {
+                            tracing::warn!("Could not store approval outcome for request {}", req.id);
+                        }
+                    }
+                }
+                return ApprovalNotifyDelivery::PaneNotice(pane.to_string());
+            }
+        }
+        if let Some(mail) = store {
+            let notice = messaging::PreparedMessage {
+                sender: messaging::MailActor {
+                    principal: msgbus::mailbox::Principal::System,
+                    label: "Hyperia".into(),
+                    pane: None,
+                    requester: "system".into(),
+                    parent: None,
+                },
+                recipient,
+                recipient_label: req.requester.clone(),
+                target_pane: resolved_pane,
+                subject: subject.into(),
+                body: outcome,
+                idempotency_key: Some(format!("approval:{}", req.id)),
+            };
+            if messaging::store_approved_in(bridge, mail, &notice).await.is_err() {
+                tracing::warn!("Could not store approval outcome for request {}", req.id);
+                return ApprovalNotifyDelivery::Skipped;
+            }
+            return ApprovalNotifyDelivery::Mailbox;
+        }
+        return ApprovalNotifyDelivery::Skipped;
+    }
+
+    // Legacy non-canonical display-label requesters.
+    if let Some(pane) = resolved_pane {
+        let _ = bridge.deliver_keys(&pane, &outcome, true).await;
+        return ApprovalNotifyDelivery::LegacyPane(pane);
+    }
+    msgbus::record("Hyperia", "system", "", "", &req.requester, subject, &outcome);
+    ApprovalNotifyDelivery::LegacyBus
+}
+
 async fn post_perm_respond(State(state): State<AppState>, body: String) -> (StatusCode, String) {
     let _gate = delivery_service::WORKFLOW.lock().await;
     let p = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
@@ -2473,60 +2664,9 @@ async fn post_perm_respond(State(state): State<AppState>, body: String) -> (Stat
                     state.bridge.resolve_create_early(&req.requester, false).await;
                 }
             }
-            // Tell the REQUESTING agent the outcome so it learns without the human
-            // relaying it. Gated tool calls return 202 "held — wait", but third-party
-            // CLIs (codex / antigravity) treat that as a hard failure and never retry,
-            // then act as if they still lack access they've since been granted.
-            let outcome = if allow {
-                format!(
-                    "[Hyperia] Your request was approved ({}). Retained operations proceed automatically when eligible. Inspect delivery_status; do not resend with a new key.",
-                    req.action
-                )
-            } else {
-                format!(
-                    "[Hyperia] ⛔ Your access request was denied ({}). Don't retry — ask the human if you still need it.",
-                    req.action
-                )
-            };
-            // Retained operations: mail the requester only on DENIAL. An approved
-            // operation proceeds by itself and its sender already has the result
-            // (MCP reply + delivery_status); mailing "approved" just armed a notice
-            // that used the pane's one notice slot and hid real mail behind it.
-            if !delivery_operations.is_empty() && allow {
-                // Nothing to tell the requester.
-            } else if let Some(operation) = delivery_operations.first() {
-                if let Ok(recipient) = msgbus::mailbox::Principal::parse(&operation.requester) {
-                    let notice = messaging::PreparedMessage {
-                        sender: messaging::MailActor { principal: msgbus::mailbox::Principal::System,
-                            label: "Hyperia".into(), pane: None, requester: "system".into(), parent: None },
-                        recipient, recipient_label: req.requester.clone(),
-                        target_pane: if req.requester_pane.is_empty() { None } else { Some(req.requester_pane.clone()) },
-                        subject: "Delivery approval outcome".into(),
-                        body: format!("{outcome} Operation IDs: {}",
-                            delivery_operations.iter().map(|op| op.id.as_str()).collect::<Vec<_>>().join(", ")),
-                        idempotency_key: Some(format!("approval:{}", req.id)),
-                    };
-                    if messaging::store_approved(&state.bridge, &notice).await.is_err() {
-                        tracing::warn!("Could not store approval outcome for request {}", req.id);
-                    }
-                }
-            } else if req.requester.starts_with("agent:") || req.requester.starts_with("pane:") || req.requester == "system" {
-                // A terminal/expired retained operation is observed through delivery_status.
-                // Never reinterpret canonical requester keys as legacy display labels.
-            } else if !req.requester_pane.is_empty() && req.requester_pane != req.target_pane {
-                // In-pane requester: deliver through the two-phase submit
-                // (deliver_keys) — a raw Keys write with a glued \r races an
-                // Ink/TUI submit and can be swallowed. interrupt=false so it
-                // defers if the human is actively typing there.
-                let _ = state.bridge.deliver_keys(&req.requester_pane, &outcome, true).await;
-            } else if req.requester_pane.is_empty() && !req.requester.is_empty() {
-                // External / agent-token requester: no pane to poke, so the old
-                // code silently dropped the outcome — the very agents request_access
-                // serves never learned they were approved. Drop it in their
-                // message-bus inbox; they'll see it on their next msg_inbox.
-                let subject = if allow { "access request approved" } else { "access request denied" };
-                msgbus::record("Hyperia", "system", "", "", &req.requester, subject, &outcome);
-            }
+            // Always notify the requesting agent of the approval/denial outcome
+            // so it never sits waiting for the human to relay it.
+            let _ = notify_approval_outcome(&state.bridge, &req, allow, &delivery_operations).await;
             let _ = state
                 .bridge
                 .notify(serde_json::json!({
@@ -4744,6 +4884,9 @@ async fn post_note_run(
         .await;
     out["ok"] = serde_json::json!(true);
     out["status"] = serde_json::json!("awaiting_approval");
+    out["message"] = serde_json::json!(
+        "Approval prompt is already visible in Hyperia. If you are running in Hyperia, you will be notified automatically on approval or denial — no need to ask the user unless you verify the prompt was unseen or expired."
+    );
     out["approval"] = serde_json::json!({"id": req.id, "prompt": purpose});
     (StatusCode::OK, out.to_string())
 }
@@ -5766,6 +5909,127 @@ mod browser_open_tests {
             ("POST", "/api/radio/setup/token"),
         ] {
             assert!(!crate::radio_scope_allows_http(m, p), "must deny {m} {p}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod approval_notify_tests {
+    use super::*;
+    use crate::msgbus::mailbox;
+
+    fn test_mail_context(tag: &str) -> (messaging::MailContext, std::path::PathBuf) {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-fixtures")
+            .join(format!(
+                "approval-notify-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = messaging::MailContext {
+            messages: dir.join("messages.jsonl"),
+            reads: dir.join("reads.jsonl"),
+            bindings: mailbox::BindingStore::new(dir.join("bindings.json")).unwrap(),
+            history: mailbox::AgentPaneHistory::new(dir.join("pane-history.json")).unwrap(),
+        };
+        (store, dir)
+    }
+
+    fn perm_req(id: &str, requester: &str, requester_pane: &str, target_pane: &str, action: &str) -> perms::PermRequest {
+        perms::PermRequest {
+            id: id.into(),
+            requester: requester.into(),
+            requester_pane: requester_pane.into(),
+            target_pane: target_pane.into(),
+            action: action.into(),
+            purpose: "test".into(),
+            grant_key: requester.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn all_canonical_approval_flows_auto_notify_instead_of_dropping() {
+        let (store, dir) = test_mail_context("all-flows");
+        let bridge = Bridge::new();
+        let requester = "agent:nemesis8/n8-breezy-tapir";
+        let recipient = mailbox::Principal::parse(requester).unwrap();
+
+        // 1. Retained delivery operation (msg_send / pane_send / terminal_run) on ALLOW
+        let op = delivery::Operation {
+            id: "op_allow_1".into(),
+            requester: requester.into(),
+            target: "agent:nemesis8/n8-merry-eel".into(),
+            kind: "mail".into(),
+            payload: serde_json::json!({}),
+            submit: false,
+            idempotency_key: None,
+            expires_ms: 0,
+            created_ms: 0,
+            state: delivery::State::Queued,
+            consent_id: Some("perm-delivery-allow".into()),
+            outcome: None,
+        };
+        let req_del = perm_req("perm-delivery-allow", requester, "", "agent:nemesis8/n8-merry-eel", "message:agent:nemesis8/n8-merry-eel");
+        let delivered = notify_approval_outcome_in(&bridge, Some(&store), &req_del, true, &[op]).await;
+        assert_eq!(delivered, ApprovalNotifyDelivery::Mailbox);
+
+        // 2. All non-delivery canonical actions (bind:, drive, audio, create*, cap:*, browser_open, sticky:run)
+        let actions = [
+            ("perm-bind", "bind:nemesis8/n8-breezy-tapir", "pane-self", true),
+            ("perm-bind-deny", "bind:nemesis8/n8-breezy-tapir", "pane-self", false),
+            ("perm-drive", "drive", "pane-other", true),
+            ("perm-audio", "audio", "", true),
+            ("perm-create", "create:split", "pane-other", true),
+            ("perm-cap", "cap:telemetry", "", true),
+            ("perm-browser", browser_open::ACTION, "", true),
+            ("perm-sticky", sticky_runs::APPROVAL_ACTION, "sticky:n1", true),
+        ];
+        for (id, action, target, allow) in actions {
+            let req = perm_req(id, requester, "", target, action);
+            let res = notify_approval_outcome_in(&bridge, Some(&store), &req, allow, &[]).await;
+            assert_eq!(res, ApprovalNotifyDelivery::Mailbox, "action {action} (allow={allow}) must notify");
+        }
+
+        // Verify every single one landed in the canonical mailbox.
+        let inbox = mailbox::inbox(&store.messages, &store.reads, &recipient, None, true, 100).unwrap();
+        assert_eq!(inbox.len(), 9, "all 9 approval notifications must be persisted");
+        assert!(inbox.iter().any(|m| m.body.contains("op_allow_1") && m.body.contains("approved")));
+        assert!(inbox.iter().any(|m| m.body.contains("mailbox binding request was approved") && m.body.contains("pane-self")));
+        assert!(inbox.iter().any(|m| m.body.contains("mailbox binding request was denied")));
+        assert!(inbox.iter().any(|m| m.body.contains("(drive)")));
+        assert!(inbox.iter().any(|m| m.body.contains("(audio)")));
+        assert!(inbox.iter().any(|m| m.body.contains("(create:split)")));
+        assert!(inbox.iter().any(|m| m.body.contains("(cap:telemetry)")));
+        assert!(inbox.iter().any(|m| m.body.contains(browser_open::ACTION)));
+        assert!(inbox.iter().any(|m| m.body.contains(sticky_runs::APPROVAL_ACTION)));
+
+        // System requester is a no-op.
+        let sys_req = perm_req("perm-sys", "system", "", "", "drive");
+        assert_eq!(
+            notify_approval_outcome_in(&bridge, Some(&store), &sys_req, true, &[]).await,
+            ApprovalNotifyDelivery::Skipped
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn awaiting_approval_verbiage_tells_agents_not_to_nag_user() {
+        let (_, pending_body) = pending_202();
+        let (_, retry_body) = pending_retry_202();
+        let dm = delivery_message(delivery::DeliveryState::AwaitingApproval);
+        for (label, text) in [
+            ("pending_202", pending_body.as_str()),
+            ("pending_retry_202", retry_body.as_str()),
+            ("delivery_message", dm),
+        ] {
+            assert!(text.contains("already visible in Hyperia"), "{label}: {text}");
+            assert!(text.contains("notified automatically"), "{label}: {text}");
+            assert!(text.contains("unseen or expired"), "{label}: {text}");
         }
     }
 }

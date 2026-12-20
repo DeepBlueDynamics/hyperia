@@ -348,7 +348,15 @@ pub async fn pane_mail_deliverability(bridge: &Bridge, pane: &str) -> (bool, Str
 
 /// Called only after the shared operation executor verifies message authorization.
 pub async fn store_approved(bridge: &Bridge, msg: &PreparedMessage) -> Result<String, ApiError> {
-    let store = context()?;
+    store_approved_in(bridge, context()?, msg).await
+}
+
+/// `store_approved` against an explicit mail store (tests use fixtures).
+pub(crate) async fn store_approved_in(
+    bridge: &Bridge,
+    store: &MailContext,
+    msg: &PreparedMessage,
+) -> Result<String, ApiError> {
     let id = mailbox::send_message(&store.messages, mailbox::SendParams {
         from: &msg.sender.principal, to: &msg.recipient,
         subject: &msg.subject, body: &msg.body,
@@ -362,6 +370,32 @@ pub async fn store_approved(bridge: &Bridge, msg: &PreparedMessage) -> Result<St
         }
     }
     Ok(id)
+}
+
+/// Resolve a canonical requester (`agent:<name>` or `pane:<uid>`) to its active
+/// bound pane, if any. Returns `None` cleanly if the mail store is uninitialized
+/// or the pane is no longer open.
+pub async fn bound_pane_for_requester(bridge: &Bridge, requester: &str) -> Option<String> {
+    let store = context().ok()?;
+    bound_pane_for_requester_in(bridge, store, requester).await
+}
+
+pub(crate) async fn bound_pane_for_requester_in(
+    bridge: &Bridge,
+    store: &MailContext,
+    requester: &str,
+) -> Option<String> {
+    let sessions = bridge.sessions().await;
+    if let Some(uid) = requester.strip_prefix("pane:") {
+        return sessions.contains_key(uid).then(|| uid.to_string());
+    }
+    let name = requester.strip_prefix("agent:")?;
+    let parent = bridge.identity().session_parent(name).await;
+    let pane = store
+        .bindings
+        .pane_for_agent(name)
+        .or_else(|| parent.as_deref().and_then(|p| store.bindings.pane_for_agent(p)))?;
+    sessions.contains_key(&pane).then_some(pane)
 }
 
 /// Unread count for a pane's badge. Only registered agents are ever bound
@@ -758,7 +792,7 @@ pub(crate) async fn bind_in(
             }
         };
         return Ok(Json(serde_json::json!({"ok": true, "agent": name, "session": session, "state": "awaiting_approval", "request_id": pending.id,
-            "message": "Mailbox binding is awaiting approval. Approval applies the stored binding request automatically."})));
+            "message": "Mailbox binding is awaiting approval — the prompt is already visible in Hyperia. Approval applies the binding automatically and notifies you if you are running in Hyperia; no need to ask the user unless you verify the prompt was unseen or expired."})));
     }
     let displaced = record_binding_displacements(bridge, store, name, &req.pane).await;
     let proof = if caller.is_system() { ProofOfResidency::System } else { ProofOfResidency::PaneToken(token) };

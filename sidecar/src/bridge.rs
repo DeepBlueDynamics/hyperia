@@ -1836,6 +1836,40 @@ impl Bridge {
         }
     }
 
+    /// Deliver a short `[Hyperia]` status notice directly into an active agent pane
+    /// without touching the 1-shot `msg_notify` mail slot (so real mail is never
+    /// hidden behind an approval notice) and without typing into a raw shell prompt.
+    /// Returns `true` only when the PTY transport confirmed `submitted`.
+    pub async fn deliver_agent_notice(&self, pane: &str, payload: &str) -> bool {
+        if pane.is_empty() {
+            return false;
+        }
+        let Some(candidate) = self.classification_for(pane).await else {
+            return false;
+        };
+        if candidate.focus_protected {
+            return false;
+        }
+        let has_bound_agent = crate::messaging::context()
+            .ok()
+            .and_then(|s| s.bindings.agent_for_pane(pane))
+            .is_some();
+        if !candidate.classification.accepts_direct_input() && !has_bound_agent {
+            return false;
+        }
+        let pid = self.inner.sessions.lock().await.get(pane).map(|s| s.pid).unwrap_or(0);
+        let result = self.guarded_input(pane, serde_json::json!({
+            "type": "GuardedInput", "uid": pane, "pid": pid,
+            "text": payload, "submit": true, "agent": true,
+        })).await;
+        match result {
+            Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .is_some_and(|v| v["state"] == "submitted"),
+            Err(_) => false,
+        }
+    }
+
     /// Set description for a pane by uid.
     pub async fn set_description_by_uid(&self, uid: &str, description: &str) {
         let mut sessions = self.inner.sessions.lock().await;

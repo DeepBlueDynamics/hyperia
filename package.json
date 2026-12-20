@@ -138,12 +138,8 @@
   },
   "electronmon": {
     "patterns": [
-      "!app/**",
-      "!lib/**",
-      "!dist/**",
-      "!sidecar/**",
-      "!build/**",
-      "!.github/**",
+      "!**/*",
+      "target/**",
       "!target/renderer/**",
       "!target/static/**",
       "!target/assets/**",

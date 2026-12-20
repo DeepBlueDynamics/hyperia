@@ -3694,7 +3694,7 @@ fn confirm_outcome(keys: &str, sent: &(reqwest::StatusCode, String)) -> String {
     match state {
         "submitted" | "" => format!("sent '{shown}'"),
         "queued" | "submitting" => format!("'{shown}' is queued; Hyperia delivers it (delivery_status {id})"),
-        "awaiting_approval" => format!("'{shown}' is waiting for the human's approval (delivery_status {id})"),
+        "awaiting_approval" => format!("'{shown}' is waiting for the human's approval — prompt is already visible in Hyperia and you'll be notified automatically if running in Hyperia; no need to ask unless verified unseen/expired (delivery_status {id})"),
         other => format!("NOT sent '{shown}' ({other}; delivery_status {id})"),
     }
 }

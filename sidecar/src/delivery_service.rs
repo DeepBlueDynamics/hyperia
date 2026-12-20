@@ -71,8 +71,24 @@ fn value<T: Serialize>(v: &T) -> Result<serde_json::Value, ApiError> {
 
 type OperationResponse = (StatusCode, Json<serde_json::Value>);
 
+fn response_message(state: State) -> Option<&'static str> {
+    match state {
+        State::AwaitingApproval => Some(
+            "Approval prompt is already visible in Hyperia; approval executes this operation automatically and notifies you if you are running in Hyperia. Inspect delivery_status for the outcome — no need to ask the user unless you verify the prompt was unseen or expired.",
+        ),
+        State::Queued | State::Submitting => Some(
+            "Queued for delivery; no approval needed. Hyperia sends it shortly (held only while a human is typing in that pane). Inspect delivery_status to confirm.",
+        ),
+        _ => None,
+    }
+}
+
 fn response_body(op: Operation) -> Json<serde_json::Value> {
-    Json(serde_json::json!({"ok": true, "operation": op}))
+    let mut body = serde_json::json!({"ok": true, "operation": op});
+    if let Some(msg) = response_message(op.state) {
+        body["message"] = serde_json::json!(msg);
+    }
+    Json(body)
 }
 
 fn response(op: Operation) -> OperationResponse {
