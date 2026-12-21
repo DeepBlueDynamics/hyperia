@@ -68,7 +68,7 @@ pub fn resolve_ollaya_config() -> (String, String) {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| oy["url"].as_str().map(String::from).filter(|s| !s.trim().is_empty()))
-        .unwrap_or_default()
+        .unwrap_or_else(|| "http://127.0.0.1:11435".into())
         .trim()
         .trim_end_matches('/')
         .to_string();

@@ -1715,7 +1715,7 @@ export function controller({
 			set(String(sv.ollama?.port || state.config.ollamaPort || 11434))
 			state.notice = 'Ollama port (e.g. 11434) — Enter save · Esc cancel'
 		} else if (id === 'ollaya') {
-			set(String(sv.ollaya?.url || 'http://127.0.0.1:8780'))
+			set(String(sv.ollaya?.url || 'http://127.0.0.1:11435'))
 			state.notice = 'Ollaya URL (empty to clear) — Enter save · Esc cancel'
 		} else if (id === 'grubcrawler') {
 			set(String(sv.grubcrawler?.url || sv.grub?.url || 'http://127.0.0.1:8090'))
@@ -3026,7 +3026,6 @@ export function controller({
 		}
 		if (mode === 'save_provider') return saveProviderChoice()
 		if (mode.startsWith('hertz_')) return runHertzAction(mode)
-		if (mode.startsWith('hertz_')) return runHertzAction(mode)
 		if (mode === 'services_refresh') return openServicesConfig(state.config.returnMode)
 		if (mode === 'service_edit') return startEditSelectedService()
 		if (mode === 'service_mode') return cycleSelectedServiceMode()
@@ -3475,7 +3474,7 @@ export function controller({
 					return
 				}
 				if (enter) return saveServiceEdit()
-				return editInput(text, k)
+				return edit(text, name, ctrl)
 			}
 			if (name === 'escape') return activate('back')
 			if (name === 'down' || (ctrl && name === 'n')) {

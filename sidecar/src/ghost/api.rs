@@ -1508,17 +1508,18 @@ pub async fn get_agent_services() -> Json<serde_json::Value> {
     let ollama_url = format!("http://127.0.0.1:{ollama_port}");
 
     let ollaya_row = find_row(&["ollaya"]);
-    let ollaya_url = std::env::var("OLLAYA_URL")
+    let ollaya_configured_url = std::env::var("OLLAYA_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| svc_cfg["ollaya"]["url"].as_str().map(String::from).filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| if ollaya_row.is_some() { "http://127.0.0.1:8780".into() } else { String::new() });
+        .or_else(|| svc_cfg["ollaya"]["url"].as_str().map(String::from).filter(|s| !s.trim().is_empty()));
+    let ollaya_probe_url = ollaya_configured_url
+        .clone()
+        .unwrap_or_else(|| "http://127.0.0.1:11435".into());
     let ollaya_mode = svc_cfg["ollaya"]["mode"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("offline_router")
         .to_string();
-
     let grub_row = find_row(&["grubcrawler", "grub"]);
     let grub_url = std::env::var("GRUBCRAWLER_URL")
         .ok()
@@ -1571,19 +1572,21 @@ pub async fn get_agent_services() -> Json<serde_json::Value> {
         }
     };
 
-    let (n8_mcp, n8_v1, ollama_up, ollaya_http, grub_http, fc_http) = tokio::join!(
+    let (n8_mcp, n8_v1, ollama_up, ollaya_health, ollaya_ver, grub_http, fc_http) = tokio::join!(
         probe_url("http://127.0.0.1:9801".into(), "/mcp", None),
         probe_url("http://127.0.0.1:9801".into(), "/v1/capabilities", None),
         probe_url(ollama_url.clone(), "/api/version", None),
-        probe_url(ollaya_url.clone(), "/health", None),
+        probe_url(ollaya_probe_url.clone(), "/health", None),
+        probe_url(ollaya_probe_url.clone(), "/api/version", None),
         probe_url(grub_url.clone(), "/health", None),
         probe_url(fc_url.clone(), "/status", fc_token),
     );
-
+    let ollaya_http = ollaya_health || ollaya_ver;
     let ollaya_running = ollaya_http || ollaya_row.is_some();
+    let ollaya_url = ollaya_configured_url
+        .unwrap_or_else(|| if ollaya_running { ollaya_probe_url } else { String::new() });
     let grub_running = grub_http || grub_row.is_some();
     let fc_running = fc_http || fc_row.is_some();
-
     let grub_json = serde_json::json!({
         "running": grub_running,
         "configured": !grub_url.is_empty(),

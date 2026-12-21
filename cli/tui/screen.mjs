@@ -63,7 +63,7 @@ export function toolEmoji(toolText) {
 	if (/^(lume_|audit_|ti_|shivvr_|search|find)/.test(name) || name.includes('search')) return '🔍'
 	if (/^(memory_|ferricula|recall|remember|dream)/.test(name)) return '🧠'
 	if (/^(hyperia_spoken_summary|audio_|tts)/.test(name)) return '🔊'
-	if (/^(open_tools|show_|tool_mount|create_tool|tool_|dashboard_|render)/.test(name)) return '🧩'
+	if (/^(open_tools|show_|tool_mount|create_tool|tool_|tui_|dashboard_|render)/.test(name)) return '🧩'
 	if (/^sticky_note/.test(name)) return '📌'
 	if (/^(workspace_|tab_|window_)/.test(name)) return '🪟'
 	if (/^(settings_|doctor|bug_log|report_bug|consent_|whoami|hyperia_version|agent_|style_|telemetry_|sidecar_)/.test(name)) return '🛠️'
@@ -78,6 +78,40 @@ function clip(str, n) {
 		return a.slice(0, max(0, last)).join('').replace(/\0/g, '') + '…'
 	}
 	return str
+}
+function expandLiveTokens(raw) {
+	const s = String(raw ?? '')
+	if (!s.includes('{{')) return s
+	const now = new Date()
+	const pad2 = n => String(n).padStart(2, '0')
+	const h24 = now.getHours()
+	const h12 = h24 % 12 || 12
+	const ampm = h24 >= 12 ? 'PM' : 'AM'
+	const minStr = pad2(now.getMinutes())
+	const secStr = pad2(now.getSeconds())
+	const time12 = `${h12}:${minStr}:${secStr} ${ampm}`
+	const time24 = `${pad2(h24)}:${minStr}:${secStr}`
+	const timeShort = `${h12}:${minStr} ${ampm}`
+	const isoDate = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`
+	const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+	const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+	const weekday = weekdays[now.getDay()]
+	const dateStr = `${weekday.slice(0, 3)}, ${months[now.getMonth()]} ${now.getDate()}, ${now.getFullYear()}`
+	const epoch = String(Math.floor(now.getTime() / 1000))
+	return s.replace(/\{\{\s*(time_12|time_24|time_short|time|iso_date|date|weekday|day|epoch)\s*\}\}/gi, (_, tok) => {
+		switch (tok.toLowerCase()) {
+		case 'time':
+		case 'time_12': return time12
+		case 'time_24': return time24
+		case 'time_short': return timeShort
+		case 'iso_date': return isoDate
+		case 'date': return dateStr
+		case 'weekday':
+		case 'day': return weekday
+		case 'epoch': return epoch
+		default: return ''
+		}
+	})
 }
 const tone = (a, k) => a.map(x => round(min(255, max(0, x * k))).toString(16).padStart(2, '0')).join('')
 const palette = [[29, 188, 175], [86, 254, 218], [38, 178, 241], [88, 119, 252], [183, 127, 255], [235, 142, 239]]
@@ -1248,7 +1282,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					hitId: appId ? ('close_tui_widget:' + appId) : ''
 				})
 				for (const al of appLines) {
-					const clipped = clip(safe(al), innerW)
+					const clipped = clip(safe(expandLiveTokens(al)), innerW)
 					const pad = max(0, innerW - cells(clipped).length)
 					transcript.push({
 						tag: '│',
@@ -1373,7 +1407,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			const pos = normPos(fw.position)
 			const wid = String(fw.id || '')
 			const title = safe(fw.title || 'Widget')
-			const rawLines = Array.isArray(fw.lines) && fw.lines.length ? fw.lines.map(l => safe(l)) : ['(empty)']
+			const rawLines = Array.isArray(fw.lines) && fw.lines.length ? fw.lines.map(l => safe(expandLiveTokens(l))) : ['(empty)']
 			const longestLine = rawLines.reduce((acc, l) => max(acc, cells(l).length), 0)
 			const titleCells = cells(title).length
 			const naturalW = max(20, max(titleCells + 10, longestLine + 4))
@@ -1498,7 +1532,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? '↑↓ provider   Enter open   D --danger   Esc back' : '↑↓ model   C config   L level   P/B pull·build   Enter save   Esc providers')
 						: s.mode === 'model_settings' ? '↑↓ field   ←→/Enter cycle   S save   R reset   Esc back'
 						: s.mode === 'hertz' ? 'M mint   R rotate   B bind   U url   Esc back'
-							: s.mode === 'services' ? 'R refresh   Esc back'
+							: s.mode === 'services' ? (s.config?.serviceEditId ? 'Enter save   Esc cancel' : '↑↓ select   Enter/E edit   M mode   R refresh   Esc back')
 								: s.mode === 'monitor' ? 'R refresh   Esc / q back'
 								: (s.mode === 'shell' || s.mode === 'agent') ? '↑↓/PgUp·Dn scroll   Ctrl+E edit   Enter open   Esc back'
 									: edit ? '↑↓ choose   Enter open   Esc back'

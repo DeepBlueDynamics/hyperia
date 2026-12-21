@@ -255,7 +255,7 @@ test('Refactored TUI widgets: inline chat apps update in place and floating TUI 
 				const events = [
 					{type: 'tui_widget', id: 'app-1', action: 'upsert', title: 'Deploy Status', placement: 'inline', lines: ['Step 1: building…']},
 					{type: 'tui_widget', id: 'app-1', action: 'upsert', title: 'Deploy Status', placement: 'inline', lines: ['Step 2: live ✓']},
-					{type: 'tui_widget', id: 'clk-1', action: 'upsert', title: 'Clock', placement: 'float', position: 'top-right', lines: ['12:34:56 PM', 'New Braunfels 74°F']},
+					{type: 'tui_widget', id: 'clk-1', action: 'upsert', title: 'Clock', placement: 'float', position: 'top-right', lines: ['{{time_12}}', '{{iso_date}} · New Braunfels 74°F']},
 					{type: 'tui_widget', id: 'cpu-1', action: 'upsert', title: 'CPU', placement: 'float', position: 'bottom-right', lines: ['▁▃▅█ 68%']},
 					{type: 'done', stop_reason: 'end_turn', turns: 1}
 				]
@@ -286,7 +286,9 @@ test('Refactored TUI widgets: inline chat apps update in place and floating TUI 
 		assert.match(txt, /Deploy Status/)
 		assert.match(txt, /Step 2: live ✓/)
 		assert.match(txt, /Clock/)
-		assert.match(txt, /12:34:56 PM/)
+		assert.match(txt, /\d{1,2}:\d{2}:\d{2}\s+[AP]M/)
+		assert.match(txt, /\d{4}-\d{2}-\d{2}/)
+		assert.doesNotMatch(txt, /\{\{time_12\}\}|\{\{iso_date\}\}/)
 		assert.match(txt, /New Braunfels 74°F/)
 		assert.match(txt, /CPU/)
 		assert.match(txt, /▁▃▅█ 68%/)

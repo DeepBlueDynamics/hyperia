@@ -203,13 +203,18 @@ test('Chat slash commands /provider, /hertz, /services and clickable model badge
 	assert.match(svcOut, /Ferricula \/ Steve/)
 	assert.doesNotMatch(svcOut, /Transcription/i)
 
-	// Move down to Ollaya (index 2), cycle mode with M, then edit URL with E + Enter
+	// Move down to Ollaya (index 2), cycle mode with M, then edit URL with E, type custom port & save
 	press(app, 'down')
 	press(app, 'down')
 	await app.key('m')
 	assert.equal(app.state.config.services.ollaya.mode, 'fast_path')
 	await app.key('e')
 	assert.equal(app.state.config.serviceEditId, 'ollaya')
+	assert.equal(app.state.input, 'http://127.0.0.1:11435', 'Ollaya default port must be 11435')
+	// Backspace last digit and type '6' to confirm live editing works cleanly
+	await press(app, 'backspace')
+	type(app, '6')
+	assert.equal(app.state.input, 'http://127.0.0.1:11436')
 	await press(app, 'return')
 	assert.equal(app.state.config.serviceEditId, '')
 })

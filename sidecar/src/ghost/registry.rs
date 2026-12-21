@@ -2407,7 +2407,8 @@ fn tui_widget_def() -> ToolDef {
         name: "tui_widget".into(),
         description: "Mount, update, or close a native TUI widget/app inside the Hyperia pane without ever pushing the prompt off-screen. \
             Use `placement: 'inline'` (default) to load a framed TUI app directly inside the scrollable chat/prompt output alongside messages and tool runs (re-calling with the same `id` updates it in place). \
-            Use `placement: 'float'` with `position` (`top-left`, `top-middle`, `top-right`, `left-middle`, `right-middle`, `bottom-left`, `bottom-middle`, `bottom-right`) for a floating TUI overlay box (e.g. live clock, weather badge, status monitor) anchored cleanly above the prompt shelf. \
+            Use `placement: 'float'` with `position` (`top-left`, `top-middle`, `top-right`, `left-middle`, `right-middle`, `bottom-left`, `bottom-middle`, `bottom-right`) for a floating TUI overlay box anchored cleanly above the prompt shelf. \
+            LIVE CLOCK / DATE TOKENS: lines support live client-side tokens evaluated every second by Hyperia's TUI (`{{time_12}}`, `{{time_24}}`, `{{time_short}}`, `{{date}}`, `{{iso_date}}`, `{{weekday}}`, `{{epoch}}`). For a live ticking clock inside the Hyperia pane (e.g. 'clock in the top right in hyperia pane'), call `tui_widget(id=\"clock\", title=\"Clock\", placement=\"float\", position=\"top-right\", lines=[\"{{time_12}}\", \"{{date}}\"])` directly — do NOT open a separate WebPane tab or sticky note! \
             Pass `action: 'close'` with `id` to dismiss a widget."
             .into(),
         input_schema: serde_json::json!({

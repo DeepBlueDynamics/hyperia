@@ -798,9 +798,10 @@ export class PickerTuiHost {
     if (this.disposed) return;
     const now = performance.now();
     const isLoading = this.app.state.busy || this.app.state.loadingOptions || Boolean(this.app.state.config?.loading);
-    if (this.app.state.motion || isLoading) this.elapsed += (now - this.prevMs) / 1000;
+    const hasLiveWidgets = Array.isArray(this.app.state.floatingWidgets) && this.app.state.floatingWidgets.length > 0;
+    if (this.app.state.motion || isLoading || hasLiveWidgets) this.elapsed += (now - this.prevMs) / 1000;
     this.prevMs = now;
-    if (!this.dirty && !this.app.state.motion && !isLoading) return;
+    if (!this.dirty && !this.app.state.motion && !isLoading && !hasLiveWidgets) return;
     const cols = this.term.cols || 0;
     const rows = this.term.rows || 0;
     if (cols < 1 || rows < 1) return;
