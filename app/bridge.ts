@@ -851,6 +851,20 @@ function handleCommand(msg: Record<string, unknown>) {
       break;
     }
 
+    case 'GhostMailbox': {
+      const payload = {
+        unread: Math.max(0, Number(msg.unread ?? 0) || 0),
+        incoming: Boolean(msg.incoming),
+        messageId: (msg.messageId as string) || undefined,
+        from: (msg.from as string) || undefined,
+        subject: (msg.subject as string) || undefined
+      };
+      for (const w of (app as any).getWindows?.() || []) {
+        if (w?.rpc) w.rpc.emit('ghost mailbox', payload);
+      }
+      break;
+    }
+
     case 'AudioNotice': {
       // Agent audio attribution (epic #162): active:true raises the toast,
       // the paired active:false (same id) dismisses it when playback ends —

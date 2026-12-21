@@ -351,6 +351,49 @@ pub async fn store_approved(bridge: &Bridge, msg: &PreparedMessage) -> Result<St
     store_approved_in(bridge, context()?, msg).await
 }
 
+/// Canonical registered agent name for Hyperia's built-in Ghost agent.
+pub const GHOST_AGENT_NAME: &str = "Ghost 👻";
+
+/// Current unread count in built-in Ghost's mailbox (0 if mail store is uninitialized).
+pub fn ghost_unread_count() -> usize {
+    let Ok(store) = context() else { return 0 };
+    ghost_unread_count_in(store)
+}
+
+pub(crate) fn ghost_unread_count_in(store: &MailContext) -> usize {
+    mailbox::inbox(
+        &store.messages,
+        &store.reads,
+        &Principal::Agent(GHOST_AGENT_NAME.into()),
+        None,
+        true,
+        200,
+    )
+    .map(|v| v.len())
+    .unwrap_or(0)
+}
+
+/// Push a live `GhostMailbox` event over the Electron WS bridge so Ghost's TUI
+/// updates its mailbox count badge immediately and auto-activates on new mail.
+pub(crate) async fn notify_ghost_mailbox_in(
+    bridge: &Bridge,
+    store: &MailContext,
+    incoming: Option<(&str, &str, &str)>,
+) {
+    let unread = ghost_unread_count_in(store);
+    let mut event = serde_json::json!({
+        "type": "GhostMailbox",
+        "unread": unread,
+        "incoming": incoming.is_some(),
+    });
+    if let Some((msg_id, from, subject)) = incoming {
+        event["messageId"] = serde_json::json!(msg_id);
+        event["from"] = serde_json::json!(from);
+        event["subject"] = serde_json::json!(subject);
+    }
+    let _ = bridge.notify(event).await;
+}
+
 /// `store_approved` against an explicit mail store (tests use fixtures).
 pub(crate) async fn store_approved_in(
     bridge: &Bridge,
@@ -368,6 +411,16 @@ pub(crate) async fn store_approved_in(
         if msg.sender.pane.as_ref() != Some(pane) {
             bridge.arm_msg_notify(pane).await;
         }
+    }
+    if msg.recipient == Principal::Agent(GHOST_AGENT_NAME.into())
+        && msg.sender.principal != msg.recipient
+    {
+        notify_ghost_mailbox_in(
+            bridge,
+            store,
+            Some((id.as_str(), msg.sender.label.as_str(), msg.subject.as_str())),
+        )
+        .await;
     }
     Ok(id)
 }
@@ -459,6 +512,9 @@ pub async fn read(
     let store = context()?;
     let receipt = mailbox::acknowledge_as(&store.reads, &store.messages, &req.id, &who.reader())
         .map_err(mailbox_error)?;
+    if who.principal == Principal::Agent(GHOST_AGENT_NAME.into()) {
+        notify_ghost_mailbox_in(&state.bridge, store, None).await;
+    }
     Ok(Json(serde_json::json!({"ok": true, "receipt": receipt})))
 }
 
@@ -484,6 +540,9 @@ pub async fn check(
     .map_err(mailbox_error)?;
     if let Some(pane) = who.pane.as_deref() {
         state.bridge.clear_msg_notify_delivered(pane).await;
+    }
+    if who.principal == Principal::Agent(GHOST_AGENT_NAME.into()) {
+        notify_ghost_mailbox_in(&state.bridge, store, None).await;
     }
     let mut out = serde_json::json!({
         "ok": true,

@@ -632,3 +632,78 @@ test('Phase 2: !save, !crawl, !find, !bookmarks, !open, !tag and Web pull-down �
 		globalThis.fetch = origFetch
 	}
 })
+
+test('Intrinsic Ghost mailbox: renders clickable ✉ count badge and auto-activates on incoming mail without double-waking', async () => {
+	const chatPrompts = []
+	const origFetch = globalThis.fetch
+	globalThis.fetch = async (url, init = {}) => {
+		const u = String(url)
+		if (u.includes('/api/ghost/debug')) {
+			return Response.json({
+				state: 'idle',
+				provider: 'ollama',
+				model: 'qwen3:8b',
+				ollama_reachable: true,
+				model_installed: true,
+				unread_mail: 2
+			})
+		}
+		if (u.includes('/api/ghost/chat')) {
+			const body = init.body ? JSON.parse(String(init.body)) : {}
+			chatPrompts.push(String(body.message || ''))
+			const enc = new TextEncoder()
+			const stream = new ReadableStream({
+				start(ctrl) {
+					ctrl.enqueue(enc.encode(`data: ${JSON.stringify({type: 'text_delta', text: 'Checked mail and replied.'})}\n\n`))
+					ctrl.enqueue(enc.encode(`data: ${JSON.stringify({type: 'done', stop_reason: 'end_turn'})}\n\n`))
+					ctrl.close()
+				}
+			})
+			return new Response(stream, {status: 200, headers: {'content-type': 'text/event-stream'}})
+		}
+		return Response.json({})
+	}
+	try {
+		const app = controller({live: true, sidecarOrigin: 'http://127.0.0.1:9800', motion: false})
+		await app.connect()
+		assert.equal(app.state.mail.unread, 2, 'connect() must hydrate unread_mail from /api/ghost/debug')
+
+		// Picker & chat both render clickable ✉ 2 badge
+		const pickFrame = frame(app.state, 96, 30, 0)
+		assert.ok(pickFrame.grid.map(chars).join('\n').includes('✉ 2'), 'picker shelf must show ✉ 2 badge')
+		assert.ok(pickFrame.hits.some(h => h.id === 'check_mail'), 'mailbox badge must be clickable')
+
+		// Incoming mail event auto-activates Ghost from picker mode into chat and runs msg_check turn
+		app.handleMailboxEvent({
+			unread: 3,
+			incoming: true,
+			messageId: 'msg_test_1',
+			from: 'nemesis8/n8-breezy-tapir',
+			subject: 'Search check-in'
+		}, true)
+		for (let i = 0; i < 60 && (app.state.busy || chatPrompts.length === 0); i++) {
+			await new Promise(r => setTimeout(r, 10))
+		}
+		assert.equal(app.state.mode, 'chat', 'incoming mail must activate Ghost into chat view')
+		assert.equal(chatPrompts.length, 1, 'incoming mail must trigger exactly one auto-wake turn')
+		assert.ok(chatPrompts[0].includes('msg_check'), 'wake prompt must instruct Ghost to call msg_check')
+		assert.ok(chatPrompts[0].includes('nemesis8/n8-breezy-tapir'), 'wake prompt must name sender')
+
+		// Duplicate messageId must NOT double-wake
+		app.handleMailboxEvent({
+			unread: 3,
+			incoming: true,
+			messageId: 'msg_test_1',
+			from: 'nemesis8/n8-breezy-tapir',
+			subject: 'Search check-in'
+		}, true)
+		await new Promise(r => setTimeout(r, 30))
+		assert.equal(chatPrompts.length, 1, 'duplicate messageId must not double-wake')
+
+		// When read clears unread to 0, badge drops to 0 cleanly
+		app.handleMailboxEvent({unread: 0, incoming: false}, true)
+		assert.equal(app.state.mail.unread, 0)
+	} finally {
+		globalThis.fetch = origFetch
+	}
+})

@@ -854,7 +854,18 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					link(hx, 0, cells(clippedHist).length, 'toggle_history')
 				}
 			}
-			if (w >= (hasClears || s.showAllHistory ? 76 : 47)) right(0, 'Hyperia  /  Ghost', C.dim)
+			const mailUnread = Math.max(0, Number(s.mail?.unread || 0))
+			const showBrand = w >= (hasClears || s.showAllHistory ? 76 : 47)
+			if (showBrand) right(0, 'Hyperia  /  Ghost', C.dim)
+			if (s.live && (mailUnread > 0 || w >= 60)) {
+				const mailLbl = mailUnread > 0 ? `✉ ${mailUnread}` : '✉ 0'
+				const brandReserve = showBrand ? 19 : 0
+				const mx = w - inset - brandReserve - cells(mailLbl).length
+				if (mx > inset + 14) {
+					put(mx, 0, mailLbl, mailUnread > 0 ? C.gold : C.low, undefined, mailUnread > 0)
+					link(mx, 0, cells(mailLbl).length, 'check_mail')
+				}
+			}
 			y = 1
 		} else y = 0
 	}
@@ -1096,6 +1107,15 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		const header = shelf === 6 ? base + 1 : base
 		const name = working && w >= 44 ? 'Hyperia · working' : 'Hyperia'
 		put(inset, header, '◆ ' + name, C.mint, undefined, true)
+		const shelfMailUnread = Math.max(0, Number(s.mail?.unread || 0))
+		let mailReserve = 0
+		if (shelfMailUnread > 0 && w >= 44) {
+			const mailBadge = `✉ ${shelfMailUnread}`
+			const bx = inset + 2 + name.length + 2
+			put(bx, header, mailBadge, C.gold, undefined, true)
+			link(bx, header, cells(mailBadge).length, 'check_mail')
+			mailReserve = cells(mailBadge).length + 3
+		}
 		const prov = s.provider || 'ollama'
 		const provName = prov === 'ollama'
 			? (String(s.model || '').toLowerCase().endsWith('cloud')
@@ -1103,7 +1123,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				: 'Ollama · Local')
 			: providerLabel(prov)
 		const model = (!s.live ? 'Demo  ·  ' : '') + (['Checking…', 'Offline', 'Unconfigured'].includes(s.model) ? s.model : provName + (s.model ? ' / ' + s.model : ''))
-		const clippedModel = clip(model, w - inset * 2 - name.length - 4)
+		const clippedModel = clip(model, max(4, w - inset * 2 - name.length - mailReserve - 4))
 		const modelLen = cells(clippedModel).length
 		right(header, clippedModel, s.live ? C.mint : C.dim)
 		if (s.live && modelLen > 0) link(w - inset - modelLen, header, modelLen, 'provider')

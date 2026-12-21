@@ -142,6 +142,9 @@ export interface PickerTuiHostCallbacks {
   }) => void;
 }
 
+const activeGhostHosts = new Set<PickerTuiHost>();
+let lastActiveGhostHost: PickerTuiHost | null = null;
+
 export class PickerTuiHost {
   private term: Terminal;
   private cb: PickerTuiHostCallbacks;
@@ -168,11 +171,19 @@ export class PickerTuiHost {
     action?: string;
     message?: string;
   }) => void;
+  private onGhostMailbox: (payload: {
+    unread: number;
+    incoming: boolean;
+    messageId?: string;
+    from?: string;
+    subject?: string;
+  }) => void;
   private paneStorageKey = '';
   private lastPersisted = '';
   private downPos: {x: number; y: number} | null = null;
   private boundEl: HTMLElement | null = null;
   private onDomMouseDown = (e: MouseEvent) => {
+    lastActiveGhostHost = this;
     if (e.button !== 0) return;
     this.downPos = {x: e.clientX, y: e.clientY};
   };
@@ -306,8 +317,24 @@ export class PickerTuiHost {
         this.paint();
       }
     };
+    this.onGhostMailbox = (payload) => {
+      if (this.disposed) return;
+      const primary =
+        (lastActiveGhostHost && activeGhostHosts.has(lastActiveGhostHost) && lastActiveGhostHost) ||
+        activeGhostHosts.values().next().value ||
+        this;
+      const allowAutoWake = primary === this;
+      if (typeof (this.app as any).handleMailboxEvent === 'function') {
+        (this.app as any).handleMailboxEvent(payload, allowAutoWake);
+      }
+      this.dirty = true;
+      this.paint();
+    };
+    activeGhostHosts.add(this);
+    lastActiveGhostHost = this;
     rpc.on('tab workspaces list', this.onWsList);
     rpc.on('permission resolved', this.onPermResolved);
+    rpc.on('ghost mailbox', this.onGhostMailbox);
     try {
       rpc.emit('list tab workspaces');
     } catch {
@@ -713,6 +740,7 @@ export class PickerTuiHost {
 
   handleData(chunk: string) {
     if (this.disposed) return;
+    lastActiveGhostHost = this;
     const events = this.vtDecoder.feed(chunk);
     const cols = Math.max(1, this.term.cols || 80);
     const rows = Math.max(1, this.term.rows || 24);
@@ -790,8 +818,13 @@ export class PickerTuiHost {
       this.boundEl.style.cursor = '';
       this.boundEl = null;
     }
+    activeGhostHosts.delete(this);
+    if (lastActiveGhostHost === this) {
+      lastActiveGhostHost = activeGhostHosts.values().next().value || null;
+    }
     rpc.removeListener('tab workspaces list', this.onWsList);
     rpc.removeListener('permission resolved', this.onPermResolved);
+    rpc.removeListener('ghost mailbox', this.onGhostMailbox);
     this.vtDecoder.reset();
     this.app.detach();
     try {

@@ -231,6 +231,14 @@ export function controller({
 			items: [],
 			activeCrawlId: ''
 		},
+		// Intrinsic built-in Ghost mailbox (live unread badge + auto-activation on incoming mail)
+		mail: {
+			unread: 0,
+			lastFrom: '',
+			lastSubject: '',
+			lastMessageId: '',
+			pendingWake: false
+		},
 		...initialState
 	}
 	const resolveOrigin = () => (typeof sidecarOrigin === 'function' ? sidecarOrigin() : sidecarOrigin)
@@ -454,6 +462,9 @@ export function controller({
 			state.model = cleanModel
 			state.endpoint = typeof dbg.endpoint === 'string' ? single(dbg.endpoint).slice(0, 160) : ''
 			state.session.v2 = dbg.v2_sessions === true
+			if (typeof dbg.unread_mail === 'number' && Number.isFinite(dbg.unread_mail)) {
+				state.mail.unread = Math.max(0, Math.floor(dbg.unread_mail))
+			}
 			readyNotice = warning
 		}
 		if (prov === 'ollama' && dbg.ollama_reachable === false) {
@@ -1807,6 +1818,10 @@ export function controller({
 			void runBangTag(rawArg)
 			return true
 		}
+		if (cmd === '!mail' || cmd === '/mail') {
+			void wakeForMail('', '', true)
+			return true
+		}
 		if (cmd === '!help' || cmd === '/help') {
 			record('info', 'Commands: !save [url] [#tag] [@col] · !crawl <url> [--links] [limit=25] · !find <query> · !bookmarks · !recent · !open <~id> · !tag <~id> #tag · !clear · !history (F4) · /sessions · /cd <dir> · /provider · /config · /hertz · /services · /update')
 			onChange()
@@ -2210,6 +2225,16 @@ export function controller({
 		state.busyLabel = ''
 		state.notice = watercoolerNotice || readyNotice
 		onChange()
+		if (state.mail.pendingWake && state.mail.unread > 0 && state.mode === 'chat' && !state.input.trim()) {
+			const from = state.mail.lastFrom
+			const subject = state.mail.lastSubject
+			state.mail.pendingWake = false
+			setTimeout(() => {
+				if (!active && !state.busy && !widget && state.mail.unread > 0 && !state.input.trim()) {
+					void wakeForMail(from, subject)
+				}
+			}, 120)
+		}
 	}
 	function detach() {
 		const job = active
@@ -2549,6 +2574,9 @@ export function controller({
 		if (mode.startsWith('cfg:')) {
 			const target = mode.slice(4)
 			return activate(target)
+		}
+		if (mode === 'check_mail') {
+			return wakeForMail('', '', true)
 		}
 		if (mode === 'configure') {
 			if (inlineConfig) return openConfigHub(state.mode === 'chat' ? 'chat' : 'pick')
@@ -3029,6 +3057,57 @@ export function controller({
 		}
 		if (changed) onChange()
 	}
+	function wakeForMail(from = '', subject = '', manual = false) {
+		if (active || state.busy || widget) {
+			if (!manual) state.mail.pendingWake = true
+			return
+		}
+		if (state.mode !== 'chat') switchTo('chat')
+		const cleanFrom = single(from || '')
+		const cleanSubj = single(subject || '')
+		if (!manual) {
+			const detail = cleanFrom
+				? ` from ${cleanFrom}${cleanSubj ? ` — "${cleanSubj}"` : ''}`
+				: (cleanSubj ? ` — "${cleanSubj}"` : '')
+			record('info', `✉️ Mail arrived${detail} · waking Ghost…`)
+		}
+		const prompt = cleanFrom
+			? `[Hyperia Mail] New unread mail arrived from ${cleanFrom}${cleanSubj ? ` (subject: "${cleanSubj}")` : ''}. Open the messaging door if needed, call msg_check to read it, and respond appropriately.`
+			: '[Hyperia Mail] Check my unread mailbox (open the messaging door if needed, call msg_check) and summarize or respond to any unread messages.'
+		return send(prompt)
+	}
+	function handleMailboxEvent(payload, allowAutoWake = false) {
+		if (!payload || typeof payload !== 'object') return
+		const nextUnread = Math.max(0, Math.floor(Number(payload.unread ?? state.mail.unread) || 0))
+		state.mail.unread = nextUnread
+		const incoming = Boolean(payload.incoming)
+		const msgId = single(payload.messageId || '')
+		const from = single(payload.from || '')
+		const subject = single(payload.subject || '')
+		if (incoming && (!msgId || msgId !== state.mail.lastMessageId)) {
+			if (msgId) state.mail.lastMessageId = msgId
+			if (from) state.mail.lastFrom = from
+			if (subject) state.mail.lastSubject = subject
+			if (allowAutoWake) {
+				const canWakeNow =
+					!active &&
+					!state.busy &&
+					!widget &&
+					(state.mode === 'chat' || state.mode === 'pick') &&
+					!state.input.trim()
+				if (canWakeNow) {
+					state.mail.pendingWake = false
+					void wakeForMail(from, subject)
+					return
+				}
+				state.mail.pendingWake = true
+				state.notice = `✉️ New mail${from ? ` from ${from}` : ''}${subject ? `: "${subject.slice(0, 48)}"` : ''} · will check when free`
+			}
+		} else if (nextUnread === 0) {
+			state.mail.pendingWake = false
+		}
+		onChange()
+	}
 	function notifyApproval(message, allowed = true) {
 		const text = single(message || '')
 		if (!text) return
@@ -3036,5 +3115,5 @@ export function controller({
 		state.notice = text
 		onChange()
 	}
-	return {state, key, connect, stop, detach, notifyApproval, activate, setDefaults, openAddProfile}
+	return {state, key, connect, stop, detach, notifyApproval, handleMailboxEvent, activate, setDefaults, openAddProfile}
 }

@@ -489,6 +489,7 @@ pub async fn ghost_debug(
         "ollama_reachable": ollama_reachable,
         "model_installed": model_installed,
         "installed_models": installed_models,
+        "unread_mail": crate::messaging::ghost_unread_count(),
         "v2_sessions": true,
         "turns": super::agent::ghost_debug_snapshot(),
     }))
