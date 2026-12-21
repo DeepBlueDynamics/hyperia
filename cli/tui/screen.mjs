@@ -222,7 +222,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		return {grid, hits}
 	}
 	const picker = s.mode === 'pick', chat = s.mode === 'chat'
-	const cfgMode = s.mode === 'config' || s.mode === 'provider' || s.mode === 'hertz' || s.mode === 'services' || s.mode === 'add_profile' || s.mode === 'sessions' || s.mode === 'monitor' || s.mode === 'model_settings'
+	const cfgMode = s.mode === 'config' || s.mode === 'provider' || s.mode === 'hertz' || s.mode === 'services' || s.mode === 'add_profile' || s.mode === 'sessions' || s.mode === 'monitor' || s.mode === 'toolbox' || s.mode === 'model_settings'
 	const edit = !chat && !picker && !cfgMode
 	const selected = s.selected ?? 5
 	const large = h >= 27 && w >= 41
@@ -510,8 +510,9 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				: s.mode === 'provider' ? 'Hyperia  /  Ghost Provider'
 					: s.mode === 'hertz' ? 'Hyperia  /  Hertz Pi'
 						: s.mode === 'monitor' ? 'Hyperia  /  Telemetry Monitor'
-							: s.mode === 'model_settings' ? 'Hyperia  /  Model Settings'
-								: 'Hyperia  /  Services'
+							: s.mode === 'toolbox' ? 'Hyperia  /  Directory Toolbox'
+								: s.mode === 'model_settings' ? 'Hyperia  /  Model Settings'
+									: 'Hyperia  /  Services'
 		if (h >= 14) {
 			put(inset, 0, backLabel, C.dim)
 			link(inset, 0, backLabel.length, 'back')
@@ -790,6 +791,43 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					tip(ax + 12, y, 'R', 'Reset defaults', false)
 					link(ax + 12, y, 18, 'ms:reset')
 					y++
+				}
+			}
+		} else if (s.mode === 'toolbox') {
+			const tb = s.toolbox || {}
+			const data = tb.data || null
+			const workerBadge = data?.evolve_worker_available ? '● evolve-mcp ready' : '○ evolve-mcp offline'
+			putCol(y++, `🧰 Directory Toolbox · gen ${Number(data?.generation || 0)} · ${workerBadge}`, C.mint, undefined, true)
+			if (large && y < base - 2) y++
+			if (tb.loading && !data) {
+				y = putLoader(y, 'Loading directory evolved functions & saved apps…')
+			} else if (tb.error && !data) {
+				putCol(y++, `! ${tb.error}`, C.red)
+			} else {
+				const fns = [...(data?.functions || []), ...(data?.global_functions || [])]
+				const apps = [...(data?.apps || []), ...(data?.global_apps || [])]
+				if (y < base - 2) putCol(y++, `Evolved Rust Functions (${fns.length})`, C.blue, undefined, true)
+				if (!fns.length && y < base - 2) {
+					putCol(y++, '  (none yet — ask Ghost to evolve a directory fn_* tool)', C.dim)
+				} else {
+					for (const f of fns.slice(0, 6)) {
+						if (y >= base - 2) break
+						putCol(y++, `  ⚙ ${f.name}@v${f.rev} [${f.scope}] · ${clip(f.description || '', max(10, bodyWidth - 28))}`, C.ink)
+					}
+				}
+				if (y < base - 2) y++
+				if (y < base - 2) putCol(y++, `Saved Workspace Apps (${apps.length})`, C.blue, undefined, true)
+				if (!apps.length && y < base - 2) {
+					putCol(y++, '  (none yet — Ghost & MCP agents can save apps with manifests)', C.dim)
+				} else {
+					const selIdx = clampIdx(tb.index ?? 0, apps.length)
+					for (let i = 0; i < apps.length && y < base - 2; i++) {
+						const a = apps[i]
+						const active = i === selIdx
+						const posTag = a.default_position ? `@${a.default_position}` : ''
+						const line = `${active ? '› ' : '  '}🧩 ${a.name} (${a.kind}${posTag} · ${a.scope}) · ${clip(a.description || a.id, max(8, bodyWidth - 36))}`
+						putCol(y++, line, active ? C.mint : C.ink, active ? '12332f' : undefined, active)
+					}
 				}
 			}
 		} else if (s.mode === 'monitor') {
@@ -1534,6 +1572,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 						: s.mode === 'hertz' ? 'M mint   R rotate   B bind   U url   Esc back'
 							: s.mode === 'services' ? (s.config?.serviceEditId ? 'Enter save   Esc cancel' : '↑↓ select   Enter/E edit   M mode   R refresh   Esc back')
 								: s.mode === 'monitor' ? 'R refresh   Esc / q back'
+								: s.mode === 'toolbox' ? '↑↓ select   Enter launch app   X export MCP   R refresh   Esc / q back'
 								: (s.mode === 'shell' || s.mode === 'agent') ? '↑↓/PgUp·Dn scroll   Ctrl+E edit   Enter open   Esc back'
 									: edit ? '↑↓ choose   Enter open   Esc back'
 								: working ? 'Esc interrupt'

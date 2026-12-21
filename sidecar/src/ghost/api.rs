@@ -147,6 +147,11 @@ async fn start_durable_turn(
         return Ok(receipt);
     }
 
+    if let Some(ref ws) = workspace {
+        if !ws.trim().is_empty() {
+            state.registry.set_active_workspace(ws);
+        }
+    }
     let (sid, session_mutex) = state.session_for(Some(session_id)).await;
     let store = state.store.clone();
     let turn_id = receipt.turn_id.clone();
@@ -1221,10 +1226,15 @@ pub async fn get_agent_config() -> Json<serde_json::Value> {
     let json = read_shared_config();
     let agent = &json["config"]["agent"];
     let keys = agent["keys"].as_object();
-    let has_key = |p: &str| keys.map(|k| k.get(p).and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)).unwrap_or(false);
+    let has_key = |p: &str| {
+        super::read_provider_key_keyring(p).is_some()
+            || keys
+                .map(|k| k.get(p).and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false))
+                .unwrap_or(false)
+    };
+    // Configured = provider+model chosen, and (local provider OR its key set).
     let provider = agent["provider"].as_str().unwrap_or("").to_string();
     let model = agent["model"].as_str().unwrap_or("").to_string();
-    // Configured = provider+model chosen, and (local provider OR its key set).
     // Configured = provider+model chosen, and (local/n8 provider OR its key set).
     let local = provider == "ollama" || provider.starts_with("n8:");
     let configured = !provider.is_empty() && !model.is_empty() && (local || has_key(&provider));
@@ -1306,9 +1316,16 @@ pub async fn post_agent_config(
         for (k, v) in keys {
             if let Some(val) = v.as_str() {
                 if val == "-" {
+                    super::delete_provider_key_keyring(k);
                     json["config"]["agent"]["keys"][k] = serde_json::json!("");
                 } else if !val.is_empty() {
-                    json["config"]["agent"]["keys"][k] = serde_json::json!(val);
+                    // Store provider keys in OS credential store (H08); fall back
+                    // to hyperia.json only if no OS keyring is available.
+                    if super::write_provider_key_keyring(k, val) {
+                        json["config"]["agent"]["keys"][k] = serde_json::json!("");
+                    } else {
+                        json["config"]["agent"]["keys"][k] = serde_json::json!(val);
+                    }
                 }
             }
         }

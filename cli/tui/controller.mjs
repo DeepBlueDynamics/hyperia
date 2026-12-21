@@ -268,6 +268,14 @@ export function controller({
 		},
 		// Native TUI floating overlay widgets anchored above the prompt shelf
 		floatingWidgets: [],
+		// Phase 5 Directory-Scoped Evolving Toolbox (/toolbox, !apps)
+		toolbox: {
+			loading: false,
+			error: '',
+			data: null,
+			index: 0,
+			returnMode: 'chat'
+		},
 		...initialState
 	}
 	const resolveOrigin = () => (typeof sidecarOrigin === 'function' ? sidecarOrigin() : sidecarOrigin)
@@ -917,6 +925,8 @@ export function controller({
 				} else if (ev.type === 'tui_widget') {
 					endThinking()
 					applyTuiWidget(ev)
+				} else if (ev.type === 'tools_changed') {
+					record('info', `🧩 Toolbox updated (gen ${ev.generation || '?'})${ev.summary ? ' · ' + single(ev.summary) : ''}`)
 				} else if (ev.type === 'status') {
 					state.busyLabel = single(ev.text || 'Working…').slice(0, 80)
 				} else if (ev.type === 'error') {
@@ -1802,6 +1812,103 @@ export function controller({
 	function tzOffsetMins() {
 		try { return -new Date().getTimezoneOffset() } catch { return 0 }
 	}
+	// ── Phase 5: Directory-Scoped Evolving Toolbox & Ollaya Offline Dispatch ─
+	function toolboxAppsList() {
+		const tb = state.toolbox?.data || {}
+		return [...(tb.apps || []), ...(tb.global_apps || [])]
+	}
+	async function refreshToolbox() {
+		state.toolbox.loading = true
+		state.toolbox.error = ''
+		onChange()
+		if (!live) {
+			state.toolbox.loading = false
+			state.toolbox.data = {workspace_id: currentWs() || 'preview', generation: 0, functions: [], apps: [], global_functions: [], global_apps: [], evolve_worker_available: false}
+			state.notice = 'Preview · R refresh · Esc back'
+			onChange()
+			return
+		}
+		try {
+			const ws = encodeURIComponent(currentWs())
+			const res = await fetchApi(`/api/toolbox?workspace=${ws}`, {signal: timeout(4000)})
+			const json = await res.json()
+			state.toolbox.data = json.toolbox || null
+			state.toolbox.index = 0
+			state.notice = '↑↓ select app · Enter launch · X export MCP · R refresh · Esc back'
+		} catch (err) {
+			state.toolbox.error = single(err?.message || 'Could not load directory toolbox.')
+		} finally {
+			state.toolbox.loading = false
+			onChange()
+		}
+	}
+	async function openToolbox(returnMode = 'chat') {
+		state.toolbox.returnMode = returnMode || 'chat'
+		switchTo('toolbox')
+		await refreshToolbox()
+	}
+	async function exportToolboxMcp() {
+		if (!live) {
+			state.notice = 'Export Project MCP requires a live sidecar.'
+			return onChange()
+		}
+		try {
+			const res = await (await postApi('/api/toolbox/export-mcp', {workspace: currentWs()}, timeout(5000))).json()
+			state.notice = res?.manifest_path ? `Exported Project MCP → ${res.manifest_path}` : 'Exported Project MCP descriptor.'
+		} catch (err) {
+			state.notice = single(err?.message || 'Failed exporting Project MCP.')
+		}
+		onChange()
+	}
+	async function dispatchOllayaApp(utterance = '', explicitAppId = '') {
+		if (!live) {
+			record('info', 'Ollaya offline app dispatch requires a live sidecar.')
+			return onChange()
+		}
+		try {
+			const res = await (await postApi('/api/toolbox/ollaya-dispatch', {
+				workspace: currentWs(),
+				utterance: String(utterance || '').trim(),
+				app_id: String(explicitAppId || '').trim() || undefined
+			}, timeout(8000))).json()
+			if (!res?.matched || !res.app) {
+				const why = single(res?.reason || 'No saved workspace app matched.')
+				if (state.mode === 'toolbox') state.notice = why
+				else record('info', `Ollaya (${res?.backend || 'router'}): ${why}`)
+				return onChange()
+			}
+			const app = res.app
+			if (state.mode === 'toolbox') switchTo('chat')
+			if (app.kind === 'tui_float' || app.kind === 'tui_inline' || app.kind === 'tui_pane') {
+				applyTuiWidget({
+					id: app.id,
+					action: 'upsert',
+					title: app.name,
+					placement: app.kind === 'tui_float' ? 'float' : 'inline',
+					position: app.default_position || 'top-right',
+					lines: Array.isArray(app.lines) && app.lines.length ? app.lines : ['(hydrated)']
+				})
+				record('info', `Launched saved app "${app.name}" (${app.kind} · ${res.backend || 'ollaya'})`)
+			} else if (typeof onToolMount === 'function' && res.mount_id) {
+				onToolMount({
+					id: res.mount_id,
+					name: app.name,
+					srcdoc: app.srcdoc || '',
+					height: 320,
+					exposes: app.exposes || [],
+					permits: app.permits || [],
+					surface: app.kind === 'sticky' ? 'sticky' : app.kind === 'web_split' ? 'split' : 'pane',
+					agent_readable: Boolean(app.agent_readable)
+				})
+				record('info', `Launched saved app "${app.name}" (${app.kind} · ${res.backend || 'ollaya'})`)
+			}
+		} catch (err) {
+			const msg = single(err?.message || 'Ollaya dispatch failed.')
+			if (state.mode === 'toolbox') state.notice = msg
+			else record('error', msg)
+		}
+		onChange()
+	}
 	function looksLikeUrl(s) {
 		const t = String(s || '').trim()
 		return /^https?:\/\//i.test(t) || (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/.*)?$/i.test(t) && !t.includes(' '))
@@ -2205,12 +2312,20 @@ export function controller({
 			openMonitor('chat')
 			return true
 		}
+		if (cmd === '!toolbox' || cmd === '/toolbox' || cmd === '!apps' || cmd === '/apps') {
+			void openToolbox('chat')
+			return true
+		}
+		if (cmd === '!ollaya' || cmd === '/ollaya') {
+			void dispatchOllayaApp(rawArg)
+			return true
+		}
 		if (cmd === '/model-config' || cmd === '!model-config') {
 			openModelSettings(rawArg || state.config.savedModel || state.model, 'chat')
 			return true
 		}
 		if (cmd === '!help' || cmd === '/help') {
-			record('info', 'Commands: !monitor · !save [url] [#tag] [@col] · !crawl <url> [--links] [limit=25] · !find <query> · !bookmarks · !recent · !open <~id> · !tag <~id> #tag · !mail · !clear · !history (F4) · /sessions · /cd <dir> · /provider · /config · /hertz · /services · /update')
+			record('info', 'Commands: !toolbox · !apps · !ollaya <ask> · !monitor · !save [url] [#tag] [@col] · !crawl <url> [--links] [limit=25] · !find <query> · !bookmarks · !recent · !open <~id> · !tag <~id> #tag · !mail · !clear · !history (F4) · /sessions · /cd <dir> · /provider · /config · /hertz · /services · /update')
 			onChange()
 			return true
 		}
@@ -2563,6 +2678,9 @@ export function controller({
 				endThinking()
 				sawText = true
 				applyTuiWidget(ev)
+				break
+			case 'tools_changed':
+				record('info', `🧩 Toolbox updated (gen ${ev.generation || '?'})${ev.summary ? ' · ' + single(ev.summary) : ''}`)
 				break
 			case 'retrying':
 				state.busyLabel = 'Retrying…'
@@ -3462,8 +3580,37 @@ export function controller({
 			return
 		}
 
-		// ── /services view ───────────────────────────────────────────────────
-		// ── /services view ───────────────────────────────────────────────────
+		// ── Phase 5 Directory-Scoped Evolving Toolbox (/toolbox, !apps) ──────
+		if (state.mode === 'toolbox') {
+			if (name === 'escape' || text.toLowerCase() === 'q') {
+				return switchTo(state.toolbox.returnMode || 'chat')
+			}
+			const apps = toolboxAppsList()
+			if (name === 'down' || (ctrl && name === 'n')) {
+				if (apps.length) state.toolbox.index = (state.toolbox.index + 1) % apps.length
+				onChange()
+				return
+			}
+			if (name === 'up' || (ctrl && name === 'p')) {
+				if (apps.length) state.toolbox.index = (state.toolbox.index + apps.length - 1) % apps.length
+				onChange()
+				return
+			}
+			if (enter) {
+				const app = apps[state.toolbox.index]
+				if (app) void dispatchOllayaApp('', app.id)
+				return
+			}
+			if (text.toLowerCase() === 'r') {
+				void refreshToolbox()
+				return
+			}
+			if (text.toLowerCase() === 'x') {
+				void exportToolboxMcp()
+				return
+			}
+			return
+		}
 		if (state.mode === 'services') {
 			if (state.config.serviceEditId) {
 				if (name === 'escape') {

@@ -655,6 +655,55 @@ pub struct RenderRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AppMountRequest {
+    /// Short friendly name for the app (e.g. 'ops_monitor', 'weather'). Used as tab/sticky title.
+    pub name: String,
+    /// Complete self-contained HTML document with inline <style> and <script> (no external <script src>/<link href>).
+    pub srcdoc: String,
+    /// Surface: 'pane' (dedicated Hyperia WebPane tab, default), 'split' (side-by-side inside an existing tab via split_pane/split_tab), or 'sticky' (floating sticky). Never stacks above chat.
+    pub surface: Option<String>,
+    /// Optional paneId or label from terminal_status to split beside (implies surface='split').
+    pub split_pane: Option<String>,
+    /// Optional tab name to split inside (implies surface='split').
+    pub split_tab: Option<String>,
+    /// Split direction when splitting: 'vertical' (left/right, default) or 'horizontal' (top/bottom).
+    pub direction: Option<String>,
+    /// Optional initial JSON data map exposed to the app via window.hyperiaWidget.getData(key).
+    pub data: Option<serde_json::Value>,
+    /// Optional allowlist of data keys the app may fetch.
+    pub exposes: Option<Vec<String>>,
+    /// Optional allowlist of action names the app may queue back.
+    pub permits: Option<Vec<String>>,
+    /// Eyes-off by default (false). Set true only when app_read should be allowed to inspect reported state.
+    pub agent_readable: Option<bool>,
+    /// Optional: persist this app manifest into the workspace's Phase 5 directory toolbox.
+    pub save_to_workspace: Option<bool>,
+    /// Optional host workspace path when save_to_workspace=true.
+    pub workspace: Option<String>,
+    /// Optional short description when saving to the workspace toolbox.
+    pub description: Option<String>,
+    /// Optional example utterances for Ollaya offline routing when saving to the workspace toolbox.
+    pub examples: Option<Vec<String>>,
+    /// Optional read-only host broker feeds to auto-hydrate on relaunch (e.g. telemetry.summary, lume.status).
+    pub requires: Option<Vec<String>>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AppUpdateRequest {
+    /// Mount id returned by app_mount (e.g. 'm-...').
+    pub id: String,
+    /// JSON object of key-value updates merged into the mounted app's exposed data.
+    pub data: serde_json::Value,
+    /// Automatically expose new keys in `data` (default true).
+    pub expose: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AppReadRequest {
+    /// Mount id returned by app_mount (e.g. 'm-...').
+    pub id: String,
+}
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WebReloadRequest {
     /// Window ID — the `id` field from terminal_status. Omit to use the focused window.
     pub window: Option<u32>,
@@ -1976,6 +2025,64 @@ impl HyperiaMcp {
         Ok(CallToolResult::success(vec![Content::text(resp)]))
     }
 
+    #[tool(description = "Mount a self-contained HTML/JS app directly in Hyperia as a dedicated WebPane tab ('pane', default), a split pane inside an existing tab ('split' with split_pane/split_tab), or a floating sticky ('sticky') — without running a container server or exposing a port. Consent-gated like open_web_pane/terminal_split; apps are eyes-off by default unless agent_readable=true. Set save_to_workspace=true with workspace to save the app manifest into that directory's Phase 5 toolbox for future sessions and Ollaya offline launch.")]
+    async fn app_mount(
+        &self,
+        Parameters(req): Parameters<AppMountRequest>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let body = serde_json::json!({
+            "name": req.name,
+            "srcdoc": req.srcdoc,
+            "surface": req.surface,
+            "split_pane": req.split_pane,
+            "split_tab": req.split_tab,
+            "direction": req.direction,
+            "data": req.data,
+            "exposes": req.exposes,
+            "permits": req.permits,
+            "agent_readable": req.agent_readable.unwrap_or(false),
+            "save_to_workspace": req.save_to_workspace.unwrap_or(false),
+            "workspace": req.workspace,
+            "description": req.description,
+            "examples": req.examples,
+            "requires": req.requires,
+        });
+        let resp = self
+            .post_json_as("/api/widgets/mount", &body, forwarded_auth(&ctx).as_deref())
+            .await?;
+        Ok(CallToolResult::success(vec![Content::text(resp)]))
+    }
+
+    #[tool(description = "Push live data updates to a mounted Hyperia app (`id` returned by app_mount). The app reads updates via window.hyperiaWidget / /api/ghost/widget/<id>/all.")]
+    async fn app_update(
+        &self,
+        Parameters(req): Parameters<AppUpdateRequest>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let path = format!("/api/widgets/{}/update", urlencoding::encode(&req.id));
+        let body = serde_json::json!({
+            "data": req.data,
+            "expose": req.expose.unwrap_or(true),
+        });
+        let resp = self
+            .post_json_as(&path, &body, forwarded_auth(&ctx).as_deref())
+            .await?;
+        Ok(CallToolResult::success(vec![Content::text(resp)]))
+    }
+
+    #[tool(description = "Read structured state reported by a mounted Hyperia app via window.hyperiaWidget.reportState(state). Returns 403 unless the app was mounted with agent_readable=true (eyes-off by default).")]
+    async fn app_read(
+        &self,
+        Parameters(req): Parameters<AppReadRequest>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let path = format!("/api/widgets/{}/read", urlencoding::encode(&req.id));
+        let resp = self
+            .get_as(&path, forwarded_auth(&ctx).as_deref())
+            .await?;
+        Ok(CallToolResult::success(vec![Content::text(resp)]))
+    }
     #[tool(description = "Reload a web pane browser page. Address panes with window/tab/pane. Panes are addressed by name or paneId (from terminal_status).")]
     async fn terminal_web_reload(
         &self,
@@ -2568,6 +2675,11 @@ impl HyperiaMcp {
                 "name": "web",
                 "description": "Open and operate embedded web panes: navigate to a URL, read rendered page content, click, move the mouse, and evaluate JS in the page. open_in_browser hands one page to the human's own default browser (asks every time).",
                 "tools": ["open_web_pane", "open_in_browser", "web_pane_content", "web_pane_eval", "web_pane_mouse", "terminal_web_click", "terminal_web_reload"]
+            },
+            {
+                "name": "apps",
+                "description": "Mount, update, and read self-contained HTML/JS apps directly inside Hyperia as WebPane tabs, splits, or floating stickies without exposing a container port (consent-gated; eyes-off by default; optionally save to a workspace toolbox).",
+                "tools": ["app_mount", "app_update", "app_read"]
             },
             {
                 "name": "stickies",

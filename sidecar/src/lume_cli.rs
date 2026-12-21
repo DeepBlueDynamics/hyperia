@@ -158,25 +158,68 @@ pub async fn probe_status() -> LumeCliStatus {
     }
 }
 
+/// Append ingested OTLP metric samples to `~/.hyperia/lume/ti/metrics.jsonl`
+/// so host telemetry survives sidecar restarts and can be queried alongside RAM.
+pub fn append_ti_metrics_disk(samples: &[crate::telemetry::MetricSample]) {
+    append_ti_metrics_disk_at(samples, &default_ti_store());
+}
+
+/// Append ingested OTLP metric samples to `<store>/metrics.jsonl`.
+pub fn append_ti_metrics_disk_at(samples: &[crate::telemetry::MetricSample], dir: &Path) {
+    if samples.is_empty() {
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let path = dir.join("metrics.jsonl");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        for s in samples {
+            if let Ok(line) = serde_json::to_string(s) {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+}
+
+/// Read the most recent persisted metric samples from `~/.hyperia/lume/ti/metrics.jsonl`.
+pub fn read_ti_metrics_disk(limit: usize, store: Option<&Path>) -> Vec<serde_json::Value> {
+    let root = store.map(PathBuf::from).unwrap_or_else(default_ti_store);
+    let path = root.join("metrics.jsonl");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<serde_json::Value> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    if rows.len() > limit {
+        rows = rows.split_off(rows.len() - limit);
+    }
+    rows
+}
+
 /// Run a validated read-only Lume TI SQL query against `store` (defaulting to
-/// `~/.hyperia/lume/ti`) and return parsed JSON rows.
+/// `~/.hyperia/lume/ti`) and return parsed JSON rows. Falls back cleanly to
+/// persisted `metrics.jsonl` rows when the Lume binary is absent.
 pub async fn ti_query(sql: &str, store: Option<&Path>) -> Result<serde_json::Value, String> {
     let safe_sql = validate_readonly_sql(sql)?;
     let root = store.map(PathBuf::from).unwrap_or_else(default_ti_store);
-    if !root.exists() {
-        return Ok(serde_json::json!({
-            "rows": [],
-            "store": root.to_string_lossy(),
-            "note": "Lume TI store has not been initialized yet"
-        }));
+    if resolve_binary().is_some() && root.exists() {
+        let root_str = root.to_string_lossy().to_string();
+        if let Ok(stdout) = run_lume(&["ti", "query", &safe_sql, "--store", &root_str, "--json"]).await {
+            return serde_json::from_str::<serde_json::Value>(stdout.trim())
+                .or_else(|_| Ok(serde_json::json!({ "raw": stdout.trim() })));
+        }
     }
-    let root_str = root.to_string_lossy().to_string();
-    let stdout = run_lume(&["ti", "query", &safe_sql, "--store", &root_str, "--json"]).await?;
-    serde_json::from_str::<serde_json::Value>(stdout.trim())
-        .or_else(|_| Ok(serde_json::json!({ "raw": stdout.trim() })))
+    let rows = read_ti_metrics_disk(200, Some(&root));
+    Ok(serde_json::json!({
+        "rows": rows,
+        "backend": "disk_jsonl_fallback",
+        "store": root.to_string_lossy(),
+    }))
 }
-
-/// GET /api/lume/status
 pub async fn get_lume_status() -> axum::Json<LumeCliStatus> {
     axum::Json(probe_status().await)
 }
@@ -204,5 +247,47 @@ mod tests {
             assert!(st.version.as_deref().unwrap_or("").contains("lume"));
             assert!(st.binary_path.is_some());
         }
+    }
+
+    #[test]
+    fn ti_metrics_disk_round_trip_preserves_latest_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "hyperia-lume-ti-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let samples = vec![
+            crate::telemetry::MetricSample {
+                ts_ms: 1000,
+                name: "cpu.utilization".into(),
+                unit: "%".into(),
+                kind: "gauge".into(),
+                value: 42.5,
+                service: "test-agent".into(),
+                pane_uid: "pane-1".into(),
+                attrs: std::collections::HashMap::new(),
+            },
+            crate::telemetry::MetricSample {
+                ts_ms: 2000,
+                name: "cpu.utilization".into(),
+                unit: "%".into(),
+                kind: "gauge".into(),
+                value: 71.0,
+                service: "test-agent".into(),
+                pane_uid: "pane-1".into(),
+                attrs: std::collections::HashMap::new(),
+            },
+        ];
+        append_ti_metrics_disk_at(&samples, &dir);
+        let rows = read_ti_metrics_disk(10, Some(&dir));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], "cpu.utilization");
+        assert_eq!(rows[1]["value"], 71.0);
+        let latest_only = read_ti_metrics_disk(1, Some(&dir));
+        assert_eq!(latest_only.len(), 1);
+        assert_eq!(latest_only[0]["value"], 71.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,6 +3,7 @@ pub mod api;
 pub mod asset;
 pub mod bootstub;
 pub mod compressor;
+pub mod evolve;
 pub mod ferricula;
 pub mod n8_runner;
 pub mod ollaya;
@@ -101,10 +102,13 @@ pub fn load_config() -> Option<GhostConfig> {
     let providers = &cfg["providers"];
     let provider_section = &providers[&provider];
 
-    // Token: the Hyperia Agent config pane's key wins (config.agent.keys.<p>),
+    // Token: OS keyring (H08) wins first, then config.agent.keys.<p>,
     // then the provider section, then stored env from chooser config, then
     // system env, then legacy agentToken.
-    let mut api_key = cfg["agent"]["keys"][&provider].as_str().unwrap_or("").trim().to_string();
+    let mut api_key = read_provider_key_keyring(&provider).unwrap_or_default();
+    if api_key.is_empty() {
+        api_key = cfg["agent"]["keys"][&provider].as_str().unwrap_or("").trim().to_string();
+    }
     if api_key.is_empty() {
         api_key = provider_section["token"].as_str().unwrap_or("").to_string();
     }
@@ -266,3 +270,47 @@ fn legacy_provider_hint(legacy_model: &str) -> String {
 pub(crate) fn config_path() -> Option<PathBuf> {
     crate::util::shared_config_path()
 }
+
+const PROVIDER_KEYRING_SERVICE: &str = "hyperia-agent";
+
+/// Read a provider API key from the OS credential store (H08).
+pub fn read_provider_key_keyring(provider: &str) -> Option<String> {
+    let p = provider.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return None;
+    }
+    let user = format!("provider:{p}");
+    keyring::Entry::new(PROVIDER_KEYRING_SERVICE, &user)
+        .ok()?
+        .get_password()
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Persist a provider API key into the OS credential store (H08).
+/// Returns `true` when stored in the OS keyring so callers can omit plaintext from JSON.
+pub fn write_provider_key_keyring(provider: &str, secret: &str) -> bool {
+    let p = provider.trim().to_ascii_lowercase();
+    let val = secret.trim();
+    if p.is_empty() || val.is_empty() {
+        return false;
+    }
+    let user = format!("provider:{p}");
+    keyring::Entry::new(PROVIDER_KEYRING_SERVICE, &user)
+        .and_then(|e| e.set_password(val))
+        .is_ok()
+}
+
+/// Remove a provider API key from the OS credential store (best-effort).
+pub fn delete_provider_key_keyring(provider: &str) {
+    let p = provider.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return;
+    }
+    let user = format!("provider:{p}");
+    if let Ok(entry) = keyring::Entry::new(PROVIDER_KEYRING_SERVICE, &user) {
+        let _ = entry.delete_credential();
+    }
+}
+

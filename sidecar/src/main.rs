@@ -92,8 +92,10 @@ pub(crate) struct AppState {
     telemetry: telemetry::TelemetryStore,
     pub(crate) render: render::RenderStore,
     pub(crate) web_index: web_index::WebIndexStore,
+    pub(crate) widget_store: std::sync::Arc<ghost::widget::WidgetStore>,
+    pub(crate) toolbox: std::sync::Arc<ghost::evolve::ToolboxStore>,
+    pub(crate) http_port: u16,
 }
-// ---------------------------------------------------------------------------
 // Route handlers
 // ---------------------------------------------------------------------------
 
@@ -3952,7 +3954,253 @@ async fn post_open_web_pane(
 const BROWSER_OPEN_DENIED: &str =
     "Opening browser pages was denied by the user. Don't retry — ask the human directly.";
 
-/// Hand a checked page to Electron, which opens it in the default browser.
+/// POST /api/widgets/mount — consent-gated HTML/JS app mounting for container / MCP agents.
+/// Shares Ghost's `WidgetStore` and opens as a dedicated WebPane (`pane`, default),
+/// split inside an existing tab (`split`), or floating sticky (`sticky`). Never stacks
+/// HTML above the Hyperia chat GUI. Optionally persists into the directory toolbox.
+async fn post_widget_mount(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> (StatusCode, String) {
+    let caller = state.bridge.resolve_caller(bearer_token(&headers).as_deref()).await;
+    if caller.is_anonymous() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "ok": false, "error": "Hyperia authentication token required for /api/widgets/mount." }).to_string(),
+        );
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+    let name = parsed["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("app")
+        .to_string();
+    let srcdoc = parsed["srcdoc"].as_str().unwrap_or("").to_string();
+    if srcdoc.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "ok": false, "error": "srcdoc is required" }).to_string(),
+        );
+    }
+
+    let split_pane = parsed["split_pane"]
+        .as_str()
+        .or_else(|| parsed["pane"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let split_tab = parsed["split_tab"]
+        .as_str()
+        .or_else(|| parsed["tab"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_surface = parsed["surface"].as_str().unwrap_or("pane").trim().to_ascii_lowercase();
+    let wants_split = split_pane.is_some() || split_tab.is_some() || raw_surface == "split";
+    let surface = if wants_split {
+        "split"
+    } else if raw_surface == "sticky" {
+        "sticky"
+    } else {
+        "pane"
+    };
+    let agent_readable = parsed["agent_readable"].as_bool().unwrap_or(false);
+    let data: std::collections::HashMap<String, serde_json::Value> = parsed["data"]
+        .as_object()
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    let exposes: Vec<String> = parsed["exposes"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let permits: Vec<String> = parsed["permits"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+
+    let purpose = format!("Mounting Hyperia app '{}' ({})", toast_purpose_snippet(&name, 60), surface);
+    let cap_action = if surface == "split" { "create_pane" } else { "create_web" };
+    if let Err(resp) = enforce_create_with_purpose(&state, &headers, cap_action, &purpose).await {
+        return resp;
+    }
+
+    let mount_id = state.widget_store.mount_with_options(
+        name.clone(),
+        &srcdoc,
+        data,
+        exposes.clone(),
+        permits.clone(),
+        surface,
+        agent_readable,
+    );
+    let page_url = format!("http://127.0.0.1:{}/api/ghost/widget/{}/page", state.http_port, mount_id);
+
+    // Optionally save declarative manifest into the Phase 5 directory toolbox.
+    let mut saved_app_id: Option<String> = None;
+    if parsed["save_to_workspace"].as_bool().unwrap_or(false) {
+        let ws = parsed["workspace"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| fsnav::home_dir().to_string_lossy().to_string());
+        let app_kind = match surface {
+            "split" => "web_split",
+            "sticky" => "sticky",
+            _ => "web_pane",
+        };
+        let req = ghost::evolve::SaveAppRequest {
+            id: String::new(),
+            name: name.clone(),
+            description: parsed["description"].as_str().unwrap_or("").to_string(),
+            examples: parsed["examples"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
+            kind: app_kind.into(),
+            default_position: None,
+            srcdoc: srcdoc.clone(),
+            lines: Vec::new(),
+            exposes,
+            permits,
+            agent_readable,
+            requires: parsed["requires"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
+            provenance: format!("mcp:{}", caller.principal_key()),
+        };
+        if let Ok((saved, _)) = state.toolbox.save_app(&ws, req) {
+            saved_app_id = Some(saved.id);
+        }
+    }
+
+    let open_result = if surface == "split" {
+        let direction = parsed["direction"].as_str().unwrap_or("vertical");
+        let target_uid = state
+            .bridge
+            .resolve_pane_uid(
+                parsed["window"].as_u64().map(|v| v as u32),
+                split_tab.as_deref(),
+                split_pane.as_deref(),
+            )
+            .await;
+        let cmd = serde_json::json!({
+            "type": "Split",
+            "direction": direction,
+            "profile": "",
+            "command": "",
+            "uid": target_uid,
+            "url": page_url,
+        });
+        state.bridge.send_command(cmd).await
+    } else if surface == "sticky" {
+        let cmd = serde_json::json!({
+            "type": "CreateStickyNote",
+            "text": srcdoc,
+            "name": name,
+            "language": "html",
+            "open": true
+        });
+        state.bridge.send_command(cmd).await
+    } else {
+        let cmd = serde_json::json!({ "type": "OpenWebPane", "url": page_url });
+        state.bridge.send_command(cmd).await
+    };
+
+    match open_result {
+        Ok(r) => {
+            stamp_created_pane(&state, &headers, &r).await;
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "id": mount_id,
+                    "name": name,
+                    "surface": surface,
+                    "agent_readable": agent_readable,
+                    "page_url": format!("/api/ghost/widget/{}/page", mount_id),
+                    "saved_app_id": saved_app_id,
+                    "pane": serde_json::from_str::<serde_json::Value>(&r).unwrap_or(serde_json::Value::String(r)),
+                })
+                .to_string(),
+            )
+        }
+        Err(e) => (
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "id": mount_id,
+                "name": name,
+                "surface": surface,
+                "agent_readable": agent_readable,
+                "page_url": format!("/api/ghost/widget/{}/page", mount_id),
+                "saved_app_id": saved_app_id,
+                "warning": e,
+            })
+            .to_string(),
+        ),
+    }
+}
+
+/// POST /api/widgets/{id}/update — push live data updates to a mounted widget (auth required).
+async fn post_widget_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: String,
+) -> (StatusCode, String) {
+    let caller = state.bridge.resolve_caller(bearer_token(&headers).as_deref()).await;
+    if caller.is_anonymous() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "ok": false, "error": "Hyperia authentication token required." }).to_string(),
+        );
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+    let patch: std::collections::HashMap<String, serde_json::Value> = parsed["data"]
+        .as_object()
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    let expose = parsed["expose"].as_bool().unwrap_or(true);
+    match state.widget_store.update_data(&id, patch, expose) {
+        Ok((version, data)) => (
+            StatusCode::OK,
+            serde_json::json!({ "ok": true, "id": id, "version": version, "data": data }).to_string(),
+        ),
+        Err(e) => (
+            StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::BAD_REQUEST),
+            serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        ),
+    }
+}
+
+/// GET /api/widgets/{id}/read — read reported state (403 unless `agent_readable: true`).
+async fn get_widget_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> (StatusCode, String) {
+    let caller = state.bridge.resolve_caller(bearer_token(&headers).as_deref()).await;
+    if caller.is_anonymous() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "ok": false, "error": "Hyperia authentication token required." }).to_string(),
+        );
+    }
+    match state.widget_store.get_state(&id) {
+        Ok(val) => (
+            StatusCode::OK,
+            serde_json::json!({ "ok": true, "id": id, "state": val }).to_string(),
+        ),
+        Err(e) => (
+            StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::FORBIDDEN),
+            serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+        ),
+    }
+}
 async fn open_in_default_browser(state: &AppState, target: &browser_open::Target) -> Result<(), String> {
     let cmd = serde_json::json!({"type": "OpenExternal", "url": target.url});
     let raw = state.bridge.send_command(cmd).await?;
@@ -5464,7 +5712,22 @@ async fn main() -> anyhow::Result<()> {
         fsnav::home_dir().join(".hyperia").join("telemetry").join("file-events.jsonl"),
     );
     let dash_state = dashboard::DashboardState::new(telem.clone());
-    let state = AppState { bridge, log_buffer, telemetry: telem, render: render::RenderStore::new(), web_index: web_index::WebIndexStore::new() };
+    // Mint Ghost's persistent identity & construct GhostState first so AppState
+    // shares the exact same WidgetStore and Phase 5 ToolboxStore with Ghost.
+    let ghost_token = bridge.identity().mint("Ghost 👻").await.token;
+    bridge.trust_agent_token(&ghost_token);
+    let ghost_state = ghost::GhostState::new(args.port, ghost_token);
+    let shared_registry = ghost_state.registry.clone();
+    let state = AppState {
+        bridge,
+        log_buffer,
+        telemetry: telem,
+        render: render::RenderStore::new(),
+        web_index: web_index::WebIndexStore::new(),
+        widget_store: shared_registry.widget_store(),
+        toolbox: shared_registry.toolbox(),
+        http_port: args.port,
+    };
     host_telemetry::forward::spawn_sender();
     host_telemetry::watcher::spawn(state.bridge.clone(), state.telemetry.clone());
     radio::spawn(state.bridge.clone());
@@ -5477,9 +5740,6 @@ async fn main() -> anyhow::Result<()> {
     let bridge_for_monitor = state.bridge.clone();
     // Bridge handle for the identity middleware (runs across all routes incl. /mcp).
     let bridge_for_mw = state.bridge.clone();
-    // Bridge handle to mint Ghost's identity (state is moved into the router below).
-    let bridge_for_ghost = state.bridge.clone();
-
     let app = axum::Router::new()
         .route("/health", axum::routing::get(|| async { "ok" }))
         .route("/api/mcp/hyperia.py", axum::routing::get(get_mcp_python))
@@ -5592,6 +5852,19 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/web-index/tag", axum::routing::post(web_index::post_tag))
         .route("/api/ollaya/route", axum::routing::post(ghost::ollaya::post_ollaya_route))
         .route("/api/ollaya/hydrate", axum::routing::post(ghost::ollaya::post_ollaya_hydrate))
+        // Phase 5: consent-gated container-agent app mounts + directory-scoped evolving toolbox
+        .route("/api/widgets/mount", axum::routing::post(post_widget_mount))
+        .route("/api/widgets/{id}/update", axum::routing::post(post_widget_update))
+        .route("/api/widgets/{id}/read", axum::routing::get(get_widget_read))
+        .route("/api/toolbox", axum::routing::get(ghost::evolve::get_toolbox))
+        .route("/api/toolbox/publish", axum::routing::post(ghost::evolve::post_toolbox_publish))
+        .route("/api/toolbox/invoke", axum::routing::post(ghost::evolve::post_toolbox_invoke))
+        .route("/api/toolbox/rollback", axum::routing::post(ghost::evolve::post_toolbox_rollback))
+        .route("/api/toolbox/delete", axum::routing::post(ghost::evolve::post_toolbox_delete))
+        .route("/api/toolbox/apps/save", axum::routing::post(ghost::evolve::post_toolbox_save_app))
+        .route("/api/toolbox/share", axum::routing::post(ghost::evolve::post_toolbox_share))
+        .route("/api/toolbox/export-mcp", axum::routing::post(ghost::evolve::post_toolbox_export_mcp))
+        .route("/api/toolbox/ollaya-dispatch", axum::routing::post(ghost::evolve::post_toolbox_ollaya_dispatch))
         .route("/api/ferricula/steve/talk", axum::routing::post(ghost::api::post_steve_talk))
         .route("/api/ferricula/steve/status", axum::routing::get(ghost::api::get_steve_status))
         .route("/api/web-index/item/{id}", axum::routing::get(web_index::get_item).delete(web_index::delete_item))
@@ -5640,15 +5913,7 @@ async fn main() -> anyhow::Result<()> {
         .with_state(dash_state);
 
     // Ghost agent routes — always mounted, config lazy-loaded per request.
-    // Mint Ghost a persistent identity so its sidecar API calls are attributed
-    // (not anonymous) — same IdentityStore resolve_caller reads (#22).
-    let ghost_token = bridge_for_ghost.identity().mint("Ghost 👻").await.token;
-    // Hyperia's OWN agent is consent-exempt (trusted by TOKEN, never name):
-    // the user configured it, so its pane actions are the user's ask — no
-    // approval prompts for the built-in agent (#131).
-    bridge_for_ghost.trust_agent_token(&ghost_token);
-    let ghost_state = ghost::GhostState::new(args.port, ghost_token);
-    let shared_registry = ghost_state.registry.clone();
+    // Ghost agent routes — always mounted, config lazy-loaded per request.
     let ghost_routes = axum::Router::new()
         .route("/api/ghost/chat", axum::routing::post(ghost::api::ghost_chat))
         .route("/api/ghost/v2/workspaces", axum::routing::get(ghost::api::v2_list_workspaces).post(ghost::api::v2_mutate_workspace))
@@ -5827,8 +6092,16 @@ mod identity_agent_tests {
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let bridge = Bridge::with_stores(identity::IdentityStore::for_tests(dir.join("sessions.json"), agents),
             perms::PermStore::for_tests());
-        (AppState { bridge, log_buffer: logs::new_log_buffer(), telemetry: telemetry::TelemetryStore::new(),
-            render: render::RenderStore::new(), web_index: web_index::WebIndexStore::new_at(dir.join("web_index")) }, dir)
+        (AppState {
+            bridge,
+            log_buffer: logs::new_log_buffer(),
+            telemetry: telemetry::TelemetryStore::new(),
+            render: render::RenderStore::new(),
+            web_index: web_index::WebIndexStore::new_at(dir.join("web_index")),
+            widget_store: std::sync::Arc::new(ghost::widget::WidgetStore::new()),
+            toolbox: std::sync::Arc::new(ghost::evolve::ToolboxStore::open_at(dir.join("toolbox"))),
+            http_port: 9800,
+        }, dir)
     }
 
     #[tokio::test]
@@ -5890,6 +6163,140 @@ mod delivery_message_tests {
 }
 
 #[cfg(test)]
+mod widget_mount_api_tests {
+    use super::*;
+
+    fn test_state(trusted: bool) -> (AppState, HeaderMap, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "hyperia-widget-api-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let token = "widget-agent-token".to_string();
+        let agents = vec![identity::AgentRecord {
+            name: "nemesis8/n8-app-builder".into(),
+            token: token.clone(),
+            created_ms: 1,
+            single_session: false,
+            scope: identity::TokenScope::Full,
+        }];
+        let bridge = Bridge::with_stores(
+            identity::IdentityStore::for_tests(dir.join("sessions.json"), agents),
+            perms::PermStore::for_tests(),
+        );
+        if trusted {
+            bridge.trust_agent_token(&token);
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        (
+            AppState {
+                bridge,
+                log_buffer: logs::new_log_buffer(),
+                telemetry: telemetry::TelemetryStore::new(),
+                render: render::RenderStore::new(),
+                web_index: web_index::WebIndexStore::new_at(dir.join("web_index")),
+                widget_store: std::sync::Arc::new(ghost::widget::WidgetStore::new()),
+                toolbox: std::sync::Arc::new(ghost::evolve::ToolboxStore::open_at(dir.join("toolbox"))),
+                http_port: 9800,
+            },
+            headers,
+            dir,
+        )
+    }
+
+    #[tokio::test]
+    async fn widget_mount_rejects_anonymous_and_enforces_eyes_off_and_updates() {
+        let (state, headers, dir) = test_state(true);
+
+        // Anonymous callers rejected with 401.
+        let (anon_status, _) = post_widget_mount(
+            State(state.clone()),
+            HeaderMap::new(),
+            serde_json::json!({ "name": "clock", "srcdoc": "<html>hi</html>" }).to_string(),
+        )
+        .await;
+        assert_eq!(anon_status, StatusCode::UNAUTHORIZED);
+
+        // Eyes-off default (agent_readable omitted -> false): mount succeeds, read returns 403.
+        let ws = dir.join("proj");
+        let _ = std::fs::create_dir_all(&ws);
+        let (st1, body1) = post_widget_mount(
+            State(state.clone()),
+            headers.clone(),
+            serde_json::json!({
+                "name": "Private Dash",
+                "srcdoc": "<html><body>Private</body></html>",
+                "surface": "pane",
+                "save_to_workspace": true,
+                "workspace": ws.to_string_lossy(),
+                "description": "Private telemetry board",
+                "examples": ["open private dash"]
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "{body1}");
+        let j1: serde_json::Value = serde_json::from_str(&body1).unwrap();
+        let id1 = j1["id"].as_str().unwrap().to_string();
+        assert_eq!(j1["agent_readable"], false);
+        assert!(j1["saved_app_id"].as_str().is_some());
+
+        let (read_denied, _) = get_widget_read(State(state.clone()), headers.clone(), Path(id1.clone())).await;
+        assert_eq!(read_denied, StatusCode::FORBIDDEN);
+
+        // Saved app manifest persisted to workspace toolbox.
+        let summary = state.toolbox.summary(&ws.to_string_lossy());
+        assert_eq!(summary.apps.len(), 1);
+        assert_eq!(summary.apps[0].name, "Private Dash");
+
+        // Opt-in agent_readable: true allows post_widget_update + state read.
+        let (st2, body2) = post_widget_mount(
+            State(state.clone()),
+            headers.clone(),
+            serde_json::json!({
+                "name": "Readable Monitor",
+                "srcdoc": "<html><body>Readable</body></html>",
+                "agent_readable": true,
+                "data": { "count": 1 }
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK, "{body2}");
+        let j2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+        let id2 = j2["id"].as_str().unwrap().to_string();
+
+        let (upd_st, upd_body) = post_widget_update(
+            State(state.clone()),
+            headers.clone(),
+            Path(id2.clone()),
+            serde_json::json!({ "data": { "count": 2 } }).to_string(),
+        )
+        .await;
+        assert_eq!(upd_st, StatusCode::OK, "{upd_body}");
+        let uj: serde_json::Value = serde_json::from_str(&upd_body).unwrap();
+        assert_eq!(uj["version"], 2);
+
+        state
+            .widget_store
+            .set_state(&id2, serde_json::json!({ "ready": true }))
+            .unwrap();
+        let (read_ok, read_body) = get_widget_read(State(state.clone()), headers, Path(id2)).await;
+        assert_eq!(read_ok, StatusCode::OK, "{read_body}");
+        let rj: serde_json::Value = serde_json::from_str(&read_body).unwrap();
+        assert_eq!(rj["state"]["ready"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod browser_open_tests {
     use super::*;
 
@@ -5905,15 +6312,22 @@ mod browser_open_tests {
             perms::PermStore::for_tests());
         let mut headers = HeaderMap::new();
         headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
-        (AppState { bridge, log_buffer: logs::new_log_buffer(), telemetry: telemetry::TelemetryStore::new(),
-            render: render::RenderStore::new(), web_index: web_index::WebIndexStore::new_at(dir.join("web_index")) }, headers, dir)
+        (AppState {
+            bridge,
+            log_buffer: logs::new_log_buffer(),
+            telemetry: telemetry::TelemetryStore::new(),
+            render: render::RenderStore::new(),
+            web_index: web_index::WebIndexStore::new_at(dir.join("web_index")),
+            widget_store: std::sync::Arc::new(ghost::widget::WidgetStore::new()),
+            toolbox: std::sync::Arc::new(ghost::evolve::ToolboxStore::open_at(dir.join("toolbox"))),
+            http_port: 9800,
+        }, headers, dir)
     }
 
     fn open(state: &AppState, headers: &HeaderMap, url: &str) -> tokio::task::JoinHandle<(StatusCode, String)> {
         let body = serde_json::json!({"url": url, "purpose": "test"}).to_string();
         tokio::spawn(post_browser_open(State(state.clone()), headers.clone(), body))
     }
-
     /// The prompt the handler raised for this caller, once it exists.
     async fn prompt_for(state: &AppState, headers: &HeaderMap, url: &str) -> String {
         let who = state.bridge.resolve_caller(bearer_token(headers).as_deref()).await.principal_key();

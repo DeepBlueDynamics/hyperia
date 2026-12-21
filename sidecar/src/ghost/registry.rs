@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::oneshot;
 
+use super::evolve::{PublishFnRequest, RegressionCase, SaveAppRequest, ToolboxStore};
 use super::ferricula::FerriculaBackend;
 use super::types::ToolDef;
 use super::widget::WidgetStore;
-
 /// Response from the renderer to a pending show_* tool call.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,8 +50,12 @@ pub struct ToolRegistry {
     /// /api/ghost/widget/:id/action, and the agent drains the queue at the
     /// top of its next loop iteration.
     widget_store: Arc<WidgetStore>,
+    /// Phase 5: host-owned directory-scoped evolving toolbox (evolved Rust `fn_*`
+    /// transforms + saved workspace apps with declarative Ollaya manifests).
+    toolbox: Arc<ToolboxStore>,
+    /// Host-resolved active workspace directory for the current Ghost session.
+    active_workspace: Arc<Mutex<String>>,
 }
-
 impl ToolRegistry {
     pub fn new(http_port: u16, ghost_token: String) -> Self {
         // Identify Ghost's own sidecar API calls (#22): a minted "Ghost"
@@ -78,9 +82,10 @@ impl ToolRegistry {
             ferricula: None,
             pending_ui: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             widget_store: Arc::new(WidgetStore::new()),
+            toolbox: Arc::new(ToolboxStore::open_default()),
+            active_workspace: Arc::new(Mutex::new(String::new())),
         }
     }
-
     /// Shared WidgetStore — used by the HTTP handlers for widget data/action
     /// endpoints, and by agent.rs's tool_mount intercept to stash payloads
     /// before emitting the SSE event.
@@ -93,6 +98,25 @@ impl ToolRegistry {
         self.http_port
     }
 
+    pub fn toolbox(&self) -> Arc<ToolboxStore> {
+        self.toolbox.clone()
+    }
+
+    pub fn with_toolbox(mut self, tb: Arc<ToolboxStore>) -> Self {
+        self.toolbox = tb;
+        self
+    }
+
+    pub fn set_active_workspace(&self, workspace: &str) {
+        let trimmed = workspace.trim();
+        if !trimmed.is_empty() {
+            *self.active_workspace.lock().unwrap() = trimmed.to_string();
+        }
+    }
+
+    pub fn active_workspace(&self) -> String {
+        self.active_workspace.lock().unwrap().clone()
+    }
     /// Called by the HTTP handler when the renderer submits a ui_response.
     /// Returns true if the id matched a pending widget.
     pub async fn resolve_ui_response(&self, id: &str, response: UiResponse) -> bool {
@@ -187,13 +211,31 @@ impl ToolRegistry {
         defs.push(tool_mount_read_def());
         defs.push(tui_chart_def());
         defs.push(tui_widget_def());
+        defs.push(toolbox_ls_def());
+        defs.push(toolbox_run_app_def());
+        defs.push(evolve_publish_def());
+        defs.push(evolve_rollback_def());
+        defs.push(evolve_delete_def());
+        defs.push(toolbox_save_app_def());
+        defs.push(toolbox_share_def());
+        defs.push(toolbox_export_mcp_def());
         defs.push(spoken_summary_def());
         let dynamic = self.dynamic.lock().unwrap();
         for dt in dynamic.iter() {
             defs.push(dt.def.clone());
         }
         drop(dynamic);
-
+        let active_ws = self.active_workspace();
+        let workspace_fns = if active_ws.is_empty() {
+            Vec::new()
+        } else {
+            self.toolbox.tool_defs_for_workspace(&active_ws)
+        };
+        for wf in &workspace_fns {
+            if !defs.iter().any(|d| d.name == wf.name) {
+                defs.push(wf.clone());
+            }
+        }
         // Doors mode: progressive disclosure overrides the full catalog.
         // Emit core + meta-tools + only the open doors' tool schemas, in
         // core-then-LRU order (see DoorState::live_tools).
@@ -215,6 +257,14 @@ impl ToolRegistry {
                     // silently skipped.
                 }
                 // The `create` door also surfaces every runtime-authored tool.
+                // Approved workspace `fn_*` tools stay callable even when the
+                // `create` door is closed (separation of use vs authoring).
+                for wf in &workspace_fns {
+                    if !out.iter().any(|d| d.name == wf.name) {
+                        out.push(wf.clone());
+                    }
+                }
+                // The `create` door also surfaces legacy runtime-authored tools.
                 if ds.is_door_open("create") {
                     let dynamic = self.dynamic.lock().unwrap();
                     for dt in dynamic.iter() {
@@ -282,6 +332,15 @@ impl ToolRegistry {
                     Err(e) => format!("Error ({}): {}", e.status_code(), e),
                 };
             }
+            "toolbox_ls" => return self.handle_toolbox_ls(input),
+            "toolbox_run_app" => return self.handle_toolbox_run_app(input).await,
+            "evolve_publish" => return self.handle_evolve_publish(input).await,
+            "evolve_rollback" => return self.handle_evolve_rollback(input).await,
+            "evolve_delete" => return self.handle_evolve_delete(input).await,
+            "toolbox_save_app" => return self.handle_toolbox_save_app(input),
+            "toolbox_share" => return self.handle_toolbox_share(input).await,
+            "toolbox_export_mcp" => return self.handle_toolbox_export_mcp(),
+            _ if name.starts_with("fn_") => return self.handle_invoke_evolved_fn(name, input).await,
             _ => {}
         }
 
@@ -570,9 +629,27 @@ impl ToolRegistry {
 
     fn handle_tool_create(&self, input: &serde_json::Value) -> String {
         let name = match input["name"].as_str() {
-            Some(n) => n.to_string(),
+            Some(n) => n.trim().to_string(),
             None => return "Error: 'name' is required".into(),
         };
+        // Reserve `fn_*` and `evolve_*` namespaces so legacy scripts never collide
+        // with directory-scoped evolved Rust functions.
+        let lower_name = name.to_ascii_lowercase();
+        if lower_name.starts_with("fn_") || lower_name.starts_with("evolve_") {
+            return format!(
+                "Error: '{name}' uses the reserved evolved-tool namespace. \
+                 Use `evolve_publish` to build and test isolated directory Rust functions."
+            );
+        }
+        // Restricted sessions disable un-sandboxed legacy shell/script tool creation.
+        if std::env::var("HYPERIA_RESTRICTED_TOOLS")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+            .unwrap_or(false)
+        {
+            return "Error: legacy script tool_create is disabled in restricted sessions. \
+                    Use `evolve_publish` (isolated Rust fn_*) or `toolbox_save_app` (declarative app manifest)."
+                .into();
+        }
         let description = input["description"]
             .as_str()
             .unwrap_or("A dynamically created tool")
@@ -583,7 +660,6 @@ impl ToolRegistry {
         } else {
             parameters
         };
-
         let invocation = if let Some(code) = input["code"].as_str() {
             // Script-based tool — write to ~/.hyperia/tools/<name>.<ext>
             let language = input["language"].as_str().unwrap_or("python");
@@ -998,12 +1074,21 @@ impl ToolRegistry {
                         }
                     }
                 }
+                self.set_active_workspace(&display);
+                let tb = self.toolbox.summary(&display);
                 return serde_json::json!({
                     "ok": true,
                     "workspace": display,
                     "label": label,
                     "session_count": session_count,
                     "active_count": active_count,
+                    "toolbox": {
+                        "generation": tb.generation,
+                        "functions": tb.functions,
+                        "apps": tb.apps,
+                        "global_functions": tb.global_functions.len(),
+                        "global_apps": tb.global_apps.len(),
+                    }
                 })
                 .to_string();
             }
@@ -2427,6 +2512,141 @@ fn tui_widget_def() -> ToolDef {
     }
 }
 
+fn toolbox_ls_def() -> ToolDef {
+    ToolDef {
+        name: "toolbox_ls".into(),
+        description: "List or search the current directory's evolving toolbox: approved Rust `fn_*` compute functions, saved workspace apps (with declarative Ollaya manifests), and promoted global tools. Works even when authoring (`create` door) is closed.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Optional Lume BM25 keyword search across directory & global tools/apps." }
+            }
+        }),
+    }
+}
+
+fn toolbox_run_app_def() -> ToolDef {
+    ToolDef {
+        name: "toolbox_run_app".into(),
+        description: "Launch a saved workspace app by `id` from `toolbox_ls`. Deterministically hydrates its declared read-only `requires` broker feeds and opens it on its declared surface (WebPane, split, sticky, or returns TUI lines/position).".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Saved app id from toolbox_ls" },
+                "split_pane": { "type": "string", "description": "Optional paneId/label when launching a web_split app" },
+                "split_tab": { "type": "string", "description": "Optional tab name when launching a web_split app" }
+            },
+            "required": ["id"]
+        }),
+    }
+}
+
+fn evolve_publish_def() -> ToolDef {
+    ToolDef {
+        name: "evolve_publish".into(),
+        description: "Create (`base_rev: 0`) or update (`base_rev: current_rev`) a pure, sandboxed directory-scoped Rust function (`fn_<name>`) via the isolated `evolve-mcp` worker. Replays all previously saved regression cases + new cases; failed builds preserve the last good revision untouched.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "Snake-case name (e.g. 'bind_conflict' or 'fn_bind_conflict')" },
+                "base_rev": { "type": "integer", "description": "0 to create a new function, or the exact current approved_rev to update." },
+                "description": { "type": "string", "description": "Clear description of what this pure transform does." },
+                "source": { "type": "string", "description": "Pure Rust function body (UTF-8 input -> UTF-8 output; no fs/network/secrets)." },
+                "cases": {
+                    "type": "array",
+                    "description": "Synthetic regression test cases [{input, expected_exact?, expected_contains?}].",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "input": { "type": "string" },
+                            "expected_exact": { "type": "string" },
+                            "expected_contains": { "type": "string" }
+                        },
+                        "required": ["input"]
+                    }
+                }
+            },
+            "required": ["name", "description", "source"]
+        }),
+    }
+}
+
+fn evolve_rollback_def() -> ToolDef {
+    ToolDef {
+        name: "evolve_rollback".into(),
+        description: "Roll back a directory-scoped `fn_*` tool to its previous approved revision and bump the workspace catalog generation.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "Function name (e.g. 'fn_bind_conflict')" }
+            },
+            "required": ["name"]
+        }),
+    }
+}
+
+fn evolve_delete_def() -> ToolDef {
+    ToolDef {
+        name: "evolve_delete".into(),
+        description: "Delete a directory-scoped `fn_*` tool or saved workspace app (`kind: 'rust_fn' | 'app'`) and immediately invalidate sibling sessions.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "kind": { "type": "string", "enum": ["rust_fn", "app"], "description": "'rust_fn' (default) or 'app'" },
+                "name": { "type": "string", "description": "Function name (`fn_*`) or saved app id" }
+            },
+            "required": ["name"]
+        }),
+    }
+}
+
+fn toolbox_save_app_def() -> ToolDef {
+    ToolDef {
+        name: "toolbox_save_app".into(),
+        description: "Persist a reusable workspace app manifest (`tui_inline`, `tui_float`, `tui_pane`, `web_pane`, `web_split`, or `sticky`) into the current directory's toolbox so future sessions and Ollaya (offline zero-arg router) can relaunch and hydrate it automatically.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Optional stable slug id (derived from name if omitted)" },
+                "name": { "type": "string", "description": "Human-friendly app title" },
+                "description": { "type": "string", "description": "What this app shows or does (indexed for Lume & Ollaya routing)" },
+                "examples": { "type": "array", "items": { "type": "string" }, "description": "Example natural-language utterances that should trigger this app" },
+                "kind": { "type": "string", "enum": ["tui_inline", "tui_float", "tui_pane", "web_pane", "web_split", "sticky"], "description": "Target presentation surface (HTML apps never stack above chat)" },
+                "default_position": { "type": "string", "description": "Default anchor for tui_float (e.g. 'top-right', 'bottom-right')" },
+                "srcdoc": { "type": "string", "description": "Self-contained HTML for web_pane / web_split / sticky apps" },
+                "lines": { "type": "array", "items": { "type": "string" }, "description": "TUI lines (may include live {{time_12}}/{{date}} tokens) for tui_* apps" },
+                "requires": { "type": "array", "items": { "type": "string" }, "description": "Named read-only broker feeds to hydrate on launch (e.g. telemetry.summary, lume.status, web_index.bookmarks, panes.status, workspace.sessions)" },
+                "agent_readable": { "type": "boolean", "description": "Eyes-off by default (false)" }
+            },
+            "required": ["name", "kind"]
+        }),
+    }
+}
+
+fn toolbox_share_def() -> ToolDef {
+    ToolDef {
+        name: "toolbox_share".into(),
+        description: "Share a pinned copy of an approved workspace `fn_*` tool or saved app to another workspace directory or promote it to 'global' (rebuilds independently; never auto-mutates other projects).".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "kind": { "type": "string", "enum": ["rust_fn", "app"], "description": "'rust_fn' or 'app'" },
+                "name": { "type": "string", "description": "Function name or app id in the current workspace" },
+                "target_workspace": { "type": "string", "description": "Target directory path or 'global' to promote globally" }
+            },
+            "required": ["kind", "name", "target_workspace"]
+        }),
+    }
+}
+
+fn toolbox_export_mcp_def() -> ToolDef {
+    ToolDef {
+        name: "toolbox_export_mcp".into(),
+        description: "Export the current directory's approved `fn_*` tools as a version-pinned Project MCP Server descriptor for Nemesis8 containers (zero host secrets embedded).".into(),
+        input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+    }
+}
+
 fn builtin_tool_defs() -> Vec<ToolDef> {
     let defs: Vec<serde_json::Value> = serde_json::from_value(serde_json::json!([
         {
@@ -3623,6 +3843,285 @@ fn model_catalog(input: &serde_json::Value) -> String {
     .to_string()
 }
 
+impl ToolRegistry {
+    fn current_toolbox_workspace(&self) -> String {
+        let ws = self.active_workspace();
+        if !ws.is_empty() {
+            return ws;
+        }
+        crate::fsnav::home_dir().to_string_lossy().to_string()
+    }
+
+    fn handle_toolbox_ls(&self, input: &serde_json::Value) -> String {
+        let ws = self.current_toolbox_workspace();
+        if let Some(q) = input["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let hits = self.toolbox.search(&ws, q, 15);
+            return serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "workspace": ws,
+                "backend": "lume_bm25",
+                "query": q,
+                "hits": hits,
+            }))
+            .unwrap_or_else(|_| "{}".into());
+        }
+        let summary = self.toolbox.summary(&ws);
+        serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".into())
+    }
+
+    async fn handle_evolve_publish(&self, input: &serde_json::Value) -> String {
+        let ws = self.current_toolbox_workspace();
+        let cases: Vec<RegressionCase> = input["cases"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<RegressionCase>(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let req = PublishFnRequest {
+            name: input["name"].as_str().unwrap_or("").to_string(),
+            base_rev: input["base_rev"].as_u64().unwrap_or(0),
+            description: input["description"].as_str().unwrap_or("").to_string(),
+            source: input["source"].as_str().unwrap_or("").to_string(),
+            cases,
+            provenance: "ghost".into(),
+        };
+        match self.toolbox.publish_fn(&ws, req).await {
+            Ok((f, gen)) => serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "tools_changed": true,
+                "name": f.name,
+                "approved_rev": f.approved_rev,
+                "generation": gen,
+                "cases": f.cases.len(),
+                "note": format!("Published {}@v{} in workspace toolbox (gen {}). Callable on next turn.", f.name, f.approved_rev, gen),
+            }))
+            .unwrap_or_else(|_| "{}".into()),
+            Err(e) => format!("Error: {e}"),
+        }
+    }
+
+    async fn handle_evolve_rollback(&self, input: &serde_json::Value) -> String {
+        let ws = self.current_toolbox_workspace();
+        let name = input["name"].as_str().unwrap_or("");
+        match self.toolbox.rollback_fn(&ws, name).await {
+            Ok((f, gen)) => serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "tools_changed": true,
+                "name": f.name,
+                "approved_rev": f.approved_rev,
+                "generation": gen,
+            }))
+            .unwrap_or_else(|_| "{}".into()),
+            Err(e) => format!("Error: {e}"),
+        }
+    }
+
+    async fn handle_evolve_delete(&self, input: &serde_json::Value) -> String {
+        let ws = self.current_toolbox_workspace();
+        let kind = input["kind"].as_str().unwrap_or("rust_fn");
+        let name = input["name"].as_str().unwrap_or("");
+        let res = if kind.eq_ignore_ascii_case("app") {
+            self.toolbox.delete_app(&ws, name)
+        } else {
+            self.toolbox.delete_fn(&ws, name).await
+        };
+        match res {
+            Ok(gen) => serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "tools_changed": true,
+                "deleted": name,
+                "generation": gen,
+            }))
+            .unwrap_or_else(|_| "{}".into()),
+            Err(e) => format!("Error: {e}"),
+        }
+    }
+
+    fn handle_toolbox_save_app(&self, input: &serde_json::Value) -> String {
+        let ws = self.current_toolbox_workspace();
+        let str_vec = |key: &str| -> Vec<String> {
+            input[key]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default()
+        };
+        let req = SaveAppRequest {
+            id: input["id"].as_str().unwrap_or("").to_string(),
+            name: input["name"].as_str().unwrap_or("").to_string(),
+            description: input["description"].as_str().unwrap_or("").to_string(),
+            examples: str_vec("examples"),
+            kind: input["kind"].as_str().unwrap_or("web_pane").to_string(),
+            default_position: input["default_position"].as_str().map(str::to_string),
+            srcdoc: input["srcdoc"].as_str().unwrap_or("").to_string(),
+            lines: str_vec("lines"),
+            exposes: str_vec("exposes"),
+            permits: str_vec("permits"),
+            agent_readable: input["agent_readable"].as_bool().unwrap_or(false),
+            requires: str_vec("requires"),
+            provenance: "ghost".into(),
+        };
+        match self.toolbox.save_app(&ws, req) {
+            Ok((app, gen)) => serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "tools_changed": true,
+                "id": app.id,
+                "name": app.name,
+                "kind": app.kind,
+                "default_position": app.default_position,
+                "approved_rev": app.approved_rev,
+                "generation": gen,
+                "requires": app.requires,
+            }))
+            .unwrap_or_else(|_| "{}".into()),
+            Err(e) => format!("Error: {e}"),
+        }
+    }
+
+    async fn handle_toolbox_run_app(&self, input: &serde_json::Value) -> String {
+        let ws = self.current_toolbox_workspace();
+        let id = input["id"].as_str().unwrap_or("").trim();
+        let Some((app, scope_lbl)) = self.toolbox.get_app(&ws, id) else {
+            return format!("Error: saved app '{}' not found in workspace toolbox.", id);
+        };
+        // Hydrate declared read-only host feeds via sidecar broker if requested.
+        let mut hydrated_map: HashMap<String, serde_json::Value> = HashMap::new();
+        if !app.requires.is_empty() {
+            let base = format!("http://127.0.0.1:{}", self.http_port);
+            if let Ok(resp) = self
+                .client
+                .post(format!("{base}/api/ollaya/hydrate"))
+                .json(&serde_json::json!({ "feeds": app.requires }))
+                .send()
+                .await
+            {
+                if let Ok(j) = resp.json::<serde_json::Value>().await {
+                    if let Some(obj) = j["data"].as_object() {
+                        for (k, v) in obj {
+                            hydrated_map.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(app.kind.as_str(), "web_pane" | "web_split" | "sticky") {
+            let mut exposes = app.exposes.clone();
+            for k in hydrated_map.keys() {
+                if !exposes.contains(k) {
+                    exposes.push(k.clone());
+                }
+            }
+            let surface = if app.kind == "sticky" {
+                "sticky"
+            } else if app.kind == "web_split" {
+                "split"
+            } else {
+                "pane"
+            };
+            let mount_id = self.widget_store.mount_with_options(
+                app.name.clone(),
+                &app.srcdoc,
+                hydrated_map,
+                exposes,
+                app.permits.clone(),
+                surface,
+                app.agent_readable,
+            );
+            let page_url = format!("http://127.0.0.1:{}/api/ghost/widget/{}/page", self.http_port, mount_id);
+            let base = format!("http://127.0.0.1:{}", self.http_port);
+            let open_res = if app.kind == "sticky" {
+                self.client
+                    .post(format!("{base}/api/notes"))
+                    .json(&serde_json::json!({
+                        "name": app.name,
+                        "content": app.srcdoc,
+                        "language": "html",
+                        "open": true
+                    }))
+                    .send()
+                    .await
+                    .map(|_| "opened sticky".to_string())
+                    .unwrap_or_else(|e| format!("sticky error: {e}"))
+            } else if app.kind == "web_split" {
+                let mut split_req = serde_json::Map::new();
+                split_req.insert("direction".into(), serde_json::json!("vertical"));
+                split_req.insert("url".into(), serde_json::json!(page_url));
+                if let Some(p) = input["split_pane"].as_str().filter(|s| !s.trim().is_empty()) {
+                    split_req.insert("pane".into(), serde_json::json!(p));
+                }
+                if let Some(t) = input["split_tab"].as_str().filter(|s| !s.trim().is_empty()) {
+                    split_req.insert("tab".into(), serde_json::json!(t));
+                }
+                Box::pin(self.execute("terminal_split", &serde_json::Value::Object(split_req))).await
+            } else {
+                self.client
+                    .post(format!("{base}/api/web-pane"))
+                    .json(&serde_json::json!({ "url": page_url }))
+                    .send()
+                    .await
+                    .map(|_| format!("opened WebPane {page_url}"))
+                    .unwrap_or_else(|e| format!("open error: {e}"))
+            };
+            return serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "id": app.id,
+                "scope": scope_lbl,
+                "kind": app.kind,
+                "mount_id": mount_id,
+                "page_url": format!("/api/ghost/widget/{mount_id}/page"),
+                "result": open_res,
+            }))
+            .unwrap_or_else(|_| "{}".into());
+        }
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "id": app.id,
+            "name": app.name,
+            "scope": scope_lbl,
+            "kind": app.kind,
+            "default_position": app.default_position,
+            "lines": app.lines,
+            "hydrated_data": hydrated_map,
+            "hint": "Call tui_widget with these lines & default_position to mount in the Hyperia TUI."
+        }))
+        .unwrap_or_else(|_| "{}".into())
+    }
+
+    async fn handle_toolbox_share(&self, input: &serde_json::Value) -> String {
+        let ws = self.current_toolbox_workspace();
+        let kind = input["kind"].as_str().unwrap_or("rust_fn");
+        let name = input["name"].as_str().unwrap_or("");
+        let target = input["target_workspace"].as_str().unwrap_or("");
+        if target.trim().is_empty() {
+            return "Error: target_workspace is required (directory path or 'global').".into();
+        }
+        match self.toolbox.share_item(&ws, target, kind, name).await {
+            Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into()),
+            Err(e) => format!("Error: {e}"),
+        }
+    }
+
+    fn handle_toolbox_export_mcp(&self) -> String {
+        let ws = self.current_toolbox_workspace();
+        let out = self.toolbox.export_project_mcp(&ws, self.http_port);
+        serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
+    }
+
+    async fn handle_invoke_evolved_fn(&self, name: &str, input: &serde_json::Value) -> String {
+        let ws = self.current_toolbox_workspace();
+        let payload = input["input"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| input.to_string());
+        let expected_rev = input["expected_rev"].as_u64();
+        match self.toolbox.invoke_fn(&ws, name, &payload, expected_rev).await {
+            Ok((out, rev, scope_lbl)) => format!("[{name}@v{rev} · {scope_lbl}]\n{out}"),
+            Err(e) => format!("Error: {e}"),
+        }
+    }
+}
+
 async fn probe_ollama() -> serde_json::Value {
     let url = std::env::var("OLLAMA_HOST")
         .unwrap_or_else(|_| "http://localhost:11434".to_string());
@@ -3713,6 +4212,73 @@ pub fn build_terminal_split_payload(input: &serde_json::Value, http_port: u16) -
     }
     serde_json::Value::Object(obj)
 }
+#[cfg(test)]
+mod phase5_toolbox_tests {
+    use super::*;
+    use crate::doors::{DoorState, Surface};
+
+    fn temp_toolbox_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "hyperia-reg-p5-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn legacy_tool_create_rejects_reserved_evolved_namespaces() {
+        let reg = ToolRegistry::new(9800, "test-token".into());
+        let r1 = reg.handle_tool_create(&serde_json::json!({
+            "name": "fn_port_scan",
+            "description": "collides",
+            "command": "echo hi"
+        }));
+        assert!(r1.contains("reserved evolved-tool namespace"), "got: {r1}");
+
+        let r2 = reg.handle_tool_create(&serde_json::json!({
+            "name": "evolve_override",
+            "description": "collides",
+            "command": "echo hi"
+        }));
+        assert!(r2.contains("reserved evolved-tool namespace"), "got: {r2}");
+    }
+
+    #[test]
+    fn saved_apps_and_toolbox_ls_work_with_doors_closed() {
+        let root = temp_toolbox_dir("apps");
+        let tb = Arc::new(ToolboxStore::open_at(root.clone()));
+        let reg = ToolRegistry::new(9800, "test-token".into()).with_toolbox(tb.clone());
+        let ws = root.join("proj_alpha");
+        let _ = std::fs::create_dir_all(&ws);
+        reg.set_active_workspace(&ws.to_string_lossy());
+
+        let saved = reg.handle_toolbox_save_app(&serde_json::json!({
+            "name": "Ops Clock",
+            "description": "Floating corner clock for ops",
+            "examples": ["show corner clock"],
+            "kind": "tui_float",
+            "default_position": "top-right",
+            "lines": ["{{time_12}}"]
+        }));
+        assert!(saved.contains("\"ok\": true"), "save failed: {saved}");
+
+        // toolbox_ls is in GHOST_CORE — works even when all doors are closed.
+        let ds = DoorState::with_cap(Surface::Ghost, 24).with_enabled(true);
+        let defs = reg.tool_defs(None, None, Some(&ds));
+        assert!(defs.iter().any(|d| d.name == "toolbox_ls"));
+        assert!(!defs.iter().any(|d| d.name == "evolve_publish"));
+
+        let listed = reg.handle_toolbox_ls(&serde_json::json!({}));
+        assert!(listed.contains("Ops Clock"), "summary missing saved app: {listed}");
+        let searched = reg.handle_toolbox_ls(&serde_json::json!({ "query": "corner clock" }));
+        assert!(searched.contains("Ops Clock"), "BM25 search missing saved app: {searched}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 #[cfg(test)]
 mod doors_tests {
     use super::*;

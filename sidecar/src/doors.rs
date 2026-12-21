@@ -70,12 +70,12 @@ pub const GHOST_CORE: &[&str] = &[
     "watercooler",
     "memory_recall",
     "memory_remember",
+    "toolbox_ls",
     // meta:
     "tool_search",
     "open_tools",
     "close_tools",
 ];
-
 /// External MCP core — 14 defs (plan §3.2). `open_tools`/`close_tools`/
 /// `search_tools` are new meta-tools (added in Phase 4).
 pub const MCP_CORE: &[&str] = &[
@@ -273,7 +273,7 @@ pub const DOORS: &[Door] = &[
     },
     Door {
         name: "ui",
-        description: "Native TUI inline/floating widgets, charts, forms & WebPane app mounts",
+        description: "Native TUI inline/floating widgets, charts, forms, saved apps & WebPane app mounts",
         ghost_tools: &[
             "show_input",
             "show_button",
@@ -284,16 +284,28 @@ pub const DOORS: &[Door] = &[
             "tool_mount_read",
             "tui_chart",
             "tui_widget",
+            "toolbox_run_app",
         ],
-        mcp_tools: &[],
+        mcp_tools: &[
+            "app_mount",
+            "app_update",
+            "app_read",
+        ],
     },
     Door {
         name: "create",
-        description: "Author new tools at runtime",
-        ghost_tools: &["tool_create"],
+        description: "Evolve directory Rust tools (fn_*), save workspace apps, share & export MCP servers",
+        ghost_tools: &[
+            "tool_create",
+            "evolve_publish",
+            "evolve_rollback",
+            "evolve_delete",
+            "toolbox_save_app",
+            "toolbox_share",
+            "toolbox_export_mcp",
+        ],
         mcp_tools: &[],
     },
-    // ---- MCP-only doors ----------------------------------------------------
     Door {
         name: "terminal_layout",
         description: "Terminal layout: tabs, windows, focus, rename, cd, sizing",
@@ -407,7 +419,7 @@ pub const DEFAULT_TOOL_CAP: usize = 20;
 /// Live-tool cap for cloud (token-billed) providers in `auto`/`on` mode. Doors
 /// still cut token billing there, so they stay on — just with more headroom
 /// than a small local model needs.
-pub const CLOUD_TOOL_CAP: usize = 32;
+pub const CLOUD_TOOL_CAP: usize = 36;
 
 fn env_cap_override() -> Option<usize> {
     std::env::var("HYPERIA_TOOL_CAP")
@@ -764,16 +776,13 @@ mod tests {
 
     #[test]
     fn expected_door_counts_per_surface() {
-        // Messaging (shared) and sticky_runs (MCP-only) extend the original 8 Ghost / 11 MCP doors.
         assert_eq!(doors_for(Surface::Ghost).count(), 11, "ghost door count");
-        assert_eq!(doors_for(Surface::Mcp).count(), 13, "mcp door count");
-        assert_eq!(GHOST_CORE.len(), 12, "ghost core count");
+        assert_eq!(doors_for(Surface::Mcp).count(), 14, "mcp door count");
+        assert_eq!(GHOST_CORE.len(), 13, "ghost core count");
+        assert_eq!(MCP_CORE.len(), 14, "mcp core count");
         assert_eq!(MCP_CORE.len(), 14, "mcp core count");
     }
 
-    /// Every ghost catalog tool (registry `tool_defs`) belongs to exactly one
-    /// door OR the core — and every ghost taxonomy tool (minus meta) is a real
-    /// registry tool. Validates the table against `registry.rs` directly.
     #[test]
     fn ghost_catalog_matches_registry_exactly() {
         use crate::ghost::registry::ToolRegistry;

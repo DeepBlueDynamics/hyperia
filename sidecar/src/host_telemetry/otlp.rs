@@ -352,6 +352,7 @@ pub async fn post_metrics(
         return (StatusCode::BAD_REQUEST, "Bad OTLP metrics JSON".into());
     };
     let samples = map_metrics(&v);
+    crate::lume_cli::append_ti_metrics_disk(&samples);
     let ingested = state.telemetry.record_metrics(samples);
     (StatusCode::OK, json!({"ingested": ingested}).to_string())
 }

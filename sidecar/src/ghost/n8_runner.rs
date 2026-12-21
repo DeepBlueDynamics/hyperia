@@ -271,13 +271,104 @@ pub fn run_n8_turn(
             .await;
 
         let mode_note = if danger { " [--danger]" } else { "" };
+        let prompt = build_ghost_run_prompt(&run_id, &workspace_dir, &user_message);
+
+        // Phase 5 live N8 Gateway Contract v1 cutover: when the local nemesis8
+        // gateway advertises `/v1/capabilities` with `isolated_runs: true`,
+        // dispatch via typed `/v1/runs` with confirmed cancellation; otherwise
+        // fall back transparently to the validated `n8` CLI runner.
+        let gw_base = std::env::var("NEMESIS8_GATEWAY_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:9801".into());
+        let gw_token = std::env::var("NEMESIS8_GATEWAY_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let gw_client = crate::n8::N8GatewayV1Client::new(gw_base, gw_token);
+        let v1_ready = tokio::time::timeout(
+            std::time::Duration::from_millis(450),
+            gw_client.capabilities(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .map(|caps| caps.isolated_runs)
+        .unwrap_or(false);
+
+        if v1_ready {
+            let _ = tx.send(GhostEvent::Status {
+                text: format!("Submitting n8 v1 run ({prov}{mode_note})…"),
+            });
+            let submit = crate::n8::N8V1RunSubmit {
+                run_id: run_id.clone(),
+                workspace: workspace_dir.to_string_lossy().to_string(),
+                provider: prov.clone(),
+                model: {
+                    let m = model.trim();
+                    if m.is_empty() || m.eq_ignore_ascii_case("default") {
+                        None
+                    } else {
+                        Some(m.to_string())
+                    }
+                },
+                prompt: prompt.clone(),
+                danger,
+            };
+            if let Ok((_, mut snap)) = gw_client.submit_run(&submit).await {
+                let mut terminal_state = snap.state.to_ascii_lowercase();
+                for _ in 0..900 {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        let _ = gw_client.cancel_run(&run_id).await;
+                        hub.unregister(&run_id).await;
+                        let _ = tx.send(GhostEvent::Done {
+                            stop_reason: "cancelled".into(),
+                            turns: 1,
+                        });
+                        return;
+                    }
+                    if matches!(
+                        terminal_state.as_str(),
+                        "completed" | "succeeded" | "failed" | "cancelled" | "error" | "unknown"
+                    ) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    if let Ok(next) = gw_client.get_run(&run_id).await {
+                        snap = next;
+                        terminal_state = snap.state.to_ascii_lowercase();
+                    }
+                }
+                hub.unregister(&run_id).await;
+                if !replied.load(Ordering::Relaxed) {
+                    if let Some(text) = snap
+                        .result
+                        .as_ref()
+                        .and_then(|r| r["text"].as_str().or_else(|| r["reply"].as_str()).or_else(|| r.as_str()))
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        let _ = tx.send(GhostEvent::TextDelta { text: text.to_string() });
+                    }
+                }
+                let stop_reason = if matches!(terminal_state.as_str(), "failed" | "error") {
+                    "error"
+                } else if terminal_state == "cancelled" {
+                    "cancelled"
+                } else {
+                    "end_turn"
+                };
+                let _ = tx.send(GhostEvent::Done {
+                    stop_reason: stop_reason.into(),
+                    turns: 1,
+                });
+                return;
+            }
+        }
+
         let _ = tx.send(GhostEvent::Status {
             text: format!("Launching n8 ({prov}{mode_note})…"),
         });
 
-        let prompt = build_ghost_run_prompt(&run_id, &workspace_dir, &user_message);
         let args = build_n8_run_args(&prov, &model, &prompt, danger);
-
         let mut cmd = tokio::process::Command::new(&n8_bin);
         cmd.current_dir(&workspace_dir)
             .args(&args)

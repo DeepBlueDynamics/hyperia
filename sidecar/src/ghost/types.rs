@@ -92,9 +92,15 @@ pub enum GhostEvent {
     /// Live status line (e.g. "Loading gemma4:12b into Ollama…" or "Launching n8 (antigravity)…").
     #[serde(rename = "status")]
     Status { text: String },
+    /// Emitted when the directory-scoped toolbox changes (publish/update/delete/rollback)
+    /// so sibling tabs and UI panels invalidate cached catalogs immediately.
+    #[serde(rename = "tools_changed")]
+    ToolsChanged {
+        workspace_id: String,
+        generation: u64,
+        summary: String,
+    },
 }
-
-/// A tool definition in Anthropic API format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDef {
     pub name: String,
