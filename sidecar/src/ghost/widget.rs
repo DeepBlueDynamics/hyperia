@@ -101,7 +101,23 @@ impl Default for WidgetStore {
 /// widgets work identically inside `sandbox="allow-scripts"` `srcdoc` iframes
 /// AND inside standalone Tier 3 Hyperia `WebPane` pages.
 pub fn inject_widget_bridge(mount_id: &str, srcdoc: &str) -> String {
+    inject_widget_bridge_with_title(mount_id, None, srcdoc)
+}
+
+fn escape_html_title(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+pub fn inject_widget_bridge_with_title(mount_id: &str, title: Option<&str>, srcdoc: &str) -> String {
     let id_json = serde_json::to_string(mount_id).unwrap_or_else(|_| "\"\"".into());
+    let title_tag = match title.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) if !srcdoc.to_ascii_lowercase().contains("<title") => {
+            format!("<title>{}</title>", escape_html_title(t))
+        }
+        _ => String::new(),
+    };
     let bridge_script = format!(
         r#"<script>(function(){{
 var ID={id_json};
@@ -194,25 +210,26 @@ if(isOpaque&&typeof window.fetch==='function'){{
 }})();</script>"#
     );
 
-    if let Some(pos) = srcdoc.to_ascii_lowercase().find("<head>") {
+    let injection = format!("{title_tag}{bridge_script}");
+    let lower = srcdoc.to_ascii_lowercase();
+    if let Some(pos) = lower.find("<head>") {
         let insert_at = pos + "<head>".len();
-        let mut out = String::with_capacity(srcdoc.len() + bridge_script.len());
+        let mut out = String::with_capacity(srcdoc.len() + injection.len());
         out.push_str(&srcdoc[..insert_at]);
-        out.push_str(&bridge_script);
+        out.push_str(&injection);
         out.push_str(&srcdoc[insert_at..]);
         return out;
     }
-    if let Some(pos) = srcdoc.to_ascii_lowercase().find("<body>") {
+    if let Some(pos) = lower.find("<body>") {
         let insert_at = pos + "<body>".len();
-        let mut out = String::with_capacity(srcdoc.len() + bridge_script.len());
+        let mut out = String::with_capacity(srcdoc.len() + injection.len());
         out.push_str(&srcdoc[..insert_at]);
-        out.push_str(&bridge_script);
+        out.push_str(&injection);
         out.push_str(&srcdoc[insert_at..]);
         return out;
     }
-    format!("{bridge_script}{srcdoc}")
+    format!("<!doctype html><html><head>{injection}</head><body>{srcdoc}</body></html>")
 }
-
 fn normalize_surface(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "pane" | "tab" | "split" => "pane".into(),
@@ -381,11 +398,12 @@ impl WidgetStore {
     }
 
     /// Render the widget HTML with the `window.hyperiaWidget` + `fetch` bridge injected.
+    /// Render the widget HTML with the `window.hyperiaWidget` + `fetch` bridge and `<title>` injected.
     pub fn render_page_html(&self, id: &str) -> Option<String> {
         let srcdoc = self.srcdocs.lock().unwrap().get(id)?.clone();
-        Some(inject_widget_bridge(id, &srcdoc))
+        let title = self.meta.lock().unwrap().get(id).map(|m| m.name.clone());
+        Some(inject_widget_bridge_with_title(id, title.as_deref(), &srcdoc))
     }
-
     /// Queue an action for the next agent turn. `NotFound` if id unknown;
     /// `ActionNotPermitted` if the action name isn't in the mount's allowlist.
     pub fn queue_action(&self, id: &str, action: WidgetAction) -> Result<(), WidgetError> {
@@ -624,8 +642,8 @@ mod tests {
         let html = s.render_page_html(&id).unwrap();
         assert!(html.contains("window.hyperiaWidget"));
         assert!(html.contains(&id));
+        assert!(html.contains("<title>monitor</title>"));
     }
-
     #[test]
     fn eyes_off_blocks_state_read_unless_opted_in() {
         let s = WidgetStore::new();

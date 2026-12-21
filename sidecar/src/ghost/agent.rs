@@ -916,27 +916,28 @@ After cleanup, reply to the human and end the turn."
                     // synthesize a confirmation string for the agent's history.
                     // Skip registry.execute() entirely — there's no blocking
                     // dispatch to run.
-                    let widget_name = input["name"].as_str().unwrap_or("widget").to_string();
+                    let widget_name = input["name"]
+                        .as_str()
+                        .or_else(|| input["title"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("widget")
+                        .to_string();
                     let srcdoc = input["srcdoc"].as_str().unwrap_or("").to_string();
                     if srcdoc.is_empty() {
                         output = "Error: tool_mount requires a non-empty 'srcdoc'.".to_string();
                     } else {
-                        let data: std::collections::HashMap<String, serde_json::Value> = input["data"]
-                            .as_object()
-                            .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                            .unwrap_or_default();
-                        let exposes: Vec<String> = input["exposes"]
-                            .as_array()
-                            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                            .unwrap_or_default();
-                        let permits: Vec<String> = input["permits"]
-                            .as_array()
-                            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                            .unwrap_or_default();
-                        let height = input["height"].as_u64().unwrap_or(320) as u32;
+                        let data = parse_json_object_map(&input["data"]);
+                        let exposes = parse_string_vec(&input["exposes"]);
+                        let permits = parse_string_vec(&input["permits"]);
+                        let height = input["height"]
+                            .as_u64()
+                            .or_else(|| input["height"].as_str().and_then(|s| s.trim().parse().ok()))
+                            .unwrap_or(320) as u32;
                         let surface = input["surface"].as_str().unwrap_or("inline").to_string();
-                        let agent_readable = input["agent_readable"].as_bool().unwrap_or(false);
-
+                        let agent_readable = parse_bool_loose(&input["agent_readable"])
+                            .or_else(|| parse_bool_loose(&input["readable"]))
+                            .unwrap_or(false);
                         let store = registry.widget_store();
                         let srcdoc_bytes = srcdoc.len();
                         let mount_id = store.mount_with_options(
@@ -987,11 +988,8 @@ After cleanup, reply to the human and end the turn."
                     }
                 } else if tool.name == "tool_mount_update" {
                     let mount_id = input["id"].as_str().unwrap_or("").trim().to_string();
-                    let patch: std::collections::HashMap<String, serde_json::Value> = input["data"]
-                        .as_object()
-                        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                        .unwrap_or_default();
-                    let expose = input["expose"].as_bool().unwrap_or(true);
+                    let patch = parse_json_object_map(&input["data"]);
+                    let expose = parse_bool_loose(&input["expose"]).unwrap_or(true);
                     if mount_id.is_empty() || patch.is_empty() {
                         output = "Error: tool_mount_update requires non-empty 'id' and 'data' object.".into();
                     } else {
@@ -1680,9 +1678,9 @@ fn render_tui_chart(input: &serde_json::Value) -> Vec<String> {
             }
         }
         _ => {
-            let vals: Vec<f64> = input["values"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+            let vals = parse_f64_vec(&input["values"])
+                .or_else(|| parse_f64_vec(&input["series"]))
+                .or_else(|| parse_f64_vec(&input["data"]))
                 .unwrap_or_default();
             if vals.is_empty() {
                 lines.push("(no data points)".into());
@@ -1716,6 +1714,71 @@ fn render_tui_chart(input: &serde_json::Value) -> Vec<String> {
     lines
 }
 
+fn parse_json_object_map(val: &serde_json::Value) -> std::collections::HashMap<String, serde_json::Value> {
+    if let Some(o) = val.as_object() {
+        return o.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(serde_json::Value::Object(o)) = serde_json::from_str::<serde_json::Value>(s.trim()) {
+            return o.into_iter().collect();
+        }
+    }
+    std::collections::HashMap::new()
+}
+
+fn parse_string_vec(val: &serde_json::Value) -> Vec<String> {
+    if let Some(a) = val.as_array() {
+        return a.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(serde_json::Value::Array(a)) = serde_json::from_str::<serde_json::Value>(s.trim()) {
+            return a.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+        }
+    }
+    Vec::new()
+}
+
+fn parse_bool_loose(val: &serde_json::Value) -> Option<bool> {
+    if let Some(b) = val.as_bool() {
+        return Some(b);
+    }
+    if let Some(s) = val.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn parse_f64_vec(val: &serde_json::Value) -> Option<Vec<f64>> {
+    fn extract_arr(arr: &[serde_json::Value]) -> Vec<f64> {
+        arr.iter()
+            .filter_map(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    .or_else(|| v.get("value").and_then(|x| x.as_f64()))
+                    .or_else(|| v.get("v").and_then(|x| x.as_f64()))
+            })
+            .collect()
+    }
+    if let Some(a) = val.as_array() {
+        let out = extract_arr(a);
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(serde_json::Value::Array(a)) = serde_json::from_str::<serde_json::Value>(s.trim()) {
+            let out = extract_arr(&a);
+            if !out.is_empty() {
+                return Some(out);
+            }
+        }
+    }
+    None
+}
 #[cfg(test)]
 mod tui_chart_tests {
     use super::*;
@@ -1780,5 +1843,25 @@ mod tui_chart_tests {
         // Unknown tool names must be ignored
         let bad = extract_xml_tool_calls("<tool_call>rm_rf_everything</tool_call>", &known, 4);
         assert!(bad.is_empty());
+    }
+
+    #[test]
+    fn coerces_stringified_tool_args_and_sparkline_series_aliases() {
+        let sp_series = render_tui_chart(&serde_json::json!({
+            "kind": "sparkline", "unit": "%", "series": [12.4, 18.9, 34.2]
+        }));
+        assert_eq!(sp_series.len(), 2);
+        assert_eq!(sp_series[0].chars().count(), 3);
+
+        let sp_str = render_tui_chart(&serde_json::json!({
+            "kind": "sparkline", "values": "[10, 20, 40]"
+        }));
+        assert_eq!(sp_str.len(), 2);
+        assert_eq!(sp_str[0].chars().count(), 3);
+
+        assert_eq!(parse_string_vec(&serde_json::json!("[\"metrics\",\"status\"]")), vec!["metrics", "status"]);
+        assert_eq!(parse_bool_loose(&serde_json::json!("true")), Some(true));
+        let obj = parse_json_object_map(&serde_json::json!("{\"status\":{\"state\":\"live\"}}"));
+        assert_eq!(obj["status"]["state"], serde_json::json!("live"));
     }
 }

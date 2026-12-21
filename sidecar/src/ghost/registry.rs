@@ -242,6 +242,21 @@ impl ToolRegistry {
             "docker_run" => return self.handle_docker_run(input).await,
             "help" => return help_text(),
             "hyperia_spoken_summary" => return self.handle_spoken_summary(input).await,
+            "tool_mount_read" => {
+                let id = input["id"].as_str().unwrap_or("").trim();
+                if id.is_empty() {
+                    return "Error: tool_mount_read requires 'id'.".into();
+                }
+                return match self.widget_store.get_state(id) {
+                    Ok(state) => serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "id": id,
+                        "state": state,
+                    }))
+                    .unwrap_or_else(|_| "{}".into()),
+                    Err(e) => format!("Error ({}): {}", e.status_code(), e),
+                };
+            }
             _ => {}
         }
 
@@ -1438,21 +1453,6 @@ impl ToolRegistry {
                 {
                     Ok(resp) => resp.text().await.unwrap_or_else(|e| format!("Error: {e}")),
                     Err(e) => format!("Error: {e}"),
-                };
-            }
-            "tool_mount_read" => {
-                let id = input["id"].as_str().unwrap_or("").trim();
-                if id.is_empty() {
-                    return "Error: tool_mount_read requires 'id'.".into();
-                }
-                return match self.widget_store.get_state(id) {
-                    Ok(state) => serde_json::to_string_pretty(&serde_json::json!({
-                        "ok": true,
-                        "id": id,
-                        "state": state,
-                    }))
-                    .unwrap_or_else(|_| "{}".into()),
-                    Err(e) => format!("Error ({}): {}", e.status_code(), e),
                 };
             }
             "web_read" => {
@@ -3712,5 +3712,37 @@ mod doors_tests {
         assert!(docker_args_extract_secrets(&secret_mount).is_some());
         let ps_ok = vec!["ps".into(), "--format".into(), "{{.Names}}|{{.Image}}".into()];
         assert!(docker_args_extract_secrets(&ps_ok).is_none());
+    }
+
+    #[tokio::test]
+    async fn tool_mount_read_executes_through_registry() {
+        let r = ToolRegistry::new(19999, "tok".into());
+        let hidden = r.widget_store().mount_with_options(
+            "secret".into(),
+            "<p>x</p>",
+            std::collections::HashMap::new(),
+            vec![],
+            vec![],
+            "pane",
+            false,
+        );
+        let err = r.execute("tool_mount_read", &serde_json::json!({"id": hidden})).await;
+        assert!(err.contains("403"), "expected 403 for eyes-off widget, got: {err}");
+        assert!(!err.contains("Unknown tool"), "tool_mount_read must dispatch, got: {err}");
+
+        let readable = r.widget_store().mount_with_options(
+            "ops".into(),
+            "<p>y</p>",
+            std::collections::HashMap::new(),
+            vec![],
+            vec![],
+            "pane",
+            true,
+        );
+        r.widget_store()
+            .set_state(&readable, serde_json::json!({"selectedMetric": "agent.cpu_pct", "chartCount": 3}))
+            .unwrap();
+        let ok = r.execute("tool_mount_read", &serde_json::json!({"id": readable})).await;
+        assert!(ok.contains("agent.cpu_pct"), "expected reported state, got: {ok}");
     }
 }
