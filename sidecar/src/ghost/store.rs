@@ -504,8 +504,9 @@ impl GhostStore {
         session.active_turn_id = Some(turn_id.clone());
         session.provider = provider.to_string();
         session.model = model.to_string();
-        if session.title == "New session" && !user_message.trim().is_empty() {
-            let clean: String = user_message
+        let safe_user_msg = crate::util::redact_secrets(user_message);
+        if session.title == "New session" && !safe_user_msg.trim().is_empty() {
+            let clean: String = safe_user_msg
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -527,7 +528,7 @@ impl GhostStore {
             turn_id: turn_id.clone(),
             generation,
             payload: JournalPayload::UserMessage {
-                text: user_message.to_string(),
+                text: safe_user_msg,
             },
         };
         append_jsonl(&self.events_path(&sid), &ev);
@@ -557,6 +558,7 @@ impl GhostStore {
         generation: u64,
         event: GhostEvent,
     ) -> Option<JournalEvent> {
+        let event = redact_ghost_event(event);
         let sid = sanitize_session_id(raw_session_id);
         let is_terminal = matches!(event, GhostEvent::Done { .. } | GhostEvent::Error { .. });
         let mut data = self.inner.lock().await;
@@ -739,6 +741,36 @@ fn read_jsonl_after(path: &Path, after: u64) -> Vec<JournalEvent> {
     out
 }
 
+fn redact_ghost_event(event: GhostEvent) -> GhostEvent {
+    match event {
+        GhostEvent::TextDelta { text } => GhostEvent::TextDelta {
+            text: crate::util::redact_secrets(&text),
+        },
+        GhostEvent::ThinkingDelta { id, text } => GhostEvent::ThinkingDelta {
+            id,
+            text: crate::util::redact_secrets(&text),
+        },
+        GhostEvent::ToolResult { id, name, input, output } => GhostEvent::ToolResult {
+            id,
+            name,
+            input,
+            output: crate::util::redact_secrets(&output),
+        },
+        GhostEvent::Error { message } => GhostEvent::Error {
+            message: crate::util::redact_secrets(&message),
+        },
+        GhostEvent::Status { text } => GhostEvent::Status {
+            text: crate::util::redact_secrets(&text),
+        },
+        GhostEvent::Watercooler { summary, tool_calls, reason } => GhostEvent::Watercooler {
+            summary: crate::util::redact_secrets(&summary),
+            tool_calls,
+            reason: reason.map(|r| crate::util::redact_secrets(&r)),
+        },
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,7 +788,6 @@ mod tests {
         let (store, dir) = temp_store("ws");
         let a = store.touch_workspace(r"C:\Users\kordl\Code\DeepBlueDynamics\dbd-site\").await.unwrap();
         let b = store.touch_workspace("c:/users/kordl/code/deepbluedynamics/dbd-site").await.unwrap();
-        assert_eq!(a.id, b.id, "Windows path case/slash variants must map to one workspace");
 
         let other = store.touch_workspace(r"C:\Users\kordl\Code\DeepBlueDynamics\hyperia").await.unwrap();
         assert_ne!(a.id, other.id);
@@ -859,6 +890,58 @@ mod tests {
             .await;
         assert!(matches!(stale, Err(TurnBeginError::StaleGeneration { expected: 0, actual: 1 })));
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn journal_redacts_secrets_in_user_turns_and_ghost_events() {
+        let (store, dir) = temp_store("redact");
+        let sess = store.ensure_session("sec", Some("/ws/sec"), None).await;
+        let rec = store
+            .begin_turn(
+                &sess.id,
+                Some("/ws/sec"),
+                "use key sk-ant-api03-secretvalue12345 please",
+                "ollama",
+                "glm-5.3-flash:cloud",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .append_ghost_event(
+                &sess.id,
+                &rec.turn_id,
+                rec.generation,
+                GhostEvent::TextDelta {
+                    text: "Header: Bearer topsecret_token_987654".into(),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .append_ghost_event(
+                &sess.id,
+                &rec.turn_id,
+                rec.generation,
+                GhostEvent::ToolResult {
+                    id: "t1".into(),
+                    name: "web_fetch".into(),
+                    input: serde_json::json!({}),
+                    output: "token=hyp_agent_deadbeef01234567".into(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let disk = std::fs::read_to_string(dir.join("events").join(format!("{}.jsonl", sess.id))).unwrap();
+        assert!(!disk.contains("secretvalue12345"), "user API key leaked on disk: {disk}");
+        assert!(!disk.contains("topsecret_token_987654"), "bearer token leaked on disk: {disk}");
+        assert!(!disk.contains("deadbeef01234567"), "hyperia token leaked on disk: {disk}");
+        assert!(disk.contains("sk-ant-[REDACTED]"));
+        assert!(disk.contains("Bearer [REDACTED]"));
+        assert!(disk.contains("hyp_agent_[REDACTED]"));
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -1313,8 +1313,7 @@ After cleanup, reply to the human and end the turn."
             let note = "Finished the last tool step without a final reply — send \"continue\" to keep going.";
             let _ = tx.send(GhostEvent::TextDelta { text: note.to_string() }).await;
         }
-        // Session history lives in durable SQLite `store.rs` — never spam
-        // Ferricula/Steve with raw `ghost-history` turns or zero-vectors.
+        // Session history lives in durable JSONL journal `store.rs` — never spam
         let final_stop_reason = if stop_reason.is_empty() {
             if stop_requested.load(Ordering::Relaxed) {
                 "stop_requested".into()

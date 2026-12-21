@@ -5589,8 +5589,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/web-index/check", axum::routing::get(web_index::get_check))
         .route("/api/web-index/save", axum::routing::post(web_index::post_save))
         .route("/api/web-index/bookmark", axum::routing::post(web_index::post_bookmark))
-        .route("/api/ollaya/hydrate", axum::routing::post(ghost::ollaya::post_ollaya_hydrate))
         .route("/api/web-index/tag", axum::routing::post(web_index::post_tag))
+        .route("/api/ollaya/route", axum::routing::post(ghost::ollaya::post_ollaya_route))
+        .route("/api/ollaya/hydrate", axum::routing::post(ghost::ollaya::post_ollaya_hydrate))
+        .route("/api/ferricula/steve/talk", axum::routing::post(ghost::api::post_steve_talk))
+        .route("/api/ferricula/steve/status", axum::routing::get(ghost::api::get_steve_status))
         .route("/api/web-index/item/{id}", axum::routing::get(web_index::get_item).delete(web_index::delete_item))
         .route("/api/web-index/crawl", axum::routing::post(web_index::post_crawl))
         .route("/api/web-index/crawl/{id}", axum::routing::get(web_index::get_crawl_status))
@@ -5703,9 +5706,6 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/agent/models", axum::routing::get(ghost::api::get_agent_models))
         .route("/api/agent/services", axum::routing::get(ghost::api::get_agent_services))
-        .route("/api/ollaya/route", axum::routing::post(ghost::ollaya::post_ollaya_route))
-        .route("/api/ferricula/steve/talk", axum::routing::post(ghost::api::post_steve_talk))
-        .route("/api/ferricula/steve/status", axum::routing::get(ghost::api::get_steve_status))
         .with_state(ghost_state);
 
     // Settings agent routes — separate session, SHARED tool registry so

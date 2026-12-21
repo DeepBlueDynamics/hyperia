@@ -11,13 +11,12 @@
 //!   generates parameters, shell commands, or code, and never touches host secrets.
 
 use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::AppState;
-
-/// Compact descriptor of a saved workspace app passed to Ollaya for routing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppCatalogEntry {
     pub id: String,
@@ -281,30 +280,63 @@ pub async fn hydrate_named_feeds(state: &AppState, feeds: &[String]) -> Value {
     Value::Object(out)
 }
 
-/// POST /api/ollaya/route — zero-arg app selection via Ollaya.
-pub async fn post_ollaya_route(Json(req): Json<RouteRequest>) -> Json<Value> {
+async fn require_authenticated(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    let caller = state
+        .bridge
+        .resolve_caller(crate::bearer_token(headers).as_deref())
+        .await;
+    if caller.is_anonymous() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "Hyperia authentication token required for /api/ollaya/* routes."
+            })),
+        ));
+    }
+    Ok(())
+}
+
+/// POST /api/ollaya/route — zero-arg app selection via Ollaya (requires Hyperia token).
+pub async fn post_ollaya_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RouteRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(resp) = require_authenticated(&state, &headers).await {
+        return resp;
+    }
     let decision = route_utterance(
         &req.utterance,
         &req.catalog,
         req.endpoint_override.as_deref(),
     )
     .await;
-    Json(serde_json::to_value(decision).unwrap_or_else(|_| json!({ "ok": false })))
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(decision).unwrap_or_else(|_| json!({ "ok": false }))),
+    )
 }
 
-/// POST /api/ollaya/hydrate — deterministic read-only feed hydration for a saved app.
+/// POST /api/ollaya/hydrate — deterministic read-only feed hydration (requires Hyperia token).
 pub async fn post_ollaya_hydrate(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<HydrateRequest>,
-) -> Json<Value> {
+) -> (StatusCode, Json<Value>) {
+    if let Err(resp) = require_authenticated(&state, &headers).await {
+        return resp;
+    }
     let data = hydrate_named_feeds(&state, &req.feeds).await;
-    Json(json!({
-        "ok": true,
-        "backend": "hyperia_harness",
-        "data": data,
-    }))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "backend": "hyperia_harness",
+            "data": data,
+        })),
+    )
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

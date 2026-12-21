@@ -1634,29 +1634,61 @@ pub async fn get_agent_services() -> Json<serde_json::Value> {
 }
 
 /// POST /api/ferricula/steve/talk — host-brokered authenticated peer talk to Steve.
+/// Requires a valid Hyperia caller token (blocks unauthenticated local callers).
 pub async fn post_steve_talk(
-    State(state): State<GhostState>,
+    State(state): State<crate::AppState>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
+) -> (StatusCode, Json<serde_json::Value>) {
+    let caller = state
+        .bridge
+        .resolve_caller(crate::bearer_token(&headers).as_deref())
+        .await;
+    if caller.is_anonymous() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"ok": false, "error": "Hyperia authentication token required for /api/ferricula/steve/* routes."})),
+        );
+    }
     let msg = body["message"].as_str().unwrap_or("").trim();
     if msg.is_empty() {
-        return Json(serde_json::json!({"ok": false, "error": "message is required"}));
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "message is required"})),
+        );
     }
-    let sender = body["sender"].as_str().unwrap_or("hyperia-widget");
-    Json(state.ferricula.talk(msg, sender).await)
+    let sender = body["sender"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("hyperia-broker");
+    let fc = FerriculaBackend::new(&load_ferricula_config());
+    (StatusCode::OK, Json(fc.talk(msg, sender).await))
 }
 
 /// GET /api/ferricula/steve/status — host-brokered live status from Steve.
+/// Requires a valid Hyperia caller token (blocks unauthenticated local callers).
 pub async fn get_steve_status(
-    State(state): State<GhostState>,
-) -> Json<serde_json::Value> {
-    Json(state.ferricula.live_status().await)
+    State(state): State<crate::AppState>,
+    headers: axum::http::HeaderMap,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let caller = state
+        .bridge
+        .resolve_caller(crate::bearer_token(&headers).as_deref())
+        .await;
+    if caller.is_anonymous() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"ok": false, "error": "Hyperia authentication token required for /api/ferricula/steve/* routes."})),
+        );
+    }
+    let fc = FerriculaBackend::new(&load_ferricula_config());
+    (StatusCode::OK, Json(fc.live_status().await))
 }
+
 /// Curated Ollama allowlist — single source of truth: crate::models.
 const OLLAMA_CURATED: &[&str] = crate::models::OLLAMA_CURATED;
 
 /// GET /api/agent/models — the deepbluedynamics.com/api/nemesis8/models catalog, cached
-/// for its TTL (1h), with the ollama list filtered to the curated set.
 pub async fn get_agent_models() -> Json<serde_json::Value> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};

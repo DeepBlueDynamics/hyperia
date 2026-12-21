@@ -267,6 +267,7 @@ pub const DOORS: &[Door] = &[
             "memory_keystone",
             "memory_neighbors",
             "memory_embody",
+            "ferricula_talk",
         ],
         mcp_tools: &[],
     },

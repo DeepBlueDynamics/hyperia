@@ -526,7 +526,7 @@ impl FerriculaBackend {
         .to_string()
     }
 
-    /// Legacy chat history endpoint — returns empty now that Ghost sessions live in SQLite `store.rs`.
+    /// Legacy chat history endpoint — returns empty now that Ghost sessions live in JSONL `store.rs`.
     pub async fn history(&self, _limit: usize) -> Vec<(String, String)> {
         Vec::new()
     }

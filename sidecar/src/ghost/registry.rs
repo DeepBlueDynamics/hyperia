@@ -165,6 +165,7 @@ impl ToolRegistry {
         defs.push(memory_keystone_def());
         defs.push(memory_neighbors_def());
         defs.push(memory_embody_def());
+        defs.push(ferricula_talk_def());
         // Inline-UI tools — show a widget in the chat and block until the
         // user submits a value (or dismisses it).
         defs.push(show_input_def());
@@ -250,6 +251,7 @@ impl ToolRegistry {
             "memory_keystone" => return self.handle_memory_keystone(input).await,
             "memory_neighbors" => return self.handle_memory_neighbors(input).await,
             "memory_embody" => return self.handle_memory_embody().await,
+            "ferricula_talk" => return self.handle_ferricula_talk(input).await,
             "show_input" => return self.handle_show(input, "input").await,
             "show_button" => return self.handle_show(input, "button").await,
             "show_picker" => return self.handle_show(input, "picker").await,
@@ -464,6 +466,17 @@ impl ToolRegistry {
         match &self.ferricula {
             Some(fc) => fc.embody().await,
             None => "Ferricula not configured.".into(),
+        }
+    }
+
+    async fn handle_ferricula_talk(&self, input: &serde_json::Value) -> String {
+        let msg = input["message"].as_str().unwrap_or("").trim();
+        if msg.is_empty() {
+            return serde_json::json!({"ok": false, "error": "ferricula_talk requires a non-empty 'message'."}).to_string();
+        }
+        match &self.ferricula {
+            Some(fc) => fc.talk(msg, "hyperia-ghost").await.to_string(),
+            None => serde_json::json!({"ok": false, "backend": "ferricula:off", "error": "Ferricula / Steve not configured (set URL & mode in /services)."}).to_string(),
         }
     }
 
@@ -1519,6 +1532,17 @@ impl ToolRegistry {
                     }
                 }
 
+                if method.eq_ignore_ascii_case("GET") && !raw_source {
+                    if let Some(grub_url) = crate::web_index::crawl::resolve_grubcrawler_url() {
+                        if let Some(gp) = crate::web_index::crawl::try_fetch_via_grubcrawler(&grub_url, url, false).await {
+                            return format!(
+                                "HTTP 200 (backend=grubcrawler, format=markdown) — {}",
+                                gp.markdown
+                            );
+                        }
+                    }
+                }
+
                 let mut req = match method {
                     "POST" => self.client.post(url),
                     "PUT" => self.client.put(url),
@@ -1674,6 +1698,15 @@ impl ToolRegistry {
                 } else {
                     return "No actionable prompt detected".into();
                 };
+                if let Err(msg) = self
+                    .enforce_host_cap(
+                        "host_exec",
+                        &format!("Auto-confirm terminal prompt ({desc})"),
+                    )
+                    .await
+                {
+                    return msg;
+                }
                 let type_url = if params.is_empty() {
                     format!("{}/api/type", base)
                 } else {
@@ -2245,6 +2278,20 @@ fn memory_embody_def() -> ToolDef {
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {}
+        }),
+    }
+}
+
+fn ferricula_talk_def() -> ToolDef {
+    ToolDef {
+        name: "ferricula_talk".into(),
+        description: "Send a conversational message directly to Steve (Ferricula) through Hyperia's authenticated host broker (uses the host operator token; no browser scraping). Requires Ferricula mode != off in /services. Always reports backend='ferricula:steve'.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "message": { "type": "string", "description": "Message to send to Steve" }
+            },
+            "required": ["message"]
         }),
     }
 }
