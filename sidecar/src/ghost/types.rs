@@ -150,6 +150,8 @@ pub struct GhostConfig {
     /// Optional explicit workspace directory (`config.agent.n8_workspace`)
     /// used when a Ghost `n8:<provider>` chat request doesn't specify one.
     pub n8_workspace: String,
+    /// Per-model resolved settings (`config.agent.model_settings.<model>` merged over defaults).
+    pub model_settings: crate::models::ModelSettings,
 }
 
 /// Chat request from the browser / TUI.

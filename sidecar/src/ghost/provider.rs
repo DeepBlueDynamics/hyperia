@@ -51,6 +51,13 @@ impl AnyProvider {
         }
     }
 
+    pub fn model_settings(&self) -> crate::models::ModelSettings {
+        match self {
+            AnyProvider::OpenAI(p) => p.model_settings.clone(),
+            _ => crate::models::ModelSettings::default(),
+        }
+    }
+
     pub async fn stream(
         &self,
         system: &str,
@@ -1210,6 +1217,8 @@ pub struct OpenAIProvider {
     send_zero_temp: bool,
     /// The configured provider id, reported by `AnyProvider::provider_name()`.
     provider_label: String,
+    /// Per-model settings resolved from `config.agent.model_settings.<model>`.
+    model_settings: crate::models::ModelSettings,
 }
 
 impl OpenAIProvider {
@@ -1258,6 +1267,7 @@ impl OpenAIProvider {
             endpoint,
             send_zero_temp,
             provider_label,
+            model_settings: config.model_settings.clone(),
         }
     }
 
@@ -1810,13 +1820,22 @@ impl OpenAIProvider {
         }
 
         let ollama_messages = build_ollama_native_messages(system, messages);
-        let options = build_ollama_chat_options(is_cloud_tag, max_tokens, self.send_zero_temp, !tools.is_empty());
+        let options = build_ollama_chat_options_with_settings(
+            is_cloud_tag,
+            max_tokens,
+            self.send_zero_temp,
+            !tools.is_empty(),
+            &self.model_settings,
+        );
         let mut body = serde_json::json!({
             "model": self.model,
             "messages": ollama_messages,
             "stream": true,
             "options": options,
         });
+        if let Some(think) = self.model_settings.think {
+            body["think"] = serde_json::json!(think);
+        }
         if !tools.is_empty() {
             let tool_defs: Vec<serde_json::Value> = tools
                 .iter()
@@ -2412,17 +2431,39 @@ fn build_ollama_chat_options(
     send_zero_temp: bool,
     has_tools: bool,
 ) -> serde_json::Value {
+    build_ollama_chat_options_with_settings(
+        is_cloud,
+        max_tokens,
+        send_zero_temp,
+        has_tools,
+        &crate::models::ModelSettings::default(),
+    )
+}
+
+fn build_ollama_chat_options_with_settings(
+    is_cloud: bool,
+    max_tokens: u32,
+    send_zero_temp: bool,
+    has_tools: bool,
+    settings: &crate::models::ModelSettings,
+) -> serde_json::Value {
+    let eff_max = settings.max_output_tokens.unwrap_or(max_tokens);
     let mut options = if is_cloud {
         serde_json::json!({
-            "num_predict": max_tokens.max(16384),
+            "num_predict": if settings.max_output_tokens.is_some() { eff_max } else { eff_max.max(16384) },
         })
     } else {
         serde_json::json!({
             "num_ctx": 16384,
-            "num_predict": if max_tokens > 0 { max_tokens.max(4096) } else { 4096 },
+            "num_predict": if settings.max_output_tokens.is_some() { eff_max } else if eff_max > 0 { eff_max.max(4096) } else { 4096 },
         })
     };
-    if send_zero_temp && has_tools && !is_cloud {
+    if let Some(ctx) = settings.context_tokens.filter(|&c| c > 0) {
+        options["num_ctx"] = serde_json::json!(ctx);
+    }
+    if let Some(temp) = settings.temperature {
+        options["temperature"] = serde_json::json!(temp);
+    } else if send_zero_temp && has_tools && !is_cloud {
         options["temperature"] = serde_json::json!(0);
     }
     options
@@ -2447,6 +2488,23 @@ mod ollama_budget_tests {
     fn cloud_ollama_options_do_not_clamp_ctx_or_truncate_thinking() {
         let opts = build_ollama_chat_options(true, 3072, true, true);
         assert!(opts.get("num_ctx").is_none(), "cloud tags must not be clamped to 16384 num_ctx");
+        let custom = build_ollama_chat_options_with_settings(
+            true,
+            3072,
+            true,
+            true,
+            &crate::models::ModelSettings {
+                think: Some(false),
+                temperature: Some(0.3),
+                max_output_tokens: Some(8192),
+                context_tokens: Some(65536),
+                tool_doors: None,
+                xml_tool_fallback: Some(true),
+            },
+        );
+        assert_eq!(custom["num_ctx"], serde_json::json!(65536));
+        assert_eq!(custom["num_predict"], serde_json::json!(8192));
+        assert_eq!(custom["temperature"], serde_json::json!(0.3));
         assert!(
             opts["num_predict"].as_u64().unwrap_or(0) >= 16384,
             "cloud tags must have generous num_predict headroom for thinking + answer"

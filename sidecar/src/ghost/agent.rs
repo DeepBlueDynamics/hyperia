@@ -678,6 +678,8 @@ After cleanup, reply to the human and end the turn."
 
         // Accumulate assistant content and tool calls
         let mut text_parts: Vec<String> = Vec::new();
+        let mut thinking_parts: Vec<String> = Vec::new();
+        let mut thinking_started = false;
         let mut pending_tools: Vec<PendingToolCall> = Vec::new();
         let mut current_tool_index: Option<usize> = None;
         let mut stop_reason = String::new();
@@ -696,11 +698,15 @@ After cleanup, reply to the human and end the turn."
             }
             match event {
                 ProviderEvent::ThinkingStart { id } => {
-                    text_parts.push("[Thinking: ".to_string());
+                    thinking_started = true;
                     let _ = tx.send(GhostEvent::ThinkingStart { id }).await;
                 }
                 ProviderEvent::ThinkingDelta { id, text } => {
-                    let clean_delta = if text_parts.last().is_some_and(|s| s == "[Thinking: ") {
+                    // Keep thinking in `thinking_parts` only — never serialize literal
+                    // "[Thinking: ...]" into `text_parts` / assistant history so reasoning
+                    // models like GLM-5.3 stop echoing "[Thinking:" on later turns.
+                    let clean_delta = if thinking_started || thinking_parts.is_empty() {
+                        thinking_started = false;
                         let mut s = text.as_str();
                         while let Some(rest) = s.trim_start().strip_prefix("[Thinking:") {
                             s = rest.trim_start();
@@ -709,11 +715,13 @@ After cleanup, reply to the human and end the turn."
                     } else {
                         text
                     };
-                    text_parts.push(clean_delta.clone());
-                    let _ = tx.send(GhostEvent::ThinkingDelta { id, text: clean_delta }).await;
+                    if !clean_delta.is_empty() {
+                        thinking_parts.push(clean_delta.clone());
+                        let _ = tx.send(GhostEvent::ThinkingDelta { id, text: clean_delta }).await;
+                    }
                 }
                 ProviderEvent::ThinkingEnd { id } => {
-                    text_parts.push("]\n\n".to_string());
+                    thinking_started = false;
                     let _ = tx.send(GhostEvent::ThinkingEnd { id }).await;
                 }
                 ProviderEvent::Status(text) => {
@@ -805,6 +813,38 @@ After cleanup, reply to the human and end the turn."
                 "stop_reason": stop_reason,
                 "view_opens": view_open_count,
             }));
+        }
+
+        // XML <tool_call> fallback recovery (e.g. GLM-5.3-flash emitting
+        // `<tool_call>msg_check</tool_call>` inside thinking/text instead of
+        // structured Ollama `tool_calls`). Strictly allowlisted to real known
+        // catalog tools so prose mentioning `<tool_call>` never fabricates calls.
+        if pending_tools.is_empty() && provider.model_settings().xml_tool_fallback.unwrap_or(true) {
+            let combined_text = text_parts.join("");
+            let combined_think = thinking_parts.join("");
+            let candidate = if combined_text.contains("<tool_call") {
+                combined_text.as_str()
+            } else if combined_text.trim().is_empty() && combined_think.contains("<tool_call") {
+                combined_think.as_str()
+            } else {
+                ""
+            };
+            if !candidate.is_empty() {
+                let mut known: std::collections::HashSet<String> =
+                    registry.tool_defs(None, None, None).into_iter().map(|d| d.name).collect();
+                known.insert("open_tools".into());
+                known.insert("close_tools".into());
+                let recovered = extract_xml_tool_calls(candidate, &known, turns);
+                if !recovered.is_empty() {
+                    tracing::info!(
+                        model = %provider.model_name(),
+                        count = recovered.len(),
+                        "recovered XML <tool_call> block(s) from text/thinking"
+                    );
+                    pending_tools = recovered;
+                    stop_reason = "tool_use".into();
+                }
+            }
         }
 
         if stop_reason == "tool_use" && !pending_tools.is_empty() {
@@ -1445,6 +1485,101 @@ fn close_door_result(
     )
 }
 
+/// Recover `<tool_call>...</tool_call>` blocks emitted inside reasoning/text by
+/// models like GLM-5.3-flash when structured `tool_calls` were omitted.
+/// Supports:
+///   1. Bare tool name: `<tool_call>msg_check</tool_call>`
+///   2. JSON object: `<tool_call>{"name":"web_search","arguments":{"query":"rust"}}</tool_call>`
+///   3. GLM/Qwen XML tags: `<tool_call><function=web_search><parameter=query>rust</parameter></function></tool_call>`
+/// Only tool names present in `known_tools` are accepted.
+fn extract_xml_tool_calls(
+    text: &str,
+    known_tools: &std::collections::HashSet<String>,
+    turn: usize,
+) -> Vec<PendingToolCall> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    let mut idx = 0usize;
+    while let Some(start) = rest.find("<tool_call>") {
+        let after = &rest[start + "<tool_call>".len()..];
+        let Some(end) = after.find("</tool_call>") else { break };
+        let inner = after[..end].trim();
+        rest = &after[end + "</tool_call>".len()..];
+        if inner.is_empty() {
+            continue;
+        }
+        // Case 1: JSON object `{"name": "...", "arguments": {...}}`
+        if inner.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(inner) {
+                if let Some(name) = v["name"].as_str().map(str::trim) {
+                    if known_tools.contains(name) {
+                        let args = v
+                            .get("arguments")
+                            .or_else(|| v.get("input"))
+                            .or_else(|| v.get("params"))
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        let args_str = match args {
+                            serde_json::Value::String(s) => s,
+                            other => other.to_string(),
+                        };
+                        idx += 1;
+                        out.push(PendingToolCall {
+                            id: format!("xml_tc_{turn}_{idx}"),
+                            name: name.to_string(),
+                            json_fragments: args_str,
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+        // Case 2: `<function=NAME><parameter=K>V</parameter>...</function>`
+        if let Some(fn_start) = inner.find("<function=") {
+            let fn_rest = &inner[fn_start + "<function=".len()..];
+            if let Some(gt) = fn_rest.find('>') {
+                let name = fn_rest[..gt].trim();
+                if known_tools.contains(name) {
+                    let mut map = serde_json::Map::new();
+                    let mut p_rest = &fn_rest[gt + 1..];
+                    while let Some(ps) = p_rest.find("<parameter=") {
+                        let pr = &p_rest[ps + "<parameter=".len()..];
+                        let Some(pgt) = pr.find('>') else { break };
+                        let key = pr[..pgt].trim().to_string();
+                        let val_rest = &pr[pgt + 1..];
+                        let Some(pend) = val_rest.find("</parameter>") else { break };
+                        let raw_val = val_rest[..pend].trim();
+                        let val = serde_json::from_str::<serde_json::Value>(raw_val)
+                            .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()));
+                        if !key.is_empty() {
+                            map.insert(key, val);
+                        }
+                        p_rest = &val_rest[pend + "</parameter>".len()..];
+                    }
+                    idx += 1;
+                    out.push(PendingToolCall {
+                        id: format!("xml_tc_{turn}_{idx}"),
+                        name: name.to_string(),
+                        json_fragments: serde_json::Value::Object(map).to_string(),
+                    });
+                    continue;
+                }
+            }
+        }
+        // Case 3: Bare tool name `<tool_call>msg_check</tool_call>`
+        let bare = inner.trim().trim_matches(|c: char| c == '`' || c == '"' || c == '\'');
+        if known_tools.contains(bare) {
+            idx += 1;
+            out.push(PendingToolCall {
+                id: format!("xml_tc_{turn}_{idx}"),
+                name: bare.to_string(),
+                json_fragments: "{}".into(),
+            });
+        }
+    }
+    out
+}
+
 /// Render a Tier 1 inline TUI visualization (Unicode sparkline, horizontal bar
 /// chart, or compact aligned table) directly into terminal lines for `tui_chart`.
 fn render_tui_chart(input: &serde_json::Value) -> Vec<String> {
@@ -1607,5 +1742,42 @@ mod tui_chart_tests {
         }));
         assert_eq!(tbl.len(), 4);
         assert!(tbl[1].contains("─┼─"));
+    }
+
+    #[test]
+    fn recovers_xml_tool_calls_from_thinking_and_rejects_unknowns() {
+        let mut known = std::collections::HashSet::new();
+        known.insert("msg_check".into());
+        known.insert("web_search".into());
+
+        // Bare tool name (exact GLM-5.3-flash pattern observed on Armed Hedgehog)
+        let bare = extract_xml_tool_calls("Let me check mail.\n<tool_call>msg_check</tool_call>", &known, 1);
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].name, "msg_check");
+        assert_eq!(bare[0].json_fragments, "{}");
+
+        // JSON body inside <tool_call>
+        let js = extract_xml_tool_calls(
+            r#"<tool_call>{"name":"web_search","arguments":{"query":"rust"}}</tool_call>"#,
+            &known,
+            2,
+        );
+        assert_eq!(js.len(), 1);
+        assert_eq!(js[0].name, "web_search");
+        assert!(js[0].json_fragments.contains("rust"));
+
+        // XML <function=...><parameter=...> syntax
+        let xml = extract_xml_tool_calls(
+            "<tool_call><function=web_search><parameter=query>lume</parameter></function></tool_call>",
+            &known,
+            3,
+        );
+        assert_eq!(xml.len(), 1);
+        assert_eq!(xml[0].name, "web_search");
+        assert!(xml[0].json_fragments.contains("lume"));
+
+        // Unknown tool names must be ignored
+        let bad = extract_xml_tool_calls("<tool_call>rm_rf_everything</tool_call>", &known, 4);
+        assert!(bad.is_empty());
     }
 }

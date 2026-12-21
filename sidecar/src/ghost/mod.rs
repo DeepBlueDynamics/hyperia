@@ -178,12 +178,19 @@ pub fn load_config() -> Option<GhostConfig> {
         };
     }
 
-    // MCP-tool-doors: mode + context budget. `auto` (default) turns doors on
-    // for every provider (small/local get the tight cap; cloud gets a larger
-    // one). Env HYPERIA_TOOL_DOORS overrides. See doors::resolve_door_config.
-    let tool_doors_mode = cfg["agent"]["tool_doors"].as_str().unwrap_or("auto");
+    let model_settings = crate::models::resolve_model_settings(&provider, &model, &endpoint, &cfg["agent"]);
+
+    // MCP-tool-doors: mode + context budget. Per-model overrides take priority
+    // over global agent settings; env HYPERIA_TOOL_DOORS still overrides.
+    let tool_doors_mode = model_settings
+        .tool_doors
+        .as_deref()
+        .or_else(|| cfg["agent"]["tool_doors"].as_str())
+        .unwrap_or("auto");
     let doors = crate::doors::resolve_door_config(tool_doors_mode, &provider, &model, &endpoint);
-    let context_tokens = cfg["agent"]["context_tokens"].as_u64().unwrap_or(0) as usize;
+    let context_tokens = model_settings
+        .context_tokens
+        .unwrap_or_else(|| cfg["agent"]["context_tokens"].as_u64().unwrap_or(0) as usize);
     let n8_danger = cfg["agent"]["n8_danger"].as_bool().unwrap_or(false);
     let n8_workspace = cfg["agent"]["n8_workspace"].as_str().unwrap_or("").trim().to_string();
 
@@ -197,6 +204,7 @@ pub fn load_config() -> Option<GhostConfig> {
         context_tokens,
         n8_danger,
         n8_workspace,
+        model_settings,
     })
 }
 
@@ -211,6 +219,7 @@ fn default_local_ollama() -> GhostConfig {
     // Local Ollama is always a small/local model → auto-doors on with the tight
     // cap (env still overrides). Keep this consistent with load_config's path.
     let doors = crate::doors::resolve_door_config("auto", "ollama", model, &endpoint);
+    let model_settings = crate::models::default_model_settings("ollama", model, &endpoint);
     GhostConfig {
         provider: "ollama".into(),
         model: model.into(),
@@ -221,6 +230,7 @@ fn default_local_ollama() -> GhostConfig {
         context_tokens: 0,
         n8_danger: false,
         n8_workspace: String::new(),
+        model_settings,
     }
 }
 

@@ -415,12 +415,14 @@ pub(crate) async fn store_approved_in(
     if msg.recipient == Principal::Agent(GHOST_AGENT_NAME.into())
         && msg.sender.principal != msg.recipient
     {
-        notify_ghost_mailbox_in(
-            bridge,
-            store,
-            Some((id.as_str(), msg.sender.label.as_str(), msg.subject.as_str())),
-        )
-        .await;
+        // System delivery receipts (e.g. "Delivery approval outcome") update
+        // the unread badge count without auto-waking Ghost into a self-loop.
+        let wake_info = if msg.sender.principal == Principal::System {
+            None
+        } else {
+            Some((id.as_str(), msg.sender.label.as_str(), msg.subject.as_str()))
+        };
+        notify_ghost_mailbox_in(bridge, store, wake_info).await;
     }
     Ok(id)
 }

@@ -160,3 +160,84 @@ test('Phase 3 Tier 3 tool_mount passes surface & agent_readable, tool_mount_upda
 		await mock.close()
 	}
 })
+
+test('Per-model settings UI edits and saves model_settings via /api/agent/config, and mid-stream approval does not split assistant reply', async () => {
+	let savedPayload = null
+	let streamRelease = null
+	const mock = await startMockSidecar({
+		onRequest(req, res, url, body) {
+			if (url.pathname === '/api/agent/config' && req.method === 'GET') {
+				res.writeHead(200, {'Content-Type': 'application/json'})
+				res.end(JSON.stringify({
+					ok: true,
+					provider: 'ollama',
+					model: 'glm-5.3-flash:cloud',
+					keys: {},
+					model_settings: {'glm-5.3-flash:cloud': {think: false}}
+				}))
+				return true
+			}
+			if (url.pathname === '/api/agent/config' && req.method === 'POST') {
+				savedPayload = body
+				res.writeHead(200, {'Content-Type': 'application/json'})
+				res.end(JSON.stringify({ok: true}))
+				return true
+			}
+			if (url.pathname === '/api/ghost/debug') {
+				res.writeHead(200, {'Content-Type': 'application/json'})
+				res.end(JSON.stringify({state: 'idle', provider: 'ollama', model: 'glm-5.3-flash:cloud', ollama_reachable: true, model_installed: true}))
+				return true
+			}
+			if (url.pathname === '/api/ghost/chat' && req.method === 'POST') {
+				res.writeHead(200, {'Content-Type': 'text/event-stream'})
+				res.write(`data: ${JSON.stringify({type: 'text_delta', text: 'First half '})}\n\n`)
+				streamRelease = () => {
+					res.write(`data: ${JSON.stringify({type: 'text_delta', text: 'second half.'})}\n\n`)
+					res.write(`data: ${JSON.stringify({type: 'done', stop_reason: 'end_turn', turns: 1})}\n\n`)
+					res.end()
+				}
+				return true
+			}
+			return false
+		}
+	})
+	const app = controller({live: true, sidecarOrigin: mock.origin, motion: false})
+	try {
+		// 1. Mid-stream approval must NOT split the streaming assistant reply
+		await app.activate('chat')
+		for (const ch of 'hello') await app.key(ch, {name: ch})
+		const turnPromise = app.key('\r', {name: 'return'})
+		for (let i = 0; i < 40 && !streamRelease; i++) await new Promise(r => setTimeout(r, 15))
+		assert.ok(streamRelease, 'stream started')
+		app.notifyApproval('[Hyperia] Your request was approved', true)
+		streamRelease()
+		await turnPromise
+		const assistantRows = app.state.history.filter(h => h.kind === 'assistant')
+		assert.equal(assistantRows.length, 1, 'assistant message must remain intact without mid-stream split')
+		assert.equal(assistantRows[0].text, 'First half second half.')
+		assert.ok(app.state.history.some(h => h.kind === 'info' && h.text.includes('approved')), 'deferred approval flushed after turn')
+
+		// 2. Per-model settings view via /model-config
+		for (const ch of '/model-config glm-5.3-flash:cloud') await app.key(ch, {name: ch})
+		await app.key('\r', {name: 'return'})
+		assert.equal(app.state.mode, 'model_settings')
+		assert.equal(app.state.modelSettings.model, 'glm-5.3-flash:cloud')
+		// Cycle Thinking (null -> true -> false)
+		await app.key('\r', {name: 'return'})
+		await app.key('\r', {name: 'return'})
+		assert.equal(app.state.modelSettings.values.think, false)
+		// Render screen and check label
+		const {grid} = frame(app.state, 100, 26, 0)
+		const txt = allText(grid)
+		assert.match(txt, /Model Settings · glm-5\.3-flash:cloud/)
+		assert.match(txt, /Thinking \/ Reasoning/)
+		assert.match(txt, /\[off\]/)
+		// Save via S
+		await app.key('s', {name: 's'})
+		for (let i = 0; i < 30 && !savedPayload; i++) await new Promise(r => setTimeout(r, 15))
+		assert.deepEqual(savedPayload, {model_settings: {'glm-5.3-flash:cloud': {think: false}}})
+	} finally {
+		app.detach()
+		await mock.close()
+	}
+})

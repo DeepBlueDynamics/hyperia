@@ -249,6 +249,21 @@ export function controller({
 			updatedAt: '',
 			returnMode: 'chat'
 		},
+		// Per-model settings editor (`C` in /provider or /model-config)
+		modelSettings: {
+			model: '',
+			index: 0,
+			returnMode: 'provider',
+			saving: false,
+			values: {
+				think: null,
+				temperature: null,
+				max_output_tokens: null,
+				context_tokens: null,
+				tool_doors: null,
+				xml_tool_fallback: null
+			}
+		},
 		...initialState
 	}
 	const resolveOrigin = () => (typeof sidecarOrigin === 'function' ? sidecarOrigin() : sidecarOrigin)
@@ -266,6 +281,98 @@ export function controller({
 	state.session.workspaceLabel = folderLabel(state.session.workspace)
 	let past = [], recall = 0, draft = '', savedChat = '', active = null, widget = null, paste = false, probe = 0
 	let generation = 0, readyNotice = live ? warning : '', entrySeq = 0, watercoolerNotice = ''
+	let pendingApprovals = []
+	function flushPendingApprovals() {
+		if (!pendingApprovals.length) return
+		const items = pendingApprovals.splice(0, pendingApprovals.length)
+		for (const item of items) {
+			record(item.allowed ? 'info' : 'error', item.text)
+		}
+	}
+	const MODEL_SETTING_FIELDS = [
+		{key: 'think', label: 'Thinking / Reasoning', choices: [null, true, false]},
+		{key: 'temperature', label: 'Temperature', choices: [null, 0, 0.2, 0.5, 0.7, 1.0]},
+		{key: 'max_output_tokens', label: 'Max Output Tokens', choices: [null, 4096, 8192, 16384, 32768]},
+		{key: 'context_tokens', label: 'Context Window', choices: [null, 16384, 32768, 65536, 131072]},
+		{key: 'tool_doors', label: 'Tool Doors', choices: [null, 'auto', 'on', 'off']},
+		{key: 'xml_tool_fallback', label: 'XML <tool_call> Fallback', choices: [null, true, false]}
+	]
+	function openModelSettings(modelId, returnMode = 'provider') {
+		const target = single(modelId || state.config.savedModel || state.model || '')
+		if (!target || target === 'Checking…') {
+			state.notice = 'Pick a model first before configuring per-model settings.'
+			onChange()
+			return
+		}
+		const saved = (state.config.modelSettingsMap && state.config.modelSettingsMap[target]) || {}
+		state.modelSettings = {
+			model: target,
+			index: 0,
+			returnMode: returnMode || 'provider',
+			saving: false,
+			values: {
+				think: typeof saved.think === 'boolean' ? saved.think : null,
+				temperature: typeof saved.temperature === 'number' ? saved.temperature : null,
+				max_output_tokens: typeof saved.max_output_tokens === 'number' ? saved.max_output_tokens : null,
+				context_tokens: typeof saved.context_tokens === 'number' ? saved.context_tokens : null,
+				tool_doors: typeof saved.tool_doors === 'string' ? saved.tool_doors : null,
+				xml_tool_fallback: typeof saved.xml_tool_fallback === 'boolean' ? saved.xml_tool_fallback : null
+			}
+		}
+		state.mode = 'model_settings'
+		state.notice = `Per-model settings for ${target} (null = auto default)`
+		onChange()
+	}
+	function cycleModelSetting(dir = 1) {
+		const ms = state.modelSettings
+		const spec = MODEL_SETTING_FIELDS[ms.index]
+		if (!spec) return
+		const cur = ms.values[spec.key] ?? null
+		const curIdx = spec.choices.findIndex(v => v === cur)
+		const nextIdx = (curIdx < 0 ? 0 : curIdx + (dir >= 0 ? 1 : -1) + spec.choices.length) % spec.choices.length
+		ms.values[spec.key] = spec.choices[nextIdx]
+		onChange()
+	}
+	async function saveModelSettings(reset = false) {
+		const ms = state.modelSettings
+		if (!ms.model) return
+		if (reset) {
+			for (const spec of MODEL_SETTING_FIELDS) ms.values[spec.key] = null
+		}
+		const cleanObj = {}
+		for (const spec of MODEL_SETTING_FIELDS) {
+			const v = ms.values[spec.key]
+			if (v !== null && v !== undefined) cleanObj[spec.key] = v
+		}
+		const payloadVal = Object.keys(cleanObj).length ? cleanObj : null
+		if (!state.config.modelSettingsMap) state.config.modelSettingsMap = {}
+		if (payloadVal) state.config.modelSettingsMap[ms.model] = cleanObj
+		else delete state.config.modelSettingsMap[ms.model]
+		if (!live) {
+			state.notice = payloadVal
+				? `Saved settings for ${ms.model} (preview).`
+				: `Reset settings for ${ms.model} to defaults (preview).`
+			onChange()
+			return
+		}
+		ms.saving = true
+		onChange()
+		try {
+			const r = await (await postApi('/api/agent/config', {model_settings: {[ms.model]: payloadVal}})).json()
+			if (r?.ok) {
+				state.notice = payloadVal
+					? `Saved per-model settings for ${ms.model}.`
+					: `Reset ${ms.model} to default settings.`
+			} else {
+				state.notice = single(r?.error || 'Could not save model settings.')
+			}
+		} catch (e) {
+			state.notice = single(e?.message || 'Could not save model settings.')
+		} finally {
+			ms.saving = false
+			onChange()
+		}
+	}
 	let monitorTimer = null
 	function stopMonitor() {
 		if (monitorTimer) {
@@ -1146,6 +1253,7 @@ export function controller({
 				state.config.keys = cfgRes.keys || {}
 				state.config.n8Danger = cfgRes.n8_danger === true
 				state.config.n8Workspace = String(cfgRes.n8_workspace || '')
+				state.config.modelSettingsMap = (cfgRes.model_settings && typeof cfgRes.model_settings === 'object') ? cfgRes.model_settings : {}
 				const port = cfgRes?.services?.ollama?.port
 				if (port) state.config.ollamaPort = Number(port) || 11434
 			}
@@ -1181,8 +1289,8 @@ export function controller({
 						models: [
 							{id: 'qwen3:8b', label: 'qwen3:8b (installed)', installed: true, cloud: false},
 							{id: 'gemma4:12b', label: 'gemma4:12b (installed)', installed: true, cloud: false},
-							{id: 'gemma4:cloud', label: 'gemma4:cloud (cloud)', installed: false, cloud: true},
-							{id: 'glm-5.3-flash:cloud', label: 'glm-5.3-flash:cloud (cloud)', installed: false, cloud: true}
+							{id: 'gemma4:31b-cloud', label: 'gemma4:31b-cloud (cloud · verified)', installed: false, cloud: true, verified_cloud: true},
+							{id: 'glm-5.3-flash:cloud', label: 'glm-5.3-flash:cloud (cloud · verified)', installed: false, cloud: true, verified_cloud: true}
 						]
 					}
 				}
@@ -1208,6 +1316,7 @@ export function controller({
 				state.config.keys = cfgRes.keys || {}
 				state.config.n8Danger = cfgRes.n8_danger === true
 				state.config.n8Workspace = String(cfgRes.n8_workspace || '')
+				state.config.modelSettingsMap = (cfgRes.model_settings && typeof cfgRes.model_settings === 'object') ? cfgRes.model_settings : {}
 				const port = cfgRes?.services?.ollama?.port
 				if (port) state.config.ollamaPort = Number(port) || 11434
 				if (!preselectProvider && cfgRes.provider) {
@@ -1904,6 +2013,10 @@ export function controller({
 			openMonitor('chat')
 			return true
 		}
+		if (cmd === '/model-config' || cmd === '!model-config') {
+			openModelSettings(rawArg || state.config.savedModel || state.model, 'chat')
+			return true
+		}
 		if (cmd === '!help' || cmd === '/help') {
 			record('info', 'Commands: !monitor · !save [url] [#tag] [@col] · !crawl <url> [--links] [limit=25] · !find <query> · !bookmarks · !recent · !open <~id> · !tag <~id> #tag · !mail · !clear · !history (F4) · /sessions · /cd <dir> · /provider · /config · /hertz · /services · /update')
 			onChange()
@@ -2325,6 +2438,7 @@ export function controller({
 		state.busy = false
 		state.busyLabel = ''
 		state.notice = watercoolerNotice || readyNotice
+		flushPendingApprovals()
 		onChange()
 		if (state.mail.pendingWake && state.mail.unread > 0 && state.mode === 'chat' && !state.input.trim()) {
 			const from = state.mail.lastFrom
@@ -2604,6 +2718,15 @@ export function controller({
 				onChange()
 				return
 			}
+			if (state.mode === 'model_settings') {
+				const ret = state.modelSettings?.returnMode || 'provider'
+				if (ret === 'provider') {
+					state.mode = 'provider'
+					onChange()
+					return
+				}
+				return switchTo(ret)
+			}
 			if (state.mode === 'monitor') {
 				stopMonitor()
 				return switchTo(state.monitor.returnMode || 'chat')
@@ -2644,6 +2767,20 @@ export function controller({
 		if (mode === 'config') return openConfigHub(state.mode === 'chat' ? 'chat' : 'pick')
 		if (mode === 'provider') return openProviderConfig('')
 		if (mode === 'hertz') return openHertzConfig()
+		if (mode === 'model_settings') {
+			const m = state.config.models?.[state.config.modelIndex]?.id || state.config.savedModel || state.model
+			return openModelSettings(m, state.mode === 'provider' ? 'provider' : 'chat')
+		}
+		if (mode === 'ms:save') { void saveModelSettings(false); return }
+		if (mode === 'ms:reset') { void saveModelSettings(true); return }
+		if (mode.startsWith('ms:field:')) {
+			const idx = Number(mode.slice(9))
+			if (Number.isInteger(idx) && idx >= 0 && idx < MODEL_SETTING_FIELDS.length) {
+				state.modelSettings.index = idx
+				cycleModelSetting(1)
+			}
+			return
+		}
 		if (mode === 'monitor') return openMonitor(state.mode === 'chat' ? 'chat' : 'pick')
 		if (mode === 'monitor_refresh') {
 			void refreshMonitor()
@@ -2978,6 +3115,9 @@ export function controller({
 				if (!state.input && c.provider.startsWith('n8:') && (text.toLowerCase() === 'd' || ch === ' ')) {
 					return toggleN8Danger()
 				}
+				if (!state.input && text.toLowerCase() === 'c' && c.models[c.modelIndex]?.id) {
+					return openModelSettings(c.models[c.modelIndex].id, 'provider')
+				}
 				if (!state.input && (text.toLowerCase() === 'p' || text.toLowerCase() === 'b')) {
 					return runProviderTerminalAction()
 				}
@@ -3054,6 +3194,37 @@ export function controller({
 			if (!state.input && text.toLowerCase() === 'f') return mutateSelectedWorkspace('forget')
 			edit(text, name, ctrl)
 			state.session.index = 0
+			return
+		}
+
+		// ── Per-model settings editor (`C` in /provider or /model-config) ────
+		if (state.mode === 'model_settings') {
+			const ms = state.modelSettings
+			if (name === 'escape') return activate('back')
+			if (name === 'up') {
+				ms.index = (ms.index + MODEL_SETTING_FIELDS.length - 1) % MODEL_SETTING_FIELDS.length
+				return
+			}
+			if (name === 'down' || name === 'tab') {
+				ms.index = (ms.index + 1) % MODEL_SETTING_FIELDS.length
+				return
+			}
+			if (enter || ch === ' ' || name === 'right') {
+				cycleModelSetting(1)
+				return
+			}
+			if (name === 'left') {
+				cycleModelSetting(-1)
+				return
+			}
+			if ((ctrl && name === 's') || text.toLowerCase() === 's') {
+				void saveModelSettings(false)
+				return
+			}
+			if (text.toLowerCase() === 'r') {
+				void saveModelSettings(true)
+				return
+			}
 			return
 		}
 
@@ -3235,8 +3406,14 @@ export function controller({
 	function notifyApproval(message, allowed = true) {
 		const text = single(message || '')
 		if (!text) return
-		record(allowed ? 'info' : 'error', text)
 		state.notice = text
+		// Never splice an approval row into the middle of a streaming assistant turn;
+		// buffer it and flush right after the turn completes.
+		if (active || state.busy) {
+			pendingApprovals.push({text, allowed})
+		} else {
+			record(allowed ? 'info' : 'error', text)
+		}
 		onChange()
 	}
 	return {state, key, connect, stop, detach, notifyApproval, handleMailboxEvent, activate, setDefaults, openAddProfile}

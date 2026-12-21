@@ -1244,6 +1244,14 @@ pub async fn get_agent_config() -> Json<serde_json::Value> {
         // Opt-in Nemesis8 `--danger` flag (default false; toggled via TUI checkbox).
         "n8_danger": agent["n8_danger"].as_bool().unwrap_or(false),
         "n8_workspace": agent["n8_workspace"].as_str().unwrap_or(""),
+        // Per-model overrides map (`config.agent.model_settings.<model_id>`).
+        "model_settings": agent["model_settings"].is_object().then(|| agent["model_settings"].clone()).unwrap_or_else(|| serde_json::json!({})),
+        "active_model_settings": crate::models::resolve_model_settings(
+            &provider,
+            &model,
+            json["config"]["providers"][&provider]["endpoint"].as_str().unwrap_or(""),
+            agent,
+        ),
         // Absolute path of the hand-editable config file.
         "config_path": config_raw_path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
     }))
@@ -1305,6 +1313,57 @@ pub async fn post_agent_config(
     }
     if let Some(ws) = body["n8_workspace"].as_str() {
         json["config"]["agent"]["n8_workspace"] = serde_json::json!(ws.trim());
+    }
+    if let Some(ms_map) = body["model_settings"].as_object() {
+        if !json["config"]["agent"]["model_settings"].is_object() {
+            json["config"]["agent"]["model_settings"] = serde_json::json!({});
+        }
+        let target = json["config"]["agent"]["model_settings"].as_object_mut().unwrap();
+        for (model_id, val) in ms_map {
+            let key = model_id.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if val.is_null() {
+                target.remove(key);
+                continue;
+            }
+            if let Some(obj) = val.as_object() {
+                let mut clean = serde_json::Map::new();
+                if let Some(b) = obj.get("think").and_then(|v| v.as_bool()) {
+                    clean.insert("think".into(), serde_json::json!(b));
+                }
+                if let Some(t) = obj.get("temperature").and_then(|v| v.as_f64()) {
+                    if (0.0..=2.0).contains(&t) {
+                        clean.insert("temperature".into(), serde_json::json!(t));
+                    }
+                }
+                if let Some(m) = obj.get("max_output_tokens").and_then(|v| v.as_u64()) {
+                    if m >= 256 && m <= 262_144 {
+                        clean.insert("max_output_tokens".into(), serde_json::json!(m as u32));
+                    }
+                }
+                if let Some(c) = obj.get("context_tokens").and_then(|v| v.as_u64()) {
+                    if c >= 2048 && c <= 2_000_000 {
+                        clean.insert("context_tokens".into(), serde_json::json!(c as usize));
+                    }
+                }
+                if let Some(td) = obj.get("tool_doors").and_then(|v| v.as_str()) {
+                    let norm = td.trim().to_ascii_lowercase();
+                    if matches!(norm.as_str(), "auto" | "on" | "off") {
+                        clean.insert("tool_doors".into(), serde_json::json!(norm));
+                    }
+                }
+                if let Some(xf) = obj.get("xml_tool_fallback").and_then(|v| v.as_bool()) {
+                    clean.insert("xml_tool_fallback".into(), serde_json::json!(xf));
+                }
+                if clean.is_empty() {
+                    target.remove(key);
+                } else {
+                    target.insert(key.to_string(), serde_json::Value::Object(clean));
+                }
+            }
+        }
     }
     match crate::util::write_json_file_atomic(&path, &json) {
         Ok(_) => Ok(Json(serde_json::json!({"ok": true}))),
@@ -1658,13 +1717,41 @@ pub async fn get_agent_models() -> Json<serde_json::Value> {
                     }));
                 }
             }
+            // Live-verify Ollama Cloud models against https://ollama.com/api/tags
+            // (fast 3s timeout; falls back to our verified curated list if offline).
+            let live_cloud_set: Option<std::collections::HashSet<String>> = async {
+                let r = reqwest::Client::new()
+                    .get("https://ollama.com/api/tags")
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                    .ok()?;
+                let j: serde_json::Value = r.json().await.ok()?;
+                let arr = j["models"].as_array()?;
+                let mut set = std::collections::HashSet::new();
+                for m in arr {
+                    if let Some(n) = m["name"].as_str() {
+                        set.insert(n.trim().to_ascii_lowercase());
+                    }
+                }
+                if set.is_empty() { None } else { Some(set) }
+            }
+            .await;
+
             for &id in crate::models::OLLAMA_CLOUD_MODELS {
+                let base_name = crate::models::ollama_cloud_base_name(id).to_ascii_lowercase();
+                if let Some(ref live_set) = live_cloud_set {
+                    if !live_set.contains(&base_name) {
+                        continue;
+                    }
+                }
                 if !seen(id, &merged) {
                     merged.push(serde_json::json!({
                         "id": id,
-                        "label": format!("{} (cloud)", id),
+                        "label": format!("{} (cloud · verified)", id),
                         "installed": false,
                         "cloud": true,
+                        "verified_cloud": true,
                     }));
                 }
             }

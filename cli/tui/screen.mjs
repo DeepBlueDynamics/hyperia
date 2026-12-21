@@ -188,7 +188,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		return {grid, hits}
 	}
 	const picker = s.mode === 'pick', chat = s.mode === 'chat'
-	const cfgMode = s.mode === 'config' || s.mode === 'provider' || s.mode === 'hertz' || s.mode === 'services' || s.mode === 'add_profile' || s.mode === 'sessions' || s.mode === 'monitor'
+	const cfgMode = s.mode === 'config' || s.mode === 'provider' || s.mode === 'hertz' || s.mode === 'services' || s.mode === 'add_profile' || s.mode === 'sessions' || s.mode === 'monitor' || s.mode === 'model_settings'
 	const edit = !chat && !picker && !cfgMode
 	const selected = s.selected ?? 5
 	const large = h >= 27 && w >= 41
@@ -476,7 +476,8 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				: s.mode === 'provider' ? 'Hyperia  /  Ghost Provider'
 					: s.mode === 'hertz' ? 'Hyperia  /  Hertz Pi'
 						: s.mode === 'monitor' ? 'Hyperia  /  Telemetry Monitor'
-							: 'Hyperia  /  Services'
+							: s.mode === 'model_settings' ? 'Hyperia  /  Model Settings'
+								: 'Hyperia  /  Services'
 		if (h >= 14) {
 			put(inset, 0, backLabel, C.dim)
 			link(inset, 0, backLabel.length, 'back')
@@ -672,6 +673,38 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				if (c.hertzSsh && y < base - 1) {
 					putCol(y++, 'SSH tunnel:', C.dim)
 					if (y < base - 1) putCol(y++, c.hertzSsh, C.blue)
+				}
+			}
+		} else if (s.mode === 'model_settings') {
+			const ms = s.modelSettings || {}
+			const vals = ms.values || {}
+			const rows = [
+				{key: 'think', label: 'Thinking / Reasoning', val: vals.think === null || vals.think === undefined ? 'auto' : (vals.think ? 'on' : 'off')},
+				{key: 'temperature', label: 'Temperature', val: vals.temperature === null || vals.temperature === undefined ? 'auto' : String(vals.temperature)},
+				{key: 'max_output_tokens', label: 'Max Output Tokens', val: vals.max_output_tokens === null || vals.max_output_tokens === undefined ? 'auto' : String(vals.max_output_tokens)},
+				{key: 'context_tokens', label: 'Context Window', val: vals.context_tokens === null || vals.context_tokens === undefined ? 'auto' : String(vals.context_tokens)},
+				{key: 'tool_doors', label: 'Tool Doors', val: vals.tool_doors || 'auto'},
+				{key: 'xml_tool_fallback', label: 'XML <tool_call> Fallback', val: vals.xml_tool_fallback === null || vals.xml_tool_fallback === undefined ? 'auto' : (vals.xml_tool_fallback ? 'on' : 'off')}
+			]
+			putCol(y++, `⚙ Model Settings · ${safe(ms.model || 'unknown')}`, C.mint, undefined, true)
+			if (large && y < base - 2) y++
+			for (let i = 0; i < rows.length && y < base - 2; i++) {
+				const r = rows[i], active = (ms.index ?? 0) === i
+				const isCustom = r.val !== 'auto'
+				const line = `${active ? '› ' : '  '}${r.label.padEnd(25)}  [${r.val}]`
+				putCol(y, line, active ? C.mint : (isCustom ? C.gold : C.dim), active ? '12332f' : undefined, active)
+				link(start, y, bodyWidth, 'ms:field:' + i)
+				y++
+			}
+			if (y < base - 1) {
+				y++
+				const ax = centeredText ? start + max(0, floor((bodyWidth - 28) / 2)) : start
+				if (y < base - 1) {
+					tip(ax, y, 'S', ms.saving ? 'Saving…' : 'Save', false)
+					link(ax, y, 10, 'ms:save')
+					tip(ax + 12, y, 'R', 'Reset defaults', false)
+					link(ax + 12, y, 18, 'ms:reset')
+					y++
 				}
 			}
 		} else if (s.mode === 'monitor') {
@@ -1243,7 +1276,8 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		: picker ? '↑↓ select   Enter open   Tab ask'
 			: s.mode === 'add_profile' ? (s.addProfile?.canDelete ? '↑↓/Tab field   Ctrl+S save   Ctrl+D delete   Esc back' : '↑↓/Tab field   Enter next/save   Ctrl+S save   Esc back')
 				: s.mode === 'config' ? '↑↓ select   1-3 jump   D --danger   Esc picker'
-					: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? '↑↓ provider   Enter open   D --danger   Esc back' : '↑↓ model   L level   D --danger   P/B pull·build   Enter save   Esc providers')
+					: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? '↑↓ provider   Enter open   D --danger   Esc back' : '↑↓ model   C config   L level   P/B pull·build   Enter save   Esc providers')
+						: s.mode === 'model_settings' ? '↑↓ field   ←→/Enter cycle   S save   R reset   Esc back'
 						: s.mode === 'hertz' ? 'M mint   R rotate   B bind   U url   Esc back'
 							: s.mode === 'services' ? 'R refresh   Esc back'
 								: s.mode === 'monitor' ? 'R refresh   Esc / q back'

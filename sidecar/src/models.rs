@@ -59,20 +59,38 @@ pub const OLLAMA_LOCAL_RECOMMENDED: &[&str] = &[
     "llama3.1:8b",
 ];
 
-/// Common Ollama Cloud model tags (`ollama pull <tag>` downloads a tiny remote
-/// manifest; inference runs in Ollama Cloud with large context windows).
+/// Verified live Ollama Cloud model tags (`ollama.com/api/tags`) with native
+/// tool calling support. Only verified cloud tags belong here — dead/unverified
+/// tags (like `gemma4:cloud` or `qwen3.5:cloud`) are intentionally excluded.
 pub const OLLAMA_CLOUD_MODELS: &[&str] = &[
-    "gemma4:cloud",
     "gemma4:31b-cloud",
     "glm-5.3-flash:cloud",
-    "glm-5.2:cloud",
-    "qwen3.5:cloud",
-    "qwen3-coder:480b-cloud",
-    "deepseek-v3.2:cloud",
+    "glm-5.3:cloud",
+    "glm-5.4:cloud",
+    "deepseek-v4.1-flash:cloud",
     "gpt-oss:120b-cloud",
+    "gpt-oss:20b-cloud",
+    "kimi-k2.7-code:cloud",
+    "kimi-k3.1-pro:cloud",
+    "minimax-m3.1-flash:cloud",
+    "mistral-large-4:cloud",
 ];
 
-/// Combined curated Ollama allowlist (local + cloud).
+/// Map a local Ollama Cloud pull tag (e.g. `gemma4:31b-cloud`,
+/// `glm-5.3-flash:cloud`) to the bare remote name reported by
+/// `https://ollama.com/api/tags` (`gemma4:31b`, `glm-5.3-flash`).
+pub fn ollama_cloud_base_name(tag: &str) -> String {
+    let trimmed = tag.trim();
+    if let Some(s) = trimmed.strip_suffix(":cloud") {
+        s.to_string()
+    } else if let Some(s) = trimmed.strip_suffix("-cloud") {
+        s.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Combined curated Ollama allowlist (local + verified cloud).
 pub const OLLAMA_CURATED: &[&str] = &[
     "qwen3:8b",
     "qwen3:4b",
@@ -81,15 +99,110 @@ pub const OLLAMA_CURATED: &[&str] = &[
     "gemma4:12b",
     "ministral-3:3b",
     "llama3.1:8b",
-    "gemma4:cloud",
     "gemma4:31b-cloud",
     "glm-5.3-flash:cloud",
-    "glm-5.2:cloud",
-    "qwen3.5:cloud",
-    "qwen3-coder:480b-cloud",
-    "deepseek-v3.2:cloud",
+    "glm-5.3:cloud",
+    "glm-5.4:cloud",
+    "deepseek-v4.1-flash:cloud",
     "gpt-oss:120b-cloud",
+    "gpt-oss:20b-cloud",
+    "kimi-k2.7-code:cloud",
+    "kimi-k3.1-pro:cloud",
+    "minimax-m3.1-flash:cloud",
+    "mistral-large-4:cloud",
 ];
+
+/// Per-model configuration overrides stored at `config.agent.model_settings.<model_id>`
+/// and merged on top of [`default_model_settings`].
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModelSettings {
+    /// Explicit Ollama `/api/chat` `think` toggle (`None` = model default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think: Option<bool>,
+    /// Sampling temperature override (`None` = provider/model default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Output token cap (`num_predict` / `max_tokens`, `None` = default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    /// Context window override (`num_ctx` / budget, `None` = default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<usize>,
+    /// Per-model tool-doors mode override (`"auto"` | `"on"` | `"off"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_doors: Option<String>,
+    /// Recover XML `<tool_call>` blocks emitted inside text/thinking when no
+    /// structured `tool_calls` were returned (default `true` for Ollama/GLM/Qwen/DeepSeek).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xml_tool_fallback: Option<bool>,
+}
+
+impl ModelSettings {
+    /// Overlay non-None user fields from `other` on top of `self`.
+    pub fn merge(&self, other: &ModelSettings) -> ModelSettings {
+        ModelSettings {
+            think: other.think.or(self.think),
+            temperature: other.temperature.or(self.temperature),
+            max_output_tokens: other.max_output_tokens.or(self.max_output_tokens),
+            context_tokens: other.context_tokens.or(self.context_tokens),
+            tool_doors: other.tool_doors.clone().or_else(|| self.tool_doors.clone()),
+            xml_tool_fallback: other.xml_tool_fallback.or(self.xml_tool_fallback),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.think.is_none()
+            && self.temperature.is_none()
+            && self.max_output_tokens.is_none()
+            && self.context_tokens.is_none()
+            && self.tool_doors.is_none()
+            && self.xml_tool_fallback.is_none()
+    }
+}
+
+/// Built-in sensible defaults per model family (before user overrides).
+pub fn default_model_settings(provider: &str, model: &str, endpoint: &str) -> ModelSettings {
+    let p = provider.trim().to_ascii_lowercase();
+    let m = model.trim().to_ascii_lowercase();
+    let is_cloud_ollama = p == "ollama" && is_ollama_cloud_model(&m, endpoint);
+    let wants_xml_fallback = p == "ollama"
+        || m.contains("glm")
+        || m.contains("qwen")
+        || m.contains("deepseek")
+        || m.contains("minimax");
+    ModelSettings {
+        think: None,
+        temperature: None,
+        max_output_tokens: if is_cloud_ollama { Some(16384) } else { None },
+        context_tokens: None,
+        tool_doors: None,
+        xml_tool_fallback: Some(wants_xml_fallback),
+    }
+}
+
+/// Resolve effective [`ModelSettings`] for `(provider, model, endpoint)` by
+/// merging `config.agent.model_settings.<model>` over [`default_model_settings`].
+pub fn resolve_model_settings(
+    provider: &str,
+    model: &str,
+    endpoint: &str,
+    agent_cfg: &serde_json::Value,
+) -> ModelSettings {
+    let base = default_model_settings(provider, model, endpoint);
+    let user_val = agent_cfg
+        .get("model_settings")
+        .and_then(|m| m.as_object())
+        .and_then(|map| {
+            map.get(model).or_else(|| {
+                let lower = model.to_ascii_lowercase();
+                map.iter().find(|(k, _)| k.to_ascii_lowercase() == lower).map(|(_, v)| v)
+            })
+        });
+    match user_val.and_then(|v| serde_json::from_value::<ModelSettings>(v.clone()).ok()) {
+        Some(ov) => base.merge(&ov),
+        None => base,
+    }
+}
 
 /// Curated sensible/cheap models for Nemesis8 (`n8`) providers used by Ghost.
 /// Models with `has_levels = true` support selectable effort levels
@@ -203,6 +316,29 @@ mod tests {
         assert!(!is_small_model("ollama", "qwen3-coder:480b-cloud", "http://localhost:11434"));
         assert!(is_ollama_cloud_model("glm-5.3-flash:cloud", "http://localhost:11434"));
         assert!(!is_ollama_cloud_model("qwen3:8b", "http://localhost:11434"));
+    }
+
+    #[test]
+    fn per_model_settings_merge_and_cloud_base_name() {
+        assert_eq!(ollama_cloud_base_name("gemma4:31b-cloud"), "gemma4:31b");
+        assert_eq!(ollama_cloud_base_name("glm-5.3-flash:cloud"), "glm-5.3-flash");
+        assert!(OLLAMA_CLOUD_MODELS.contains(&"gemma4:31b-cloud"));
+        assert!(!OLLAMA_CLOUD_MODELS.contains(&"gemma4:cloud"));
+
+        let cfg = serde_json::json!({
+            "model_settings": {
+                "glm-5.3-flash:cloud": {
+                    "think": false,
+                    "temperature": 0.2,
+                    "max_output_tokens": 8192
+                }
+            }
+        });
+        let eff = resolve_model_settings("ollama", "glm-5.3-flash:cloud", "http://localhost:11434", &cfg);
+        assert_eq!(eff.think, Some(false));
+        assert_eq!(eff.temperature, Some(0.2));
+        assert_eq!(eff.max_output_tokens, Some(8192));
+        assert_eq!(eff.xml_tool_fallback, Some(true));
     }
 
     #[test]
