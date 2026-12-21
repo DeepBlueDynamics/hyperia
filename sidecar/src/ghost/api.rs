@@ -1240,7 +1240,20 @@ pub async fn get_agent_config() -> Json<serde_json::Value> {
             "gemini": has_key("gemini"),
         },
         // Per-service settings (ports etc.) — config.agent.services.<name>.
+        // Per-service settings (ports, URLs, modes) — config.agent.services.<name>.
         "services": agent["services"].clone(),
+        // Ferricula / Steve summary (never echoes raw tokens).
+        "ferricula": {
+            "url": json["config"]["ferricula"]["targets"]["steve"]["url"]
+                .as_str()
+                .or_else(|| json["config"]["ferricula"]["url"].as_str())
+                .unwrap_or(""),
+            "mode": json["config"]["ferricula"]["targets"]["steve"]["mode"]
+                .as_str()
+                .or_else(|| json["config"]["ferricula"]["mode"].as_str())
+                .unwrap_or("off"),
+            "has_token": super::ferricula::resolve_operator_token(&json).is_some(),
+        },
         // Opt-in Nemesis8 `--danger` flag (default false; toggled via TUI checkbox).
         "n8_danger": agent["n8_danger"].as_bool().unwrap_or(false),
         "n8_workspace": agent["n8_workspace"].as_str().unwrap_or(""),
@@ -1305,7 +1318,44 @@ pub async fn post_agent_config(
             json["config"]["agent"]["services"] = serde_json::json!({});
         }
         for (name, val) in svcs {
-            json["config"]["agent"]["services"][name] = val.clone();
+            if val.is_object() && json["config"]["agent"]["services"][name].is_object() {
+                if let (Some(dst), Some(src)) = (
+                    json["config"]["agent"]["services"][name].as_object_mut(),
+                    val.as_object(),
+                ) {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+            } else {
+                json["config"]["agent"]["services"][name] = val.clone();
+            }
+        }
+    }
+    if let Some(fc) = body["ferricula"].as_object() {
+        if !json["config"]["ferricula"].is_object() {
+            json["config"]["ferricula"] = serde_json::json!({});
+        }
+        if !json["config"]["ferricula"]["targets"].is_object() {
+            json["config"]["ferricula"]["targets"] = serde_json::json!({});
+        }
+        if !json["config"]["ferricula"]["targets"]["steve"].is_object() {
+            json["config"]["ferricula"]["targets"]["steve"] = serde_json::json!({});
+        }
+        if let Some(u) = fc.get("url").and_then(|v| v.as_str()) {
+            let trimmed = u.trim().trim_end_matches('/');
+            json["config"]["ferricula"]["url"] = serde_json::json!(trimmed);
+            json["config"]["ferricula"]["targets"]["steve"]["url"] = serde_json::json!(trimmed);
+        }
+        if let Some(m) = fc.get("mode").and_then(|v| v.as_str()) {
+            let norm = m.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "off" | "talk_only" | "read_only" | "read_write") {
+                json["config"]["ferricula"]["mode"] = serde_json::json!(norm);
+                json["config"]["ferricula"]["targets"]["steve"]["mode"] = serde_json::json!(norm);
+            }
+        }
+        if let Some(tp) = fc.get("token_path").and_then(|v| v.as_str()) {
+            json["config"]["ferricula"]["token_path"] = serde_json::json!(tp.trim());
         }
     }
     if let Some(danger) = body["n8_danger"].as_bool() {
@@ -1417,11 +1467,10 @@ pub async fn get_agent_keycheck() -> Json<serde_json::Value> {
     Json(serde_json::json!({"ok": true, "providers": {a.0: a.1, o.0: o.1, g.0: g.1, x.0: x.1}}))
 }
 
-/// GET /api/agent/services — detect DBD services on this host: docker
-/// containers (shivvr / grub / transcription / nemesis8) by
-/// name+image match, the nemesis8 binary, and its local MCP endpoint.
+/// GET /api/agent/services — detect local Hyperia/DBD services on this host:
+/// Nemesis8, Ollama, Ollaya, Grub Crawler, and Ferricula (Steve).
 pub async fn get_agent_services() -> Json<serde_json::Value> {
-    // docker ps (5s guard) — absent/timed-out docker = everything undetected.
+    // docker ps (5s guard) — absent/timed-out docker = containers undetected.
     let docker = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::process::Command::new("docker")
@@ -1444,71 +1493,165 @@ pub async fn get_agent_services() -> Json<serde_json::Value> {
                 .collect()
         })
         .unwrap_or_default();
-    let find = |pats: &[&str]| -> Option<serde_json::Value> {
+    let find_row = |pats: &[&str]| -> Option<(String, String, String, String)> {
         rows.iter()
             .find(|(name, image, _, _)| {
                 let hay = format!("{} {}", name, image).to_lowercase();
                 pats.iter().any(|p| hay.contains(p))
             })
-            .map(|(name, image, ports, status)| {
-                serde_json::json!({"running": true, "container": name, "image": image, "ports": ports, "status": status})
-            })
+            .cloned()
     };
-    let off = serde_json::json!({"running": false});
 
-    // Nemesis8: binary on PATH / user dirs + local MCP probe (gateway convention :9801/mcp).
+    let cfgj = read_shared_config();
+    let svc_cfg = &cfgj["config"]["agent"]["services"];
+    let ollama_port = svc_cfg["ollama"]["port"].as_u64().map(|p| p as u16).unwrap_or(11434);
+    let ollama_url = format!("http://127.0.0.1:{ollama_port}");
+
+    let ollaya_row = find_row(&["ollaya"]);
+    let ollaya_url = std::env::var("OLLAYA_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| svc_cfg["ollaya"]["url"].as_str().map(String::from).filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| if ollaya_row.is_some() { "http://127.0.0.1:8780".into() } else { String::new() });
+    let ollaya_mode = svc_cfg["ollaya"]["mode"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("offline_router")
+        .to_string();
+
+    let grub_row = find_row(&["grubcrawler", "grub"]);
+    let grub_url = std::env::var("GRUBCRAWLER_URL")
+        .ok()
+        .or_else(|| std::env::var("GRUB_URL").ok())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| svc_cfg["grubcrawler"]["url"].as_str().map(String::from).filter(|s| !s.trim().is_empty()))
+        .or_else(|| svc_cfg["grub"]["url"].as_str().map(String::from).filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| if grub_row.is_some() { "http://127.0.0.1:8090".into() } else { String::new() });
+
+    let fc_row = find_row(&["ferricula"]);
+    let fc_url = std::env::var("FERRICULA_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cfgj["config"]["ferricula"]["targets"]["steve"]["url"].as_str().map(String::from).filter(|s| !s.trim().is_empty()))
+        .or_else(|| cfgj["config"]["ferricula"]["url"].as_str().map(String::from).filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| if fc_row.is_some() { "http://127.0.0.1:18875".into() } else { String::new() });
+    let fc_mode = cfgj["config"]["ferricula"]["targets"]["steve"]["mode"]
+        .as_str()
+        .or_else(|| cfgj["config"]["ferricula"]["mode"].as_str())
+        .unwrap_or("off")
+        .to_string();
+    let fc_token = super::ferricula::resolve_operator_token(&cfgj);
+    let fc_has_token = fc_token.is_some();
+
     let n8_bin = crate::n8::locate_n8().is_some();
-    let n8_mcp = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        reqwest::Client::new().get("http://localhost:9801/mcp").send(),
-    )
-    .await
-    .ok()
-    .and_then(|r| r.ok())
-    .is_some();
     let n8_containers: Vec<String> = rows
         .iter()
         .filter(|(name, image, _, _)| name.starts_with("n8-") || image.to_lowercase().contains("nemesis8"))
         .map(|(name, _, _, _)| name.clone())
         .collect();
 
-    // Ollama runs native (not docker) — probe its HTTP port.
-    let cfgj = read_shared_config();
-    let port_of = |name: &str, def: u16| -> u16 {
-        cfgj["config"]["agent"]["services"][name]["port"].as_u64().map(|p| p as u16).unwrap_or(def)
-    };
-    let http_up = |port: u16, path: &'static str| {
-        let client = reqwest::Client::new();
+    let probe_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(900))
+        .timeout(std::time::Duration::from_millis(1600))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let probe_url = |url: String, path: &'static str, token: Option<String>| {
+        let client = probe_client.clone();
         async move {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                client.get(format!("http://localhost:{}{}", port, path)).send(),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .is_some()
+            if url.trim().is_empty() {
+                return false;
+            }
+            let full = format!("{}{}", url.trim_end_matches('/'), path);
+            let mut req = client.get(&full);
+            if let Some(t) = token {
+                req = req.bearer_auth(t);
+            }
+            req.send().await.map(|r| r.status().is_success() || r.status().as_u16() == 401 || r.status().as_u16() == 405).unwrap_or(false)
         }
     };
-    let ollama_up = http_up(port_of("ollama", 11434), "/api/version").await;
+
+    let (n8_mcp, n8_v1, ollama_up, ollaya_http, grub_http, fc_http) = tokio::join!(
+        probe_url("http://127.0.0.1:9801".into(), "/mcp", None),
+        probe_url("http://127.0.0.1:9801".into(), "/v1/capabilities", None),
+        probe_url(ollama_url.clone(), "/api/version", None),
+        probe_url(ollaya_url.clone(), "/health", None),
+        probe_url(grub_url.clone(), "/health", None),
+        probe_url(fc_url.clone(), "/status", fc_token),
+    );
+
+    let ollaya_running = ollaya_http || ollaya_row.is_some();
+    let grub_running = grub_http || grub_row.is_some();
+    let fc_running = fc_http || fc_row.is_some();
+
+    let grub_json = serde_json::json!({
+        "running": grub_running,
+        "configured": !grub_url.is_empty(),
+        "url": grub_url,
+        "image": grub_row.as_ref().map(|r| r.1.as_str()).unwrap_or(""),
+        "active_backend": if grub_running && !grub_url.is_empty() { "grubcrawler" } else { "internal_http_webpane" },
+    });
 
     Json(serde_json::json!({
         "ok": true,
         "docker": docker.is_some(),
         "services": {
-            "ollama": {"running": ollama_up, "container": if ollama_up { "daemon" } else { "" }},
-            "shivvr": find(&["shivvr"]).unwrap_or_else(|| off.clone()),
-            "grub": find(&["grub"]).unwrap_or_else(|| off.clone()),
             "nemesis8": {
-                "running": n8_bin || !n8_containers.is_empty(),
+                "running": n8_bin || n8_mcp || !n8_containers.is_empty(),
                 "binary": n8_bin,
                 "mcp": n8_mcp,
+                "v1_contract": n8_v1,
+                "url": "http://127.0.0.1:9801",
                 "containers": n8_containers,
             },
+            "ollama": {
+                "running": ollama_up,
+                "port": ollama_port,
+                "url": ollama_url,
+                "container": if ollama_up { "daemon" } else { "" },
+            },
+            "ollaya": {
+                "running": ollaya_running,
+                "configured": !ollaya_url.is_empty(),
+                "url": ollaya_url,
+                "mode": ollaya_mode,
+                "container": ollaya_row.as_ref().map(|r| r.0.as_str()).unwrap_or(""),
+            },
+            "grubcrawler": grub_json,
+            "grub": grub_json,
+            "ferricula": {
+                "running": fc_running,
+                "configured": !fc_url.is_empty(),
+                "target": "steve",
+                "url": fc_url,
+                "mode": fc_mode,
+                "has_token": fc_has_token,
+                "container": fc_row.as_ref().map(|r| r.0.as_str()).unwrap_or(""),
+            },
+            "shivvr": find_row(&["shivvr"]).map(|(n, i, p, s)| serde_json::json!({"running": true, "container": n, "image": i, "ports": p, "status": s})).unwrap_or_else(|| serde_json::json!({"running": false})),
         }
     }))
 }
 
+/// POST /api/ferricula/steve/talk — host-brokered authenticated peer talk to Steve.
+pub async fn post_steve_talk(
+    State(state): State<GhostState>,
+    Json(body): Json<serde_json::Value>,
+) -> Json<serde_json::Value> {
+    let msg = body["message"].as_str().unwrap_or("").trim();
+    if msg.is_empty() {
+        return Json(serde_json::json!({"ok": false, "error": "message is required"}));
+    }
+    let sender = body["sender"].as_str().unwrap_or("hyperia-widget");
+    Json(state.ferricula.talk(msg, sender).await)
+}
+
+/// GET /api/ferricula/steve/status — host-brokered live status from Steve.
+pub async fn get_steve_status(
+    State(state): State<GhostState>,
+) -> Json<serde_json::Value> {
+    Json(state.ferricula.live_status().await)
+}
 /// Curated Ollama allowlist — single source of truth: crate::models.
 const OLLAMA_CURATED: &[&str] = crate::models::OLLAMA_CURATED;
 

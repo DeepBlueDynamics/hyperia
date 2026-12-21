@@ -5,6 +5,7 @@ pub mod bootstub;
 pub mod compressor;
 pub mod ferricula;
 pub mod n8_runner;
+pub mod ollaya;
 pub mod provider;
 pub mod registry;
 pub mod store;

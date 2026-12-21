@@ -234,7 +234,71 @@ async fn fetch_sdrrand(n: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(test)]
+/// Redact common API keys, Hyperia tokens, GitHub tokens, and Bearer secrets
+/// before persisting logs, transcripts, or diagnostic exports (H08).
+pub fn redact_secrets(text: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "hyp_agent_",
+        "hyp_pane_",
+        "hyp_sys_",
+        "sk-ant-",
+        "sk-proj-",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "AIza",
+        "xai-",
+        "sk-",
+    ];
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Handle "Bearer <token>" case-insensitively.
+        if bytes.len().saturating_sub(i) >= 7
+            && text[i..].len() >= 7
+            && text.is_char_boundary(i)
+            && text[i..i + 7].eq_ignore_ascii_case("bearer ")
+        {
+            out.push_str(&text[i..i + 7]);
+            i += 7;
+            let start = i;
+            while i < bytes.len() && is_token_byte(bytes[i]) {
+                i += 1;
+            }
+            if i - start >= 8 {
+                out.push_str("[REDACTED]");
+            } else {
+                out.push_str(&text[start..i]);
+            }
+            continue;
+        }
+        if text.is_char_boundary(i) {
+            if let Some(prefix) = PREFIXES.iter().find(|p| text[i..].starts_with(*p)) {
+                let start = i + prefix.len();
+                let mut end = start;
+                while end < bytes.len() && is_token_byte(bytes[end]) {
+                    end += 1;
+                }
+                if end - start >= 8 {
+                    out.push_str(prefix);
+                    out.push_str("[REDACTED]");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
 /// Run one environment-sensitive test in a fresh process. The parent never
 /// mutates its environment, and fixture cleanup still runs if the child panics.
 pub(crate) fn isolated_test(name: &str) -> bool {
@@ -308,5 +372,18 @@ mod tests {
 
         write_shared_config_atomic(&value).expect("write should succeed");
         assert_eq!(read_shared_config().expect("read should succeed"), value);
+    }
+
+    #[test]
+    fn redact_secrets_masks_tokens_and_preserves_normal_text() {
+        let raw = "Authorization: Bearer supersecret_token_12345 key=sk-ant-api03-abcdef1234567890 tok=hyp_agent_deadbeef01234567 ok=sk-short";
+        let clean = redact_secrets(raw);
+        assert!(clean.contains("Bearer [REDACTED]"), "got: {clean}");
+        assert!(clean.contains("sk-ant-[REDACTED]"), "got: {clean}");
+        assert!(clean.contains("hyp_agent_[REDACTED]"), "got: {clean}");
+        assert!(!clean.contains("supersecret_token_12345"));
+        assert!(!clean.contains("abcdef1234567890"));
+        assert!(!clean.contains("deadbeef01234567"));
+        assert!(clean.contains("ok=sk-short"));
     }
 }

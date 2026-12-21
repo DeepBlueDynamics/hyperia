@@ -38,6 +38,7 @@ pub struct CrawlProgress {
     pub job_id: String,
     pub root_url: String,
     pub status: String, // "running" | "done" | "cancelled" | "error"
+    pub backend: String, // "grubcrawler" | "direct_http"
     pub crawled: usize,
     pub saved: usize,
     pub unchanged: usize,
@@ -51,6 +52,101 @@ pub struct CrawlProgress {
     pub error_message: Option<String>,
 }
 
+/// Extracted page returned by an optional external `grubcrawler` service.
+#[derive(Debug, Clone)]
+pub struct GrubFetchedPage {
+    pub final_url: String,
+    pub title: String,
+    pub markdown: String,
+    pub links: Vec<String>,
+}
+
+/// Resolve an optional external Grub Crawler URL from env (`GRUBCRAWLER_URL` / `GRUB_URL`)
+/// or `config.agent.services.grubcrawler.url`.
+pub fn resolve_grubcrawler_url() -> Option<String> {
+    if let Ok(u) = std::env::var("GRUBCRAWLER_URL").or_else(|_| std::env::var("GRUB_URL")) {
+        let t = u.trim().trim_end_matches('/');
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    let cfg = crate::ghost::api::read_shared_config();
+    let svc = &cfg["config"]["agent"]["services"];
+    svc["grubcrawler"]["url"]
+        .as_str()
+        .or_else(|| svc["grub"]["url"].as_str())
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Try fetching & extracting a single URL through an external `grubcrawler` service.
+/// Returns `None` on any transport/non-2xx failure so callers fall back cleanly to
+/// Hyperia's built-in SSRF-guarded `direct_http` + `grub-md` pipeline.
+pub async fn try_fetch_via_grubcrawler(
+    grub_base_url: &str,
+    target_url: &str,
+    allow_local: bool,
+) -> Option<GrubFetchedPage> {
+    // Still enforce Hyperia's SSRF guard on the target URL before delegating.
+    let parsed = validate_url_syntax(target_url, allow_local).ok()?;
+    verify_host_ips(&parsed, allow_local).await.ok()?;
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(18))
+        .build()
+        .ok()?;
+    let endpoint = format!("{}/fetch", grub_base_url.trim_end_matches('/'));
+    let resp = client
+        .post(&endpoint)
+        .json(&serde_json::json!({ "url": parsed.as_str(), "format": "markdown" }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let final_url = body["final_url"]
+        .as_str()
+        .or_else(|| body["url"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(parsed.as_str())
+        .to_string();
+    let markdown = if let Some(md) = body["markdown"]
+        .as_str()
+        .or_else(|| body["clean_markdown"].as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        md.to_string()
+    } else if let Some(html) = body["html"].as_str().filter(|s| !s.trim().is_empty()) {
+        grub_md::extract(html, &final_url).clean_markdown
+    } else {
+        return None;
+    };
+    let title = body["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let links: Vec<String> = body["links"]
+        .as_array()
+        .or_else(|| body["urls"].as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().or_else(|| v["url"].as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(GrubFetchedPage {
+        final_url,
+        title,
+        markdown,
+        links,
+    })
+}
 /// True when an IP address is loopback, private (RFC1918 / ULA), link-local
 /// (including cloud metadata 169.254.169.254), unspecified, or multicast.
 pub fn is_blocked_ip(ip: IpAddr) -> bool {

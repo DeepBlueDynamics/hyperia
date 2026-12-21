@@ -197,10 +197,12 @@ export function controller({
 			loading: false,
 			hertz: null,
 			hertzSnippet: '',
+			hertzSnippet: '',
 			hertzSsh: '',
-			services: null
+			services: null,
+			serviceIndex: 0,
+			serviceEditId: ''
 		},
-		// Workspace-mapped durable Sessions browser state (Sessions card / /sessions / /cd)
 		session: {
 			id: '',
 			workspace: '',
@@ -1579,8 +1581,17 @@ export function controller({
 		}
 	}
 
-	async function openServicesConfig(returnMode = null) {
+	const SERVICE_ORDER = ['nemesis8', 'ollama', 'ollaya', 'grubcrawler', 'ferricula']
+	const OLLAYA_MODES = ['off', 'offline_router', 'fast_path']
+	const FERRICULA_MODES = ['off', 'talk_only', 'read_only', 'read_write']
+
+	async function openServicesConfig(returnMode = null, focusId = '') {
 		state.config.returnMode = returnMode ?? (state.mode === 'config' ? 'config' : state.mode === 'chat' ? 'chat' : 'pick')
+		state.config.serviceEditId = ''
+		if (focusId) {
+			const idx = SERVICE_ORDER.indexOf(focusId)
+			if (idx >= 0) state.config.serviceIndex = idx
+		}
 		switchTo('services')
 		state.config.loading = true
 		state.notice = 'Checking local services…'
@@ -1588,10 +1599,13 @@ export function controller({
 		if (!live) {
 			state.config.loading = false
 			state.config.services = {
-				ollama: {running: true, container: 'daemon'},
-				nemesis8: {running: true, binary: true, mcp: true, containers: ['n8-merry-eel']}
+				nemesis8: {running: true, binary: true, mcp: true, containers: ['n8-merry-eel'], url: 'http://127.0.0.1:9801'},
+				ollama: {running: true, port: 11434, url: 'http://127.0.0.1:11434', container: 'daemon'},
+				ollaya: {running: false, configured: false, url: '', mode: 'offline_router'},
+				grubcrawler: {running: false, configured: false, url: '', active_backend: 'internal_http_webpane'},
+				ferricula: {running: false, configured: false, target: 'steve', url: '', mode: 'off', has_token: false}
 			}
-			state.notice = 'Preview · R refresh · Esc back'
+			state.notice = 'Preview · ↑↓ select · E edit · M mode · R refresh · Esc back'
 			onChange()
 			return
 		}
@@ -1600,7 +1614,7 @@ export function controller({
 			const s = await (await fetchApi('/api/agent/services', {signal: timeout(4000)})).json()
 			if (id !== generation || state.mode !== 'services') return
 			state.config.services = s.services || {}
-			state.notice = 'R refresh · Esc back'
+			state.notice = '↑↓ select · Enter/E edit URL/port · M cycle mode · R refresh · Esc back'
 		} catch (err) {
 			state.notice = single(err?.message || 'Could not query local services.')
 		} finally {
@@ -1611,6 +1625,102 @@ export function controller({
 		}
 	}
 
+	function startEditSelectedService() {
+		const id = SERVICE_ORDER[state.config.serviceIndex || 0] || 'nemesis8'
+		const sv = state.config.services || {}
+		if (id === 'nemesis8') {
+			state.notice = 'Nemesis8 runs via `n8 serve --background` on :9801 (or toggle --danger in /config).'
+			onChange()
+			return
+		}
+		state.config.serviceEditId = id
+		if (id === 'ollama') {
+			set(String(sv.ollama?.port || state.config.ollamaPort || 11434))
+			state.notice = 'Ollama port (e.g. 11434) — Enter save · Esc cancel'
+		} else if (id === 'ollaya') {
+			set(String(sv.ollaya?.url || 'http://127.0.0.1:8780'))
+			state.notice = 'Ollaya URL (empty to clear) — Enter save · Esc cancel'
+		} else if (id === 'grubcrawler') {
+			set(String(sv.grubcrawler?.url || sv.grub?.url || 'http://127.0.0.1:8090'))
+			state.notice = 'Grub Crawler URL (empty = internal WebPane/HTTP) — Enter save · Esc cancel'
+		} else if (id === 'ferricula') {
+			set(String(sv.ferricula?.url || 'http://127.0.0.1:18875'))
+			state.notice = 'Ferricula / Steve URL (empty to clear) — Enter save · Esc cancel'
+		}
+		onChange()
+	}
+
+	async function saveServiceEdit() {
+		const id = state.config.serviceEditId
+		if (!id) return
+		const val = state.input.trim()
+		let payload = null
+		if (id === 'ollama') {
+			const port = Number(val)
+			if (!Number.isInteger(port) || port < 1 || port > 65535) {
+				state.notice = 'Enter a port between 1 and 65535.'
+				onChange()
+				return
+			}
+			state.config.ollamaPort = port
+			payload = {services: {ollama: {port}}}
+		} else if (id === 'ollaya') {
+			payload = {services: {ollaya: {url: val}}}
+		} else if (id === 'grubcrawler') {
+			payload = {services: {grubcrawler: {url: val}}}
+		} else if (id === 'ferricula') {
+			payload = {ferricula: {url: val}}
+		}
+		state.config.serviceEditId = ''
+		set('')
+		if (!payload) return onChange()
+		if (live) {
+			try {
+				await postApi('/api/agent/config', payload)
+				await openServicesConfig(state.config.returnMode, id)
+				state.notice = `Saved ${id} configuration.`
+			} catch (err) {
+				state.notice = single(err?.message || `Failed saving ${id}.`)
+			}
+		} else {
+			if (!state.config.services) state.config.services = {}
+			if (id === 'ollama') state.config.services.ollama = {...(state.config.services.ollama || {}), port: Number(val)}
+			else state.config.services[id] = {...(state.config.services[id] || {}), url: val, configured: Boolean(val)}
+			state.notice = `Saved ${id} (preview).`
+		}
+		onChange()
+	}
+
+	async function cycleSelectedServiceMode() {
+		const id = SERVICE_ORDER[state.config.serviceIndex || 0] || ''
+		const sv = state.config.services || {}
+		if (id === 'ollaya') {
+			const cur = sv.ollaya?.mode || 'offline_router'
+			const next = OLLAYA_MODES[(OLLAYA_MODES.indexOf(cur) + 1) % OLLAYA_MODES.length]
+			if (!state.config.services) state.config.services = {}
+			state.config.services.ollaya = {...(sv.ollaya || {}), mode: next}
+			if (live) {
+				try { await postApi('/api/agent/config', {services: {ollaya: {mode: next}}}) } catch {}
+			}
+			state.notice = `Ollaya mode → ${next}`
+			onChange()
+			return
+		}
+		if (id === 'ferricula') {
+			const cur = sv.ferricula?.mode || 'off'
+			const next = FERRICULA_MODES[(FERRICULA_MODES.indexOf(cur) + 1) % FERRICULA_MODES.length]
+			if (!state.config.services) state.config.services = {}
+			state.config.services.ferricula = {...(sv.ferricula || {}), mode: next}
+			if (live) {
+				try { await postApi('/api/agent/config', {ferricula: {mode: next}}) } catch {}
+			}
+			state.notice = `Ferricula / Steve mode → ${next}`
+			onChange()
+			return
+		}
+		state.notice = 'Mode cycling applies to Ollaya and Ferricula / Steve.'
+		onChange()
+	}
 	// ── Phase 2: Local Web Archive (!save, !crawl, !find, ★ Bookmarks) ──────
 	function tzOffsetMins() {
 		try { return -new Date().getTimezoneOffset() } catch { return 0 }
@@ -1686,7 +1796,8 @@ export function controller({
 			if (!r.ok || !d.ok || !d.record) throw new PublicError(d.error || `Save failed (HTTP ${r.status}).`)
 			const rec = d.record
 			const verb = d.unchanged ? 'Already ★ Bookmarked' : '★ Bookmarked'
-			record('info', `${verb}: ${single(rec.title || rec.url)} (~${rec.id}) · ${rec.word_count || 0} words · ${rec.url}`)
+			const via = d.backend ? ` [${d.backend}]` : ''
+			record('info', `${verb}${via}: ${single(rec.title || rec.url)} (~${rec.id}) · ${rec.word_count || 0} words · ${rec.url}`)
 		} catch (err) {
 			record('error', single(err?.message || 'Could not save page.'))
 		} finally {
@@ -1723,7 +1834,8 @@ export function controller({
 			state.web.activeCrawlId = job.job_id
 			const host = (() => { try { return new URL(job.root_url).host } catch { return parsed.url } })()
 			while (job.status === 'running' && state.web.activeCrawlId === job.job_id) {
-				state.busyLabel = `Crawling ${host}… ${job.crawled}/${job.limit} · ${job.saved} saved · ${job.unchanged} unchanged${job.errors ? ` · ${job.errors} err` : ''} (Esc cancel)`
+				const via = job.backend ? `[${job.backend}] ` : ''
+				state.busyLabel = `Crawling ${via}${host}… ${job.crawled}/${job.limit} · ${job.saved} saved · ${job.unchanged} unchanged${job.errors ? ` · ${job.errors} err` : ''} (Esc cancel)`
 				onChange()
 				await sleep(250)
 				const pr = await fetchApi(`/api/web-index/crawl/${encodeURIComponent(job.job_id)}`, {signal: timeout(5000)})
@@ -1731,7 +1843,8 @@ export function controller({
 				if (!pr.ok || !pd.ok || !pd.job) break
 				job = pd.job
 			}
-			const summary = `Crawl ${job.status}: ${job.saved} saved, ${job.unchanged} unchanged, ${job.errors} errors (${job.crawled}/${job.limit}) from ${host}.`
+			const via = job.backend ? ` [${job.backend}]` : ''
+			const summary = `Crawl ${job.status}${via}: ${job.saved} saved, ${job.unchanged} unchanged, ${job.errors} errors (${job.crawled}/${job.limit}) from ${host}.`
 			if (job.status === 'error') {
 				record('error', single(job.error_message || summary))
 			} else {
@@ -2822,9 +2935,23 @@ export function controller({
 		}
 		if (mode === 'save_provider') return saveProviderChoice()
 		if (mode.startsWith('hertz_')) return runHertzAction(mode)
+		if (mode.startsWith('hertz_')) return runHertzAction(mode)
 		if (mode === 'services_refresh') return openServicesConfig(state.config.returnMode)
+		if (mode === 'service_edit') return startEditSelectedService()
+		if (mode === 'service_mode') return cycleSelectedServiceMode()
+		if (mode.startsWith('svc:')) {
+			const sid = mode.slice(4)
+			if (state.mode === 'services') {
+				const idx = SERVICE_ORDER.indexOf(sid)
+				if (idx >= 0) {
+					state.config.serviceIndex = idx
+					startEditSelectedService()
+				}
+				return
+			}
+			return openServicesConfig(state.mode === 'config' ? 'config' : 'pick', sid)
+		}
 		if (mode.startsWith('cfg:')) {
-			const target = mode.slice(4)
 			return activate(target)
 		}
 		if (mode === 'check_mail') {
@@ -3246,12 +3373,35 @@ export function controller({
 		}
 
 		// ── /services view ───────────────────────────────────────────────────
+		// ── /services view ───────────────────────────────────────────────────
 		if (state.mode === 'services') {
+			if (state.config.serviceEditId) {
+				if (name === 'escape') {
+					state.config.serviceEditId = ''
+					set('')
+					state.notice = 'Cancelled.'
+					onChange()
+					return
+				}
+				if (enter) return saveServiceEdit()
+				return editInput(text, k)
+			}
 			if (name === 'escape') return activate('back')
+			if (name === 'down' || (ctrl && name === 'n')) {
+				state.config.serviceIndex = ((state.config.serviceIndex || 0) + 1) % SERVICE_ORDER.length
+				onChange()
+				return
+			}
+			if (name === 'up' || (ctrl && name === 'p')) {
+				state.config.serviceIndex = ((state.config.serviceIndex || 0) + SERVICE_ORDER.length - 1) % SERVICE_ORDER.length
+				onChange()
+				return
+			}
+			if (enter || text.toLowerCase() === 'e') return startEditSelectedService()
+			if (text.toLowerCase() === 'm') return cycleSelectedServiceMode()
 			if (text.toLowerCase() === 'r') return activate('services_refresh')
 			return
 		}
-
 		// ── In-TUI Add Custom Agent / Shell form ─────────────────────────────
 		if (state.mode === 'add_profile') {
 			const ap = state.addProfile

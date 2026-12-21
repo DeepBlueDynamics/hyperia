@@ -489,9 +489,9 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			const activeProv = c.savedProvider || s.provider || ''
 			const provSummary = activeProv ? providerLabel(activeProv) + ' / ' + (c.savedModel || s.model || '') : 'Unconfigured'
 			const hzSummary = c.hertz ? ((c.hertz.has_token ? 'token set' : 'no token') + ' · ' + (c.hertz.bind_active || '127.0.0.1')) : 'Pi radio pairing'
-			const n8Part = c.services ? (c.services.nemesis8?.running ? 'Nemesis8 ●' : 'Nemesis8 ○ setup') : 'Nemesis8'
-			const olPart = (activeProv === 'ollama' && c.services) ? (c.services.ollama?.running ? ' · Ollama ●' : ' · Ollama ○') : ''
-			const svcSummary = n8Part + olPart
+			const sv = c.services || {}
+			const upCount = [sv.nemesis8?.running, sv.ollama?.running, sv.ollaya?.running, (sv.grubcrawler?.running || sv.grub?.running), sv.ferricula?.running].filter(Boolean).length
+			const svcSummary = c.services ? `${upCount}/5 running` : 'inspect & configure'
 			const details = {provider: provSummary, hertz: hzSummary, services: svcSummary}
 			putCol(y++, 'Hyperia Config', C.mint, undefined, true)
 			if (large && y < base - 2) y++
@@ -506,6 +506,57 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			if (y < base - 2) y++
 			if (y < base - 1) {
 				y = putCheckbox(y, c.n8Danger === true, 'Nemesis8 --danger (unrestricted n8 runs) · [D]', 'toggle_n8_danger')
+			}
+			// Dedicated per-service status lines (one clean row per local service)
+			const svcRows = [
+				{
+					id: 'nemesis8',
+					name: 'Nemesis8',
+					up: sv.nemesis8?.running === true,
+					detail: sv.nemesis8?.running
+						? [sv.nemesis8.mcp ? 'gateway :9801' : '', (sv.nemesis8.containers?.length || 0) + ' container(s)'].filter(Boolean).join(' · ') || 'ready'
+						: 'not running'
+				},
+				{
+					id: 'ollama',
+					name: 'Ollama',
+					up: sv.ollama?.running === true,
+					detail: sv.ollama?.running ? `port ${sv.ollama.port || c.ollamaPort || 11434}` : 'offline'
+				},
+				{
+					id: 'ollaya',
+					name: 'Ollaya',
+					up: sv.ollaya?.running === true,
+					detail: sv.ollaya?.running
+						? `${sv.ollaya.url || 'local'} · ${sv.ollaya.mode || 'offline_router'}`
+						: (sv.ollaya?.configured ? `offline · ${sv.ollaya.url}` : 'not configured (offline app router)')
+				},
+				{
+					id: 'grubcrawler',
+					name: 'Grub Crawler',
+					up: (sv.grubcrawler?.running || sv.grub?.running) === true,
+					detail: (sv.grubcrawler?.running || sv.grub?.running)
+						? `${sv.grubcrawler?.url || sv.grub?.url || 'container'} · active`
+						: 'internal WebPane/HTTP active'
+				},
+				{
+					id: 'ferricula',
+					name: 'Ferricula / Steve',
+					up: sv.ferricula?.running === true,
+					detail: sv.ferricula?.running
+						? `${sv.ferricula.mode || 'off'} · ${sv.ferricula.url || 'local'}`
+						: `${sv.ferricula?.mode || 'off'}${sv.ferricula?.url ? ' · ' + sv.ferricula.url : ''}`
+				}
+			]
+			if (y < base - 2) y++
+			if (y < base - 1) putCol(y++, 'Services', C.low)
+			for (const r of svcRows) {
+				if (y >= base - 1) break
+				const dot = r.up ? '● ' : '○ '
+				const label = r.name.padEnd(17, ' ')
+				putCol(y, '  ' + dot + label + ' ' + r.detail, r.up ? C.ink : C.dim)
+				link(start, y, bodyWidth, 'svc:' + r.id)
+				y++
 			}
 		} else if (s.mode === 'provider') {
 			const provList = c.providerList || []
@@ -781,42 +832,87 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				}
 			}
 		} else if (s.mode === 'services') {
-			putCol(y++, 'Local Services (Nemesis8)', C.mint, undefined, true)
+			putCol(y++, 'Local Services', C.mint, undefined, true)
 			if (large && y < base - 2) y++
 			if (c.loading && !c.services) {
-				y = putLoader(y, 'Checking Nemesis8 & local services…')
+				y = putLoader(y, 'Probing Nemesis8, Ollama, Ollaya, Grub Crawler & Ferricula…')
 			} else {
-			const sv = c.services || {}
-			const n8 = sv.nemesis8 || {}
-			const n8Up = n8.running === true
-			const n8Detail = [
-				n8.binary ? 'n8 CLI' : '',
-				n8.mcp ? 'gateway :9801' : '',
-				(n8.containers?.length || 0) + ' container(s)'
-			].filter(Boolean).join(' · ')
-			if (y < base - 2) {
-				putCol(y++, (n8Up ? '● ' : '○ ') + 'Nemesis8 — ' + (n8Up ? ('running · ' + n8Detail) : 'not installed'), n8Up ? C.mint : C.gold)
-			}
-			if (!n8Up && y < base - 2) {
-				putCol(y++, 'Install: https://deepbluedynamics.com/nemesis8', C.dim)
-				if (y < base - 2) putCol(y++, 'Start gateway: n8 serve --background', C.dim)
-				if (y < base - 2) putCol(y++, 'Build a provider: n8 build --antigravity', C.dim)
-			}
-			// Only show Ollama in Services when Ghost is configured to use Ollama.
-			const activeProv = c.savedProvider || s.provider || ''
-			if (activeProv === 'ollama' && y < base - 2) {
-				const olUp = sv.ollama?.running === true
-				putCol(y++, (olUp ? '● ' : '○ ') + 'Ollama (Ghost backend) — ' + (olUp ? 'running · port ' + (c.ollamaPort || 11434) : 'not detected · run `ollama serve`'), olUp ? C.mint : C.gold)
-			}
-			if (y < base - 1) {
-				y++
-				const rx = centeredText ? start + max(0, floor((bodyWidth - 11) / 2)) : start
-				if (y < base - 1) {
-					tip(rx, y, 'R', 'Refresh', false)
-					link(rx, y, 11, 'services_refresh')
+				const sv = c.services || {}
+				const grub = sv.grubcrawler || sv.grub || {}
+				const n8 = sv.nemesis8 || {}
+				const ol = sv.ollama || {}
+				const oy = sv.ollaya || {}
+				const fc = sv.ferricula || {}
+				const rows = [
+					{
+						id: 'nemesis8',
+						name: 'Nemesis8',
+						up: n8.running === true,
+						status: n8.running
+							? [n8.binary ? 'n8 CLI' : '', n8.mcp ? 'gateway :9801' : '', n8.v1_contract ? 'v1' : '', (n8.containers?.length || 0) + ' container(s)'].filter(Boolean).join(' · ')
+							: 'not running · n8 serve --background'
+					},
+					{
+						id: 'ollama',
+						name: 'Ollama',
+						up: ol.running === true,
+						status: ol.running
+							? `running · port ${ol.port || c.ollamaPort || 11434}`
+							: `offline · port ${ol.port || c.ollamaPort || 11434} · run ollama serve`
+					},
+					{
+						id: 'ollaya',
+						name: 'Ollaya',
+						up: oy.running === true,
+						status: oy.running
+							? `running · ${oy.url || 'container'} · mode: ${oy.mode || 'offline_router'}`
+							: (oy.url ? `offline · ${oy.url} · mode: ${oy.mode || 'offline_router'}` : `not configured · mode: ${oy.mode || 'offline_router'} (offline app router)`)
+					},
+					{
+						id: 'grubcrawler',
+						name: 'Grub Crawler',
+						up: grub.running === true,
+						status: grub.running
+							? `running · ${grub.url || grub.container || 'container'} (active crawl backend)`
+							: (grub.url ? `offline · ${grub.url} · fallback: internal WebPane/HTTP` : 'not configured · using internal WebPane / direct HTTP')
+					},
+					{
+						id: 'ferricula',
+						name: 'Ferricula / Steve',
+						up: fc.running === true,
+						status: `${fc.running ? 'running' : 'offline'} · mode: ${fc.mode || 'off'}${fc.has_token ? ' · token ✓' : ''}${fc.url ? ' · ' + fc.url : ''}`
+					}
+				]
+				const selIdx = clampIdx(c.serviceIndex ?? 0, rows.length)
+				for (let i = 0; i < rows.length && y < base - 3; i++) {
+					const r = rows[i]
+					const active = i === selIdx
+					const bg = active ? '12332f' : undefined
+					const dot = r.up ? '● ' : '○ '
+					const line = (active ? '› ' : '  ') + dot + r.name.padEnd(18, ' ') + r.status
+					putCol(y, line, active ? C.mint : (r.up ? C.ink : C.dim), bg, active)
+					link(start, y, bodyWidth, 'svc:' + r.id)
 					y++
 				}
-			}
+				if (c.serviceEditId && y < base - 1) {
+					y++
+					const promptLabel = `Edit ${c.serviceEditId}: `
+					const fieldText = promptLabel + (s.input || '')
+					putCol(y, fieldText + '▎', C.mint, '12332f', true)
+					y++
+				} else if (y < base - 1) {
+					y++
+					const rx = centeredText ? start + max(0, floor((bodyWidth - 36) / 2)) : start
+					if (y < base - 1) {
+						let cx = rx
+						cx = tip(cx, y, 'E', 'Edit URL/port', false); link(rx, y, cx - rx, 'service_edit'); cx += 2
+						const mx = cx
+						cx = tip(cx, y, 'M', 'Mode', false); link(mx, y, cx - mx, 'service_mode'); cx += 2
+						const rfx = cx
+						cx = tip(cx, y, 'R', 'Refresh', false); link(rfx, y, cx - rfx, 'services_refresh')
+						y++
+					}
+				}
 			}
 		} else if (s.mode === 'add_profile') {
 			const ap = s.addProfile || {}

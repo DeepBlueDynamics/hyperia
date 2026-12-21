@@ -99,8 +99,25 @@ impl ToolRegistry {
     }
 
     /// Show a widget and block until the user responds. The tool_use the
-    /// agent emitted (with the widget id in its input) is what the renderer
-    /// sees via the SSE event stream; this just registers the awaiter.
+    /// Register a server-generated `show_*` widget waiter BEFORE emitting the SSE
+    /// event so concurrent sessions cannot collide or race on model-supplied IDs (H07).
+    pub async fn register_ui_waiter(&self) -> (String, oneshot::Receiver<UiResponse>) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = format!("ui-{nanos:x}-{seq}");
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self.pending_ui.lock().await;
+            map.insert(id.clone(), tx);
+        }
+        (id, rx)
+    }
+
+    /// Show a widget and block until the user responds (fallback path for direct callers).
     async fn await_ui_response(&self, id: &str) -> UiResponse {
         let (tx, rx) = oneshot::channel();
         {
@@ -1427,7 +1444,7 @@ impl ToolRegistry {
                 {
                     Ok(resp) => {
                         let txt = resp.text().await.unwrap_or_else(|e| format!("Error: {e}"));
-                        format!("[Untrusted web archive search results]\n{txt}")
+                        format!("[Untrusted web archive search results · backend=lume_bm25]\n{txt}")
                     }
                     Err(e) => format!("Error: {e}"),
                 };
@@ -1540,9 +1557,9 @@ impl ToolRegistry {
                             };
                         if looks_html && !raw_source {
                             let md = grub_md::to_markdown(&body, url);
-                            return format!("HTTP {} (markdown) — {}", status, md);
+                            return format!("HTTP {} (backend=direct_http, format=markdown) — {}", status, md);
                         }
-                        return format!("HTTP {} — {}", status, body);
+                        return format!("HTTP {} (backend=direct_http, format={}) — {}", status, if raw_source { "raw_source" } else { "text" }, body);
                     }
                     Err(e) => return format!("Fetch error: {}", e),
                 }

@@ -27,12 +27,12 @@ use tokio::sync::Mutex;
 
 use crate::AppState;
 use crawl::{
-    build_safe_client, canonicalize_url, fetch_page, select_next_links, validate_url_syntax,
-    CrawlFrontier, CrawlProgress, DEFAULT_CRAWL_DEPTH, DEFAULT_CRAWL_LIMIT, MAX_CRAWL_DEPTH,
-    MAX_CRAWL_LIMIT,
+    build_safe_client, canonicalize_url, fetch_page, resolve_grubcrawler_url, select_next_links,
+    try_fetch_via_grubcrawler, validate_url_syntax, CrawlFrontier, CrawlProgress,
+    DEFAULT_CRAWL_DEPTH, DEFAULT_CRAWL_LIMIT, MAX_CRAWL_DEPTH, MAX_CRAWL_LIMIT,
 };
-use query::{parse_query, SortDir, SortField};
 
+use query::{parse_query, SortDir, SortField};
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -111,6 +111,7 @@ pub struct SearchHit {
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResponse {
     pub ok: bool,
+    pub backend: String,
     pub query: String,
     pub total: usize,
     pub start: usize,
@@ -123,8 +124,8 @@ pub struct SaveOutcome {
     pub record: SavedPageRecord,
     pub unchanged: bool,
     pub created: bool,
+    pub backend: String,
 }
-
 #[derive(Default, Serialize, Deserialize)]
 struct CatalogDisk {
     version: u32,
@@ -303,10 +304,13 @@ impl WebIndexStore {
             record,
             unchanged: content_unchanged && !meta_changed,
             created,
+            backend: "direct_http".to_string(),
         })
     }
 
     /// Fetch a URL over HTTP (SSRF-guarded), run `grub_md::extract`, and persist.
+    /// Fetch a URL via optional `grubcrawler` (falling back cleanly to SSRF-guarded
+    /// built-in HTTP + `grub_md::extract`) and persist.
     #[allow(clippy::too_many_arguments)]
     pub async fn fetch_and_save(
         &self,
@@ -318,10 +322,29 @@ impl WebIndexStore {
         workspace_id: Option<String>,
         allow_local: bool,
     ) -> Result<(SaveOutcome, Vec<String>), String> {
+        if let Some(grub_url) = resolve_grubcrawler_url() {
+            if let Some(grub_page) = try_fetch_via_grubcrawler(&grub_url, raw_url, allow_local).await {
+                let mut outcome = self
+                    .upsert_extracted(
+                        &grub_page.final_url,
+                        &grub_page.title,
+                        &grub_page.markdown,
+                        grub_page.links.len(),
+                        bookmarked,
+                        source,
+                        tags,
+                        collection,
+                        workspace_id,
+                    )
+                    .await?;
+                outcome.backend = "grubcrawler".to_string();
+                return Ok((outcome, grub_page.links));
+            }
+        }
         let client = build_safe_client();
         let fetched = fetch_page(&client, raw_url, allow_local).await?;
         let extracted = grub_md::extract(&fetched.html, &fetched.final_url);
-        let outcome = self
+        let mut outcome = self
             .upsert_extracted(
                 &fetched.final_url,
                 &extracted.title,
@@ -334,9 +357,9 @@ impl WebIndexStore {
                 workspace_id,
             )
             .await?;
+        outcome.backend = "direct_http".to_string();
         Ok((outcome, extracted.urls))
     }
-
     /// Find a record by exact/prefix `~id` or canonical URL.
     pub async fn find_record(&self, id_or_url: &str) -> Option<SavedPageRecord> {
         let key = id_or_url.trim().trim_start_matches('~');
@@ -593,6 +616,7 @@ impl WebIndexStore {
 
         Ok(SearchResponse {
             ok: true,
+            backend: "lume_bm25".to_string(),
             query: raw_query.to_string(),
             total,
             start: parsed.start,
@@ -625,10 +649,17 @@ impl WebIndexStore {
             now_epoch_ms() ^ (fnv1a_128_hex(root_canon.as_bytes()).as_bytes()[0] as i64)
         );
         let cancel = Arc::new(AtomicBool::new(false));
+        let grub_base = resolve_grubcrawler_url();
+        let initial_backend = if grub_base.is_some() {
+            "grubcrawler".to_string()
+        } else {
+            "direct_http".to_string()
+        };
         let initial = CrawlProgress {
             job_id: job_id.clone(),
             root_url: root_canon.clone(),
             status: "running".to_string(),
+            backend: initial_backend,
             crawled: 0,
             saved: 0,
             unchanged: 0,
@@ -683,15 +714,36 @@ impl WebIndexStore {
                 }
 
                 let is_root = processed == 0;
-                match fetch_page(&client, &url, false).await {
-                    Ok(fetched) => {
-                        let extracted = grub_md::extract(&fetched.html, &fetched.final_url);
+                let fetched_any: Result<(String, String, String, Vec<String>, &'static str), String> =
+                    if let Some(ref gb) = grub_base {
+                        if let Some(gp) = try_fetch_via_grubcrawler(gb, &url, false).await {
+                            Ok((gp.final_url, gp.title, gp.markdown, gp.links, "grubcrawler"))
+                        } else {
+                            fetch_page(&client, &url, false).await.map(|f| {
+                                let ex = grub_md::extract(&f.html, &f.final_url);
+                                (f.final_url, ex.title, ex.clean_markdown, ex.urls, "direct_http")
+                            })
+                        }
+                    } else {
+                        fetch_page(&client, &url, false).await.map(|f| {
+                            let ex = grub_md::extract(&f.html, &f.final_url);
+                            (f.final_url, ex.title, ex.clean_markdown, ex.urls, "direct_http")
+                        })
+                    };
+                match fetched_any {
+                    Ok((final_url, title, markdown, extracted_urls, used_backend)) => {
+                        {
+                            let mut jobs = store.jobs.lock().await;
+                            if let Some(h) = jobs.get_mut(&jid) {
+                                h.progress.backend = used_backend.to_string();
+                            }
+                        }
                         let res = store
                             .upsert_extracted(
-                                &fetched.final_url,
-                                &extracted.title,
-                                &extracted.clean_markdown,
-                                extracted.links.len(),
+                                &final_url,
+                                &title,
+                                &markdown,
+                                extracted_urls.len(),
                                 is_root && bookmark_root,
                                 "crawl",
                                 &tags,
@@ -731,7 +783,7 @@ impl WebIndexStore {
                         if cur_depth < clamped_depth && processed < clamped_limit {
                             let next_links = select_next_links(
                                 &root_parsed,
-                                &extracted.urls,
+                                &extracted_urls,
                                 outbound_links,
                                 &frontier.visited,
                             );
@@ -964,6 +1016,7 @@ pub(crate) async fn post_save(
                 StatusCode::OK,
                 Json(serde_json::json!({
                     "ok": true,
+                    "backend": "webpane_html",
                     "created": outcome.created,
                     "unchanged": outcome.unchanged,
                     "record": outcome.record,
@@ -1024,6 +1077,7 @@ pub(crate) async fn post_save(
                                 Json(serde_json::json!({
                                     "ok": true,
                                     "captured_from": "web_pane",
+                                    "backend": "webpane",
                                     "created": outcome.created,
                                     "unchanged": outcome.unchanged,
                                     "record": outcome.record,
@@ -1067,7 +1121,8 @@ pub(crate) async fn post_save(
             StatusCode::OK,
             Json(serde_json::json!({
                 "ok": true,
-                "captured_from": "http",
+                "captured_from": if outcome.backend == "grubcrawler" { "grubcrawler" } else { "http" },
+                "backend": outcome.backend,
                 "created": outcome.created,
                 "unchanged": outcome.unchanged,
                 "record": outcome.record,

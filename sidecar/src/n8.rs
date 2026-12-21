@@ -486,6 +486,220 @@ pub async fn get_providers(
     )
 }
 
+// ---------------------------------------------------------------------------
+// Shared Hyperia <-> Nemesis8 Gateway Contract v1 Client (Phase 4 / H-F)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct N8Capabilities {
+    #[serde(default)]
+    pub contract_version: String,
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub isolated_runs: bool,
+    #[serde(default)]
+    pub durable_results: bool,
+    #[serde(default)]
+    pub scoped_events: bool,
+    #[serde(default)]
+    pub cancel_confirmed: bool,
+    #[serde(default)]
+    pub identity_reader: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct N8V1RunSubmit {
+    pub run_id: String,
+    pub workspace: String,
+    pub provider: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub danger: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct N8V1RunSnapshot {
+    pub run_id: String,
+    pub state: String,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub result: Option<Value>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct N8V1Instance {
+    pub instance_id: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub workspace: String,
+    #[serde(default)]
+    pub state: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct N8V1EventPage {
+    #[serde(default)]
+    pub events: Vec<Value>,
+    #[serde(default)]
+    pub next_after: u64,
+    #[serde(default)]
+    pub high_water: u64,
+    #[serde(default)]
+    pub gap: bool,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Typed HTTP client for Nemesis8 Gateway Contract v1 (`/v1/*`), usable against
+/// both the live host gateway (`127.0.0.1:9801`) and loopback contract fixtures.
+#[derive(Debug, Clone)]
+pub struct N8GatewayV1Client {
+    base_url: String,
+    token: Option<String>,
+    http: reqwest::Client,
+}
+
+impl N8GatewayV1Client {
+    pub fn new(base_url: impl Into<String>, token: Option<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            token,
+            http: client(Duration::from_secs(15)),
+        }
+    }
+
+    fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let mut r = self.http.request(method, format!("{}{}", self.base_url, path));
+        if let Some(ref tok) = self.token {
+            r = r.bearer_auth(tok);
+        }
+        r
+    }
+
+    pub async fn capabilities(&self) -> Result<N8Capabilities, String> {
+        let resp = self
+            .req(reqwest::Method::GET, "/v1/capabilities")
+            .send()
+            .await
+            .map_err(|e| format!("n8 v1 capabilities unreachable: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("n8 v1 capabilities HTTP {}", resp.status().as_u16()));
+        }
+        resp.json::<N8Capabilities>()
+            .await
+            .map_err(|e| format!("n8 v1 capabilities parse error: {e}"))
+    }
+
+    pub async fn submit_run(&self, req: &N8V1RunSubmit) -> Result<(StatusCode, N8V1RunSnapshot), String> {
+        if req.run_id.trim().is_empty() || req.workspace.trim().is_empty() || req.prompt.trim().is_empty() {
+            return Err("run_id, workspace, and prompt are required".into());
+        }
+        let resp = self
+            .req(reqwest::Method::POST, "/v1/runs")
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| format!("n8 v1 submit_run failed: {e}"))?;
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        if status == StatusCode::CONFLICT {
+            return Err("409 conflict: run_id reused with different payload".into());
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("n8 v1 submit_run HTTP {}: {}", status.as_u16(), body));
+        }
+        let snap = resp
+            .json::<N8V1RunSnapshot>()
+            .await
+            .map_err(|e| format!("n8 v1 submit_run parse error: {e}"))?;
+        Ok((status, snap))
+    }
+
+    pub async fn get_run(&self, run_id: &str) -> Result<N8V1RunSnapshot, String> {
+        let resp = self
+            .req(reqwest::Method::GET, &format!("/v1/runs/{}", urlencoding::encode(run_id)))
+            .send()
+            .await
+            .map_err(|e| format!("n8 v1 get_run failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("n8 v1 get_run HTTP {}", resp.status().as_u16()));
+        }
+        resp.json::<N8V1RunSnapshot>()
+            .await
+            .map_err(|e| format!("n8 v1 get_run parse error: {e}"))
+    }
+
+    pub async fn cancel_run(&self, run_id: &str) -> Result<N8V1RunSnapshot, String> {
+        let resp = self
+            .req(
+                reqwest::Method::POST,
+                &format!("/v1/runs/{}/cancel", urlencoding::encode(run_id)),
+            )
+            .send()
+            .await
+            .map_err(|e| format!("n8 v1 cancel_run failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("n8 v1 cancel_run HTTP {}", resp.status().as_u16()));
+        }
+        resp.json::<N8V1RunSnapshot>()
+            .await
+            .map_err(|e| format!("n8 v1 cancel_run parse error: {e}"))
+    }
+
+    pub async fn list_instances(&self) -> Result<Vec<N8V1Instance>, String> {
+        let resp = self
+            .req(reqwest::Method::GET, "/v1/instances")
+            .send()
+            .await
+            .map_err(|e| format!("n8 v1 list_instances failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("n8 v1 list_instances HTTP {}", resp.status().as_u16()));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("n8 v1 list_instances parse error: {e}"))?;
+        let arr = body["instances"].as_array().or_else(|| body.as_array()).cloned().unwrap_or_default();
+        Ok(arr
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<N8V1Instance>(v).ok())
+            .collect())
+    }
+
+    pub async fn instance_events(&self, instance_id: &str, after: u64, limit: usize) -> Result<N8V1EventPage, String> {
+        let path = format!(
+            "/v1/instances/{}/events?after={}&limit={}",
+            urlencoding::encode(instance_id),
+            after,
+            limit.clamp(1, 500)
+        );
+        let resp = self
+            .req(reqwest::Method::GET, &path)
+            .send()
+            .await
+            .map_err(|e| format!("n8 v1 instance_events failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("n8 v1 instance_events HTTP {}", resp.status().as_u16()));
+        }
+        resp.json::<N8V1EventPage>()
+            .await
+            .map_err(|e| format!("n8 v1 instance_events parse error: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,5 +821,151 @@ ubuntu
         assert!(names.contains(&"Gemini CLI"), "expected Gemini CLI in {names:?}");
         assert!(!names.contains(&"Aider"), "unexpected Aider in {names:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn n8_gateway_v1_contract_roundtrip_idempotency_cancel_and_gap() {
+        use axum::{extract::Query, routing::{get, post}, Router};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let runs: Arc<Mutex<HashMap<String, (String, N8V1RunSnapshot)>>> = Arc::new(Mutex::new(HashMap::new()));
+        let r_submit = runs.clone();
+        let r_get = runs.clone();
+        let r_cancel = runs.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/capabilities",
+                get(|| async {
+                    Json(json!({
+                        "contract_version": "1",
+                        "host_id": "host-test",
+                        "providers": ["antigravity", "claude"],
+                        "isolated_runs": true,
+                        "durable_results": true,
+                        "scoped_events": true,
+                        "cancel_confirmed": true,
+                        "identity_reader": false
+                    }))
+                }),
+            )
+            .route(
+                "/v1/runs",
+                post(move |Json(req): Json<N8V1RunSubmit>| {
+                    let store = r_submit.clone();
+                    async move {
+                        let mut g = store.lock().unwrap();
+                        if let Some((prompt, snap)) = g.get(&req.run_id) {
+                            if prompt != &req.prompt {
+                                return (StatusCode::CONFLICT, Json(json!({"error": "digest mismatch"})));
+                            }
+                            return (StatusCode::ACCEPTED, Json(serde_json::to_value(snap).unwrap()));
+                        }
+                        let snap = N8V1RunSnapshot {
+                            run_id: req.run_id.clone(),
+                            state: "running".into(),
+                            instance_id: Some("inst-1".into()),
+                            agent_id: Some("n8-test".into()),
+                            last_seq: 1,
+                            exit_code: None,
+                            result: None,
+                        };
+                        g.insert(req.run_id.clone(), (req.prompt.clone(), snap.clone()));
+                        (StatusCode::ACCEPTED, Json(serde_json::to_value(snap).unwrap()))
+                    }
+                }),
+            )
+            .route(
+                "/v1/runs/{id}",
+                get(move |Path(id): Path<String>| {
+                    let store = r_get.clone();
+                    async move {
+                        let g = store.lock().unwrap();
+                        match g.get(&id) {
+                            Some((_, s)) => (StatusCode::OK, Json(serde_json::to_value(s).unwrap())),
+                            None => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/runs/{id}/cancel",
+                post(move |Path(id): Path<String>| {
+                    let store = r_cancel.clone();
+                    async move {
+                        let mut g = store.lock().unwrap();
+                        if let Some((_, s)) = g.get_mut(&id) {
+                            s.state = "cancelled".into();
+                            (StatusCode::OK, Json(serde_json::to_value(s.clone()).unwrap()))
+                        } else {
+                            (StatusCode::NOT_FOUND, Json(json!({"error": "not found"})))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/instances",
+                get(|| async {
+                    Json(json!({"instances": [{"instance_id": "inst-1", "provider": "antigravity", "workspace": "/ws", "state": "running"}]}))
+                }),
+            )
+            .route(
+                "/v1/instances/{id}/events",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let after: u64 = q.get("after").and_then(|s| s.parse().ok()).unwrap_or(0);
+                    Json(json!({
+                        "events": [{"seq": 10, "kind": "tool_end"}],
+                        "next_after": 10,
+                        "high_water": 10,
+                        "gap": after == 0,
+                        "has_more": false
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let gw = N8GatewayV1Client::new(format!("http://{addr}"), Some("tok".into()));
+
+        let caps = gw.capabilities().await.unwrap();
+        assert_eq!(caps.contract_version, "1");
+        assert!(caps.isolated_runs && caps.cancel_confirmed && !caps.identity_reader);
+
+        let sub = N8V1RunSubmit {
+            run_id: "run-abc".into(),
+            workspace: "/ws".into(),
+            provider: "antigravity".into(),
+            model: Some("gemini-helium-low".into()),
+            prompt: "check status".into(),
+            danger: false,
+        };
+        let (st1, s1) = gw.submit_run(&sub).await.unwrap();
+        assert_eq!(st1, StatusCode::ACCEPTED);
+        assert_eq!(s1.state, "running");
+
+        // Idempotent replay succeeds with same run
+        let (st2, s2) = gw.submit_run(&sub).await.unwrap();
+        assert_eq!(st2, StatusCode::ACCEPTED);
+        assert_eq!(s2.run_id, "run-abc");
+
+        // Conflicting body on same run_id returns 409 error
+        let mut conflict = sub.clone();
+        conflict.prompt = "different prompt".into();
+        let err = gw.submit_run(&conflict).await.unwrap_err();
+        assert!(err.contains("409"), "expected 409 conflict, got: {err}");
+
+        // Confirmed cancellation + instance discovery + cursor gap page
+        let cancelled = gw.cancel_run("run-abc").await.unwrap();
+        assert_eq!(cancelled.state, "cancelled");
+        let fetched = gw.get_run("run-abc").await.unwrap();
+        assert_eq!(fetched.state, "cancelled");
+
+        let insts = gw.list_instances().await.unwrap();
+        assert_eq!(insts.len(), 1);
+        let page = gw.instance_events("inst-1", 0, 50).await.unwrap();
+        assert!(page.gap);
+        assert_eq!(page.next_after, 10);
     }
 }

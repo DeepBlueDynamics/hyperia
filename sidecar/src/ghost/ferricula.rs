@@ -1,55 +1,280 @@
-//! Ferricula memory backend — pure HTTP client.
+//! Ferricula / Steve host-brokered HTTP client.
 //!
-//! Hyperia talks to Ferricula over HTTP. Run Ferricula locally in Docker
-//! (`docker compose up ferricula`) or point at a remote URL.
-//!
-//! Config in the shared Hyperia config under config.ferricula:
-//!   { "url": "http://localhost:8765" }
-//! Or set the FERRICULA_URL env var. Defaults to http://localhost:8765.
-//!
-//! If Ferricula is unreachable, all calls degrade gracefully (recall returns
-//! empty, remember is best-effort). The sidecar never blocks waiting for it.
+//! Security & design posture:
+//! - Host-only operator bearer token loaded from `FERRICULA_TOKEN`,
+//!   `FERRICULA_OPERATOR_TOKEN`, `config.ferricula.token_path`, or
+//!   `~/.config/ferricula/operator_token`. Never echoed to prompts, widgets, or containers.
+//! - Zero `nuts.services` references.
+//! - Explicit mode gating (`off` | `talk_only` | `read_only` | `read_write`),
+//!   defaulting to `off` so Hyperia never blocks or pollutes Steve unexpectedly.
+//! - Never sends dummy 768-dim zero vectors (lets Ferricula/Shivvr embed server-side).
+//! - Live config reload on every call so changes in `/services` take effect immediately.
 
-/// Memory backend that the Ghost agent uses. Pure HTTP client to Ferricula.
-pub struct FerriculaBackend {
-    url: String,
-    client: reqwest::Client,
+use std::path::PathBuf;
+
+/// Access mode for Ferricula / Steve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FerriculaMode {
+    Off,
+    TalkOnly,
+    ReadOnly,
+    ReadWrite,
+}
+
+impl FerriculaMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "talk_only" | "talk" => Self::TalkOnly,
+            "read_only" | "readonly" | "read" => Self::ReadOnly,
+            "read_write" | "readwrite" | "rw" | "on" => Self::ReadWrite,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::TalkOnly => "talk_only",
+            Self::ReadOnly => "read_only",
+            Self::ReadWrite => "read_write",
+        }
+    }
+
+    pub fn allows_talk(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn allows_read(&self) -> bool {
+        matches!(self, Self::ReadOnly | Self::ReadWrite)
+    }
+
+    pub fn allows_write(&self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct FerriculaConfig {
     pub url: String,
+    pub mode: FerriculaMode,
+    pub token: Option<String>,
+}
+
+/// Resolve the host-side operator bearer token for Ferricula / Steve.
+/// Never exposed to prompts, widgets, or container envs.
+pub fn resolve_operator_token(cfg: &serde_json::Value) -> Option<String> {
+    for env_key in ["FERRICULA_OPERATOR_TOKEN", "FERRICULA_TOKEN"] {
+        if let Ok(v) = std::env::var(env_key) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+
+    let explicit_path = cfg["config"]["ferricula"]["token_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(p) = explicit_path {
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            let t = raw.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from);
+    if let Some(h) = home {
+        let default_path = h.join(".config").join("ferricula").join("operator_token");
+        if let Ok(raw) = std::fs::read_to_string(&default_path) {
+            let t = raw.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Load live Ferricula / Steve configuration from env + shared Hyperia config.
+pub fn load_ferricula_config() -> FerriculaConfig {
+    let json = super::api::read_shared_config();
+    let fc = &json["config"]["ferricula"];
+    let steve = &fc["targets"]["steve"];
+
+    let url = std::env::var("FERRICULA_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            steve["url"]
+                .as_str()
+                .or_else(|| fc["url"].as_str())
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+
+    let mode = if let Ok(m) = std::env::var("FERRICULA_MODE") {
+        FerriculaMode::parse(&m)
+    } else if std::env::var("HYPERIA_FERRICULA").map(|v| v == "1").unwrap_or(false) {
+        FerriculaMode::ReadWrite
+    } else {
+        let raw_mode = steve["mode"]
+            .as_str()
+            .or_else(|| fc["mode"].as_str())
+            .unwrap_or("off");
+        FerriculaMode::parse(raw_mode)
+    };
+
+    let token = resolve_operator_token(&json);
+    FerriculaConfig { url, mode, token }
+}
+
+/// Host-brokered HTTP client to Ferricula / Steve.
+pub struct FerriculaBackend {
+    /// Optional explicit override (used by unit tests); when `None`, reads live config.
+    override_cfg: Option<FerriculaConfig>,
+    client: reqwest::Client,
 }
 
 impl FerriculaBackend {
     pub fn new(config: &FerriculaConfig) -> Self {
+        let override_cfg = if config.url.is_empty() && config.mode == FerriculaMode::Off && config.token.is_none() {
+            None
+        } else {
+            Some(config.clone())
+        };
         Self {
-            url: config.url.clone(),
+            override_cfg,
             client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
+                .connect_timeout(std::time::Duration::from_secs(2))
+                .timeout(std::time::Duration::from_secs(12))
                 .build()
                 .unwrap_or_default(),
         }
     }
 
-    /// Recall memories relevant to a query. Filters out ghost-history rows
-    /// (those are for chat transcript restoration, not semantic recall).
-    pub async fn recall(&self, query: &str) -> String {
-        let body = serde_json::json!({ "query": query });
-        let resp = match self
-            .client
-            .post(format!("{}/recall", self.url))
+    pub fn effective_config(&self) -> FerriculaConfig {
+        self.override_cfg.clone().unwrap_or_else(load_ferricula_config)
+    }
+
+    fn authed(&self, req: reqwest::RequestBuilder, cfg: &FerriculaConfig) -> reqwest::RequestBuilder {
+        if let Some(ref tok) = cfg.token {
+            req.bearer_auth(tok)
+        } else {
+            req
+        }
+    }
+
+    /// Send a conversational peer message to Steve (`POST {url}/talk`).
+    pub async fn talk(&self, message: &str, sender: &str) -> serde_json::Value {
+        let cfg = self.effective_config();
+        if !cfg.mode.allows_talk() || cfg.url.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "backend": "ferricula:off",
+                "mode": cfg.mode.as_str(),
+                "error": "Ferricula / Steve is off or unconfigured (configure in /services).",
+            });
+        }
+        let body = serde_json::json!({
+            "message": message,
+            "sender": sender,
+            "source": "hyperia-broker",
+        });
+        match self
+            .authed(self.client.post(format!("{}/talk", cfg.url)), &cfg)
             .json(&body)
             .send()
             .await
         {
-            Ok(r) => r,
-            Err(_) => return String::new(),
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "text": text }));
+                serde_json::json!({
+                    "ok": (200..300).contains(&status),
+                    "status": status,
+                    "backend": "ferricula:steve",
+                    "mode": cfg.mode.as_str(),
+                    "response": parsed,
+                })
+            }
+            Err(e) => serde_json::json!({
+                "ok": false,
+                "backend": "ferricula:steve",
+                "mode": cfg.mode.as_str(),
+                "error": format!("Steve unreachable: {e}"),
+            }),
+        }
+    }
+
+    /// Probe live status from Steve (`GET {url}/status`).
+    pub async fn live_status(&self) -> serde_json::Value {
+        let cfg = self.effective_config();
+        if cfg.url.is_empty() || !cfg.mode.allows_talk() {
+            return serde_json::json!({
+                "ok": false,
+                "backend": "ferricula:off",
+                "mode": cfg.mode.as_str(),
+                "has_token": cfg.token.is_some(),
+                "url": cfg.url,
+            });
+        }
+        match self
+            .authed(self.client.get(format!("{}/status", cfg.url)), &cfg)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "raw": text }));
+                serde_json::json!({
+                    "ok": (200..300).contains(&status),
+                    "http_status": status,
+                    "backend": "ferricula:steve",
+                    "mode": cfg.mode.as_str(),
+                    "has_token": cfg.token.is_some(),
+                    "url": cfg.url,
+                    "status": parsed,
+                })
+            }
+            Err(e) => serde_json::json!({
+                "ok": false,
+                "backend": "ferricula:steve",
+                "mode": cfg.mode.as_str(),
+                "has_token": cfg.token.is_some(),
+                "url": cfg.url,
+                "error": format!("unreachable: {e}"),
+            }),
+        }
+    }
+
+    /// Recall memories relevant to a query (requires `read_only` or `read_write`).
+    pub async fn recall(&self, query: &str) -> String {
+        let cfg = self.effective_config();
+        if !cfg.mode.allows_read() || cfg.url.is_empty() {
+            return String::new();
+        }
+        let body = serde_json::json!({ "query": query });
+        let resp = match self
+            .authed(self.client.post(format!("{}/recall", cfg.url)), &cfg)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            _ => return String::new(),
         };
-        let text = match resp.text().await {
-            Ok(t) => t,
-            Err(_) => return String::new(),
-        };
+        let text = resp.text().await.unwrap_or_default();
         let json: serde_json::Value = match serde_json::from_str(&text) {
             Ok(j) => j,
             Err(_) => return String::new(),
@@ -60,15 +285,11 @@ impl FerriculaBackend {
         if results.is_empty() {
             return String::new();
         }
-        let formatted: Vec<String> = results
-            .iter()
-            .take(8)
-            .map(|t| format!("- {}", t))
-            .collect();
-        format!("\n## Recalled memories\n{}", formatted.join("\n"))
+        let formatted: Vec<String> = results.iter().take(8).map(|t| format!("- {t}")).collect();
+        format!("\n## Recalled memories (backend=ferricula:steve)\n{}", formatted.join("\n"))
     }
 
-    /// Store a memory with full control over metadata.
+    /// Store a deliberate memory (requires `read_write`; never sends zero-vectors).
     pub async fn remember_full(
         &self,
         text: &str,
@@ -77,20 +298,18 @@ impl FerriculaBackend {
         emotion: Option<(&str, Option<&str>)>,
         keystone: bool,
     ) {
-        let max_id = match self.remote_max_id().await {
-            Ok(id) => id,
-            Err(_) => return,
-        };
-
+        let cfg = self.effective_config();
+        if !cfg.mode.allows_write() || cfg.url.is_empty() {
+            return;
+        }
         let mut tags = serde_json::Map::new();
         tags.insert("text".into(), serde_json::Value::String(text.to_string()));
         tags.insert("channel".into(), serde_json::Value::String(channel.to_string()));
         tags.insert("source".into(), serde_json::Value::String("hyperia-ghost".into()));
 
         let mut body = serde_json::json!({
-            "id": max_id + 1,
+            "text": text,
             "tags": tags,
-            "vector": vec![0.0f32; 768],
             "importance": importance,
             "keystone": keystone,
         });
@@ -101,194 +320,179 @@ impl FerriculaBackend {
             });
         }
         let _ = self
-            .client
-            .post(format!("{}/remember", self.url))
+            .authed(self.client.post(format!("{}/remember", cfg.url)), &cfg)
             .json(&body)
             .send()
             .await;
     }
 
-    /// Simple remember — convenience wrapper.
     pub async fn remember(&self, text: &str, channel: &str) {
         self.remember_full(text, channel, 0.5, None, false).await;
     }
 
-    /// Store a chat turn for history restoration. Tags with role.
-    pub async fn remember_turn(&self, role: &str, content: &str) {
-        let text = crate::util::safe_prefix(content, 1000);
-        let max_id = match self.remote_max_id().await {
-            Ok(id) => id,
-            Err(_) => return,
-        };
-        let body = serde_json::json!({
-            "id": max_id + 1,
-            "tags": {
-                "text": text,
-                "role": role,
-                "channel": "ghost-history",
-                "source": "hyperia-ghost",
-            },
-            "vector": vec![0.0f32; 768],
-            "importance": 0.3,
-            "keystone": false,
-        });
-        let _ = self
-            .client
-            .post(format!("{}/remember", self.url))
-            .json(&body)
-            .send()
-            .await;
-    }
-
-    /// Trigger a dream cycle — memory consolidation on the ferricula server.
+    /// Trigger a dream consolidation cycle (requires `read_write`).
     pub async fn dream(&self) -> String {
-        let body = serde_json::json!({});
+        let cfg = self.effective_config();
+        if !cfg.mode.allows_write() || cfg.url.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "backend": "ferricula:steve",
+                "mode": cfg.mode.as_str(),
+                "error": "memory_dream requires Ferricula mode=read_write (set in /services)."
+            })
+            .to_string();
+        }
         match self
-            .client
-            .post(format!("{}/dream", self.url))
-            .json(&body)
+            .authed(self.client.post(format!("{}/dream", cfg.url)), &cfg)
             .send()
             .await
         {
-            Ok(resp) => match resp.text().await {
-                Ok(t) => t,
-                Err(e) => format!("Dream response read failed: {}", e),
-            },
-            Err(e) => format!("Dream request failed: {}", e),
+            Ok(resp) => resp.text().await.unwrap_or_default(),
+            Err(e) => format!("{{\"error\":\"dream request failed: {e}\"}}"),
         }
     }
 
-    /// Connect two memories with a semantic edge.
-    pub async fn connect(&self, id_a: u32, id_b: u32, label: &str) -> String {
+    /// Connect two memories with a named edge (requires `read_write`).
+    pub async fn connect(&self, from_id: u32, to_id: u32, label: &str) -> String {
+        let cfg = self.effective_config();
+        if !cfg.mode.allows_write() || cfg.url.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "error": "memory_connect requires Ferricula mode=read_write."
+            })
+            .to_string();
+        }
         let body = serde_json::json!({
-            "a": id_a,
-            "b": id_b,
+            "from": from_id,
+            "to": to_id,
             "label": label,
-            "weight": 1.0,
-            "kind": "semantic",
         });
         match self
-            .client
-            .post(format!("{}/connect", self.url))
+            .authed(self.client.post(format!("{}/connect", cfg.url)), &cfg)
             .json(&body)
             .send()
             .await
         {
-            Ok(resp) => match resp.text().await {
-                Ok(_) => format!("Connected {} <-> {} ({})", id_a, id_b, label),
-                Err(e) => format!("Connect response read failed: {}", e),
-            },
-            Err(e) => format!("Connect failed: {}", e),
+            Ok(resp) => resp.text().await.unwrap_or_default(),
+            Err(e) => format!("{{\"error\":\"connect request failed: {e}\"}}"),
         }
     }
 
-    /// Retrieve all text entries stored in a named channel via SQL.
-    /// Used by Maximus to load saved compression patterns at startup.
-    pub async fn list_channel(&self, channel: &str) -> Vec<String> {
-        // Escape single quotes in the channel name for SQL safety.
-        let safe = channel.replace('\'', "''");
-        let sql = format!(
-            "SELECT text FROM memories WHERE channel = '{}' LIMIT 500",
-            safe
-        );
-        let body = self.sql(&sql).await;
-        let json: serde_json::Value = match serde_json::from_str(&body) {
-            Ok(j) => j,
-            Err(_) => return Vec::new(),
-        };
-        let result = Self::parse_result(&json);
-        let rows = result
-            .as_array()
-            .or_else(|| result["rows"].as_array());
-        let mut out = Vec::new();
-        if let Some(rows) = rows {
-            for row in rows {
-                if let Some(t) = row["text"]
-                    .as_str()
-                    .or_else(|| row["tags"]["text"].as_str())
-                {
-                    if !t.is_empty() {
-                        out.push(t.to_string());
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// Run a raw SQL query against ferricula's memory store. Returns the raw
-    /// JSON response body. The agent uses this for ad-hoc analysis the
-    /// other endpoints can't express.
+    /// Run a read-only SQL query against Ferricula (requires `read_only` or `read_write`).
     pub async fn sql(&self, sql: &str) -> String {
+        let cfg = self.effective_config();
+        if !cfg.mode.allows_read() || cfg.url.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "error": "memory_sql requires Ferricula mode=read_only or read_write."
+            })
+            .to_string();
+        }
+        let upper = sql.trim().to_ascii_uppercase();
+        if !cfg.mode.allows_write()
+            && !(upper.starts_with("SELECT ") || upper.starts_with("WITH ") || upper.starts_with("EXPLAIN "))
+        {
+            return serde_json::json!({
+                "ok": false,
+                "error": "Only SELECT/WITH/EXPLAIN queries are allowed in Ferricula read_only mode."
+            })
+            .to_string();
+        }
         match self
-            .client
-            .post(format!("{}/query", self.url))
+            .authed(self.client.post(format!("{}/query", cfg.url)), &cfg)
             .body(sql.to_string())
             .send()
             .await
         {
             Ok(resp) => resp.text().await.unwrap_or_default(),
-            Err(e) => format!("{{\"error\":\"sql request failed: {}\"}}", e),
+            Err(e) => format!("{{\"error\":\"sql request failed: {e}\"}}"),
         }
     }
 
-    /// Inspect a memory row by id — returns the full row JSON.
+    /// Inspect a memory row by id (requires `read_only` or `read_write`).
     pub async fn inspect(&self, id: u32) -> String {
+        let cfg = self.effective_config();
+        if !cfg.mode.allows_read() || cfg.url.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "error": "memory_inspect requires Ferricula mode=read_only or read_write."
+            })
+            .to_string();
+        }
         match self
-            .client
-            .get(format!("{}/inspect/{}", self.url, id))
+            .authed(self.client.get(format!("{}/inspect/{}", cfg.url, id)), &cfg)
             .send()
             .await
         {
             Ok(resp) => resp.text().await.unwrap_or_default(),
-            Err(e) => format!("{{\"error\":\"inspect failed: {}\"}}", e),
+            Err(e) => format!("{{\"error\":\"inspect failed: {e}\"}}"),
         }
     }
 
-    /// Mark a memory as a keystone (resists decay).
+    /// Mark a memory as a keystone (requires `read_write`).
     pub async fn keystone(&self, id: u32) -> String {
+        let cfg = self.effective_config();
+        if !cfg.mode.allows_write() || cfg.url.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "error": "memory_keystone requires Ferricula mode=read_write."
+            })
+            .to_string();
+        }
         match self
-            .client
-            .post(format!("{}/keystone/{}", self.url, id))
+            .authed(self.client.post(format!("{}/keystone/{}", cfg.url, id)), &cfg)
             .send()
             .await
         {
             Ok(resp) => resp.text().await.unwrap_or_default(),
-            Err(e) => format!("{{\"error\":\"keystone failed: {}\"}}", e),
+            Err(e) => format!("{{\"error\":\"keystone failed: {e}\"}}"),
         }
     }
 
-    /// List graph neighbors of a memory (ids and edge labels).
+    /// List graph neighbors of a memory (requires `read_only` or `read_write`).
     pub async fn neighbors(&self, id: u32) -> String {
+        let cfg = self.effective_config();
+        if !cfg.mode.allows_read() || cfg.url.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "error": "memory_neighbors requires Ferricula mode=read_only or read_write."
+            })
+            .to_string();
+        }
         match self
-            .client
-            .get(format!("{}/neighbors/{}", self.url, id))
+            .authed(self.client.get(format!("{}/neighbors/{}", cfg.url, id)), &cfg)
             .send()
             .await
         {
             Ok(resp) => resp.text().await.unwrap_or_default(),
-            Err(e) => format!("{{\"error\":\"neighbors failed: {}\"}}", e),
+            Err(e) => format!("{{\"error\":\"neighbors failed: {e}\"}}"),
         }
     }
 
     /// Embody — combined snapshot of identity, status, and latest dream.
-    /// Composed client-side from three GET calls.
     pub async fn embody(&self) -> String {
+        let cfg = self.effective_config();
+        if !cfg.mode.allows_talk() || cfg.url.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "backend": "ferricula:off",
+                "mode": cfg.mode.as_str(),
+                "error": "Ferricula / Steve is off or unconfigured."
+            })
+            .to_string();
+        }
         let identity = self
-            .client
-            .get(format!("{}/identity", self.url))
+            .authed(self.client.get(format!("{}/identity", cfg.url)), &cfg)
             .send()
             .await
             .ok();
         let status = self
-            .client
-            .get(format!("{}/status", self.url))
+            .authed(self.client.get(format!("{}/status", cfg.url)), &cfg)
             .send()
             .await
             .ok();
         let dream = self
-            .client
-            .get(format!("{}/dream/latest", self.url))
+            .authed(self.client.get(format!("{}/dream/latest", cfg.url)), &cfg)
             .send()
             .await
             .ok();
@@ -313,6 +517,8 @@ impl FerriculaBackend {
         };
 
         serde_json::json!({
+            "backend": "ferricula:steve",
+            "mode": cfg.mode.as_str(),
             "identity": parse(&identity_body),
             "status": parse(&status_body),
             "latest_dream": parse(&dream_body),
@@ -320,80 +526,34 @@ impl FerriculaBackend {
         .to_string()
     }
 
-    /// Retrieve recent ghost chat history for UI restoration.
-    pub async fn history(&self, limit: usize) -> Vec<(String, String)> {
-        let mut turns = Vec::new();
-        let max_id = match self.remote_max_id().await {
-            Ok(id) => id,
-            Err(_) => return turns,
-        };
-        let start = if max_id > 200 { max_id - 200 } else { 1 };
-        for id in (start..=max_id).rev() {
-            if turns.len() >= limit {
-                break;
-            }
-            if let Ok(resp) = self.client.get(format!("{}/get/{}", self.url, id)).send().await {
-                if let Ok(text) = resp.text().await {
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                        let result = Self::parse_result(&json);
-                        if result["tags"]["channel"].as_str() == Some("ghost-history") {
-                            let role = result["tags"]["role"].as_str().unwrap_or("").to_string();
-                            let content = result["tags"]["text"].as_str().unwrap_or("").to_string();
-                            if !role.is_empty() && !content.is_empty() {
-                                turns.push((role, content));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        turns.reverse();
-        turns
+    /// Legacy chat history endpoint — returns empty now that Ghost sessions live in SQLite `store.rs`.
+    pub async fn history(&self, _limit: usize) -> Vec<(String, String)> {
+        Vec::new()
     }
 
-    /// Get the identity state. Returns a stub synchronously; callers that want
-    /// real identity should hit GET {url}/identity directly.
-    pub fn identity_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "status": "identity served by ferricula at /identity",
-            "url": self.url,
-        })
-    }
-
-    /// Get config info — just the URL and reachability hint.
     pub fn config_json(&self) -> serde_json::Value {
+        let cfg = self.effective_config();
         serde_json::json!({
-            "url": self.url,
-            "transport": "http",
+            "url": cfg.url,
+            "base_url": cfg.url,
+            "mode": cfg.mode.as_str(),
+            "has_token": cfg.token.is_some(),
+            "transport": "http-bearer",
+            "target": "steve",
         })
-    }
-
-    async fn remote_max_id(&self) -> Result<u32, ()> {
-        match self.client.get(format!("{}/maxid", self.url)).send().await {
-            Ok(resp) => {
-                let body = resp.text().await.map_err(|_| ())?;
-                let json: serde_json::Value = serde_json::from_str(&body).map_err(|_| ())?;
-                let result = Self::parse_result(&json);
-                result
-                    .as_u64()
-                    .map(|n| n as u32)
-                    .or_else(|| result["max_id"].as_u64().map(|n| n as u32))
-                    .ok_or(())
-            }
-            Err(_) => Err(()),
-        }
     }
 
     fn parse_result(json: &serde_json::Value) -> serde_json::Value {
         let result = &json["result"];
         if let Some(s) = result.as_str() {
-            serde_json::from_str(s).unwrap_or_default()
-        } else {
+            serde_json::from_str(s).unwrap_or_else(|_| json.clone())
+        } else if !result.is_null() {
             result.clone()
+        } else {
+            json.clone()
         }
     }
 
-    /// Extract recall texts from the API response, filtering ghost-history rows.
     fn extract_recall_texts_filtered(json: &serde_json::Value, results: &mut Vec<String>) {
         let result = Self::parse_result(json);
         let rows = result
@@ -419,41 +579,59 @@ impl FerriculaBackend {
     }
 }
 
-/// Load ferricula config. Resolution order:
-///   1. FERRICULA_URL env var
-///   2. shared Hyperia config → config.ferricula.url
-///   3. Default http://localhost:8765
-pub fn load_ferricula_config() -> FerriculaConfig {
-    // DISABLED for now (user call, 2026-07-02): ferricula recall/remember adds
-    // latency/timeouts while the service is down and small-model work is the
-    // focus. Empty url = backend no-ops. Re-enable by removing this early
-    // return (env/config plumbing below is intact).
-    if std::env::var("HYPERIA_FERRICULA").map(|v| v == "1").unwrap_or(false) == false {
-        return FerriculaConfig { url: String::new() };
-    }
-    if let Ok(url) = std::env::var("FERRICULA_URL") {
-        let url = url.trim().trim_end_matches('/').to_string();
-        if !url.is_empty() {
-            return FerriculaConfig { url };
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::HeaderMap, routing::{get, post}, Json, Router};
 
-    if let Some(cfg_path) = crate::util::shared_config_path() {
-        if let Ok(content) = std::fs::read_to_string(&cfg_path) {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                let fc = &json["config"]["ferricula"];
-                return FerriculaConfig {
-                    url: fc["url"]
-                        .as_str()
-                        .unwrap_or("http://localhost:8765")
-                        .trim_end_matches('/')
-                        .to_string(),
-                };
-            }
-        }
-    }
+    #[tokio::test]
+    async fn steve_broker_attaches_bearer_token_and_enforces_mode() {
+        let app = Router::new()
+            .route(
+                "/talk",
+                post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    assert_eq!(auth, "Bearer test-op-token");
+                    Json(serde_json::json!({"reply": format!("Steve heard: {}", body["message"].as_str().unwrap_or(""))}))
+                }),
+            )
+            .route(
+                "/status",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    assert_eq!(auth, "Bearer test-op-token");
+                    Json(serde_json::json!({"phase": "awake", "memories": 42}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://{addr}");
 
-    FerriculaConfig {
-        url: "http://localhost:8765".into(),
+        // Off mode blocks talk and never connects
+        let off = FerriculaBackend::new(&FerriculaConfig {
+            url: url.clone(),
+            mode: FerriculaMode::Off,
+            token: Some("test-op-token".into()),
+        });
+        assert_eq!(off.talk("hi", "ghost").await["ok"], false);
+
+        // TalkOnly mode sends Bearer header on /talk & /status, blocks mutating writes
+        let talk = FerriculaBackend::new(&FerriculaConfig {
+            url: url.clone(),
+            mode: FerriculaMode::TalkOnly,
+            token: Some("test-op-token".into()),
+        });
+        let res = talk.talk("hello steve", "ghost").await;
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["backend"], "ferricula:steve");
+        assert_eq!(res["response"]["reply"], "Steve heard: hello steve");
+
+        let st = talk.live_status().await;
+        assert_eq!(st["ok"], true);
+        assert_eq!(st["status"]["phase"], "awake");
+
+        let dream = talk.dream().await;
+        assert!(dream.contains("read_write"), "dream must be blocked in talk_only mode: {dream}");
     }
 }

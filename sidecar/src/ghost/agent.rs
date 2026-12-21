@@ -1048,19 +1048,25 @@ After cleanup, reply to the human and end the turn."
                     // For show_* tools, surface the widget to the renderer
                     // *before* dispatching (because dispatch blocks until the
                     // user submits via POST /api/ghost/ui-response). The
-                    // widget id comes from input.id (the agent sets it).
-                    if let Some(kind) = tool.name.strip_prefix("show_") {
-                        let widget_id = input["id"].as_str().unwrap_or("").to_string();
-                        if !widget_id.is_empty() {
-                            let _ = tx
-                                .send(GhostEvent::ShowWidget {
-                                    id: widget_id,
-                                    kind: kind.to_string(),
-                                    input: input.clone(),
-                                })
-                                .await;
+                    // For show_* tools, allocate a server-generated request ID and register
+                    // the oneshot waiter BEFORE emitting GhostEvent::ShowWidget (H07).
+                    let pre_registered_ui = if let Some(kind) = tool.name.strip_prefix("show_") {
+                        let (server_id, rx) = registry.register_ui_waiter().await;
+                        let mut patched_input = input.clone();
+                        if let Some(obj) = patched_input.as_object_mut() {
+                            obj.insert("id".into(), serde_json::json!(server_id));
                         }
-                    }
+                        let _ = tx
+                            .send(GhostEvent::ShowWidget {
+                                id: server_id.clone(),
+                                kind: kind.to_string(),
+                                input: patched_input,
+                            })
+                            .await;
+                        Some((server_id, rx))
+                    } else {
+                        None
+                    };
 
                     // Runaway-pane guard: a small model on a fuzzy task can open
                     // panes/tabs forever — each open is a fresh side effect, so
@@ -1084,6 +1090,17 @@ After cleanup, reply to the human and end the turn."
                              the user what they want.]",
                             tool.name, view_open_count
                         )
+                    } else if let Some((server_id, rx)) = pre_registered_ui {
+                        match rx.await {
+                            Ok(super::registry::UiResponse::Value(v)) => serde_json::json!({
+                                "ui_response": { "id": server_id, "value": v }
+                            })
+                            .to_string(),
+                            _ => serde_json::json!({
+                                "ui_response": { "id": server_id, "dismissed": true }
+                            })
+                            .to_string(),
+                        }
                     } else if door_state.enabled() && tool.name == "tool_search" {
                         registry.handle_tool_search(&input, Some(&door_state))
                     } else {
@@ -1098,7 +1115,6 @@ After cleanup, reply to the human and end the turn."
                         None => raw_output,
                     };
                 }
-
                 // Any executed tool touches its door → moves it to MRU so it
                 // survives the next cap eviction longest (no-op for core tools
                 // and closed doors).
@@ -1297,12 +1313,8 @@ After cleanup, reply to the human and end the turn."
             let note = "Finished the last tool step without a final reply — send \"continue\" to keep going.";
             let _ = tx.send(GhostEvent::TextDelta { text: note.to_string() }).await;
         }
-        // Remember the exchange in Ferricula — both as semantic memory and as chat history
-        let summary = format!("User: {}\nAssistant: {}", user_message, crate::util::safe_prefix(&full_text, 500));
-        ferricula.remember(&summary, "ghost").await;
-        ferricula.remember_turn("user", user_message).await;
-        ferricula.remember_turn("assistant", &full_text).await;
-
+        // Session history lives in durable SQLite `store.rs` — never spam
+        // Ferricula/Steve with raw `ghost-history` turns or zero-vectors.
         let final_stop_reason = if stop_reason.is_empty() {
             if stop_requested.load(Ordering::Relaxed) {
                 "stop_requested".into()
