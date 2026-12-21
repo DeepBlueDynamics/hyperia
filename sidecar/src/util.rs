@@ -255,10 +255,10 @@ pub fn redact_secrets(text: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         // Handle "Bearer <token>" case-insensitively.
+        // Handle "Bearer <token>" case-insensitively on raw bytes so multi-byte
+        // UTF-8 chars (like '…' or emoji) at i+7 can never trigger a slice panic.
         if bytes.len().saturating_sub(i) >= 7
-            && text[i..].len() >= 7
-            && text.is_char_boundary(i)
-            && text[i..i + 7].eq_ignore_ascii_case("bearer ")
+            && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ")
         {
             out.push_str(&text[i..i + 7]);
             i += 7;
@@ -385,5 +385,11 @@ mod tests {
         assert!(!clean.contains("abcdef1234567890"));
         assert!(!clean.contains("deadbeef01234567"));
         assert!(clean.contains("ok=sk-short"));
+        assert!(clean.contains("ok=sk-short"));
+
+        // Regression: multi-byte UTF-8 ('…', '—', emoji) at i+7 must never panic.
+        let status = "Loading glm-5.3-flash:cloud into Ollama… 🧠 ⚙ — Bearer tok_1234567890…";
+        let clean_status = redact_secrets(status);
+        assert!(clean_status.starts_with("Loading glm-5.3-flash:cloud into Ollama… 🧠 ⚙ — Bearer [REDACTED]…"), "got: {clean_status}");
     }
 }
