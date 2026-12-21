@@ -341,10 +341,11 @@ export class PickerTuiHost {
       /* rpc not ready yet */
     }
 
-    // Hide hardware cursor and enable bracketed paste, but keep VT mouse
-    // reporting OFF so native xterm.js drag-to-select & copy always work.
-    // Clicks, hover pointer, and wheel scroll are handled directly via DOM.
-    this.term.write('\x1b[?25l\x1b[?2004h\x1b[0m\x1b[2J\x1b[H');
+    // Enter alternate screen buffer (matching cli/tui/ghost.mjs) + disable
+    // auto-wrap so maximize/restore resizes never reflow old TUI frames into
+    // scrollback or duplicate the bottom prompt bar. Keep VT mouse reporting
+    // OFF so native xterm.js drag-to-select & copy always work.
+    this.term.write('\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[0m\x1b[2J\x1b[H');
     const el = this.term.element;
     if (el) {
       this.boundEl = el;
@@ -784,6 +785,7 @@ export class PickerTuiHost {
   handleResize() {
     if (this.disposed) return;
     this.renderer.reset();
+    this.term.write('\x1b[0m\x1b[2J\x1b[H');
     this.dirty = true;
     this.paint();
   }
@@ -828,7 +830,7 @@ export class PickerTuiHost {
     this.vtDecoder.reset();
     this.app.detach();
     try {
-      this.term.write('\x1b[?2004l\x1b[?25h\x1b[0m\x1b[2J\x1b[H');
+      this.term.write('\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?7h\x1b[?1049l\x1b[2J\x1b[H');
     } catch {
       /* terminal already disposed */
     }

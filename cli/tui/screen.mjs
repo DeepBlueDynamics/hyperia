@@ -1206,7 +1206,7 @@ export function createRenderer() {
 		render(s, cols, rows, t = 0) {
 			const {grid} = frame(s, cols, rows, t)
 			const full = previous.length !== grid.length || previous[0]?.length !== grid[0]?.length
-			let out = full ? '\x1b[0m\x1b[2J' : ''
+			let out = full ? '\x1b[0m\x1b[2J\x1b[H' : ''
 			for (let j = 0; j < grid.length; j++) {
 				const row = grid[j], old = previous[j]
 				let fg, bg, em, x = 0
