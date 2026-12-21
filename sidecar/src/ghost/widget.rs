@@ -232,9 +232,11 @@ if(isOpaque&&typeof window.fetch==='function'){{
 }
 fn normalize_surface(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "pane" | "tab" | "split" => "pane".into(),
         "sticky" | "float" | "floating" => "sticky".into(),
-        _ => "inline".into(),
+        "split" => "split".into(),
+        // HTML/Web apps never stack above the Hyperia chat pane; legacy
+        // "inline" requests promote cleanly to a dedicated WebPane tab.
+        _ => "pane".into(),
     }
 }
 
@@ -250,7 +252,7 @@ impl WidgetStore {
         }
     }
 
-    /// Mount a new widget with default options (`surface = "inline"`, `agent_readable = false`).
+    /// Mount a new widget with default options (`surface = "pane"`, `agent_readable = false`).
     pub fn mount(
         &self,
         name: String,
@@ -259,7 +261,7 @@ impl WidgetStore {
         exposes: Vec<String>,
         permits: Vec<String>,
     ) -> MountId {
-        self.mount_with_options(name, srcdoc, data, exposes, permits, "inline", false)
+        self.mount_with_options(name, srcdoc, data, exposes, permits, "pane", false)
     }
 
     /// Mount a new widget with explicit presentation surface and eyes-off opt-in flag.
@@ -664,5 +666,17 @@ mod tests {
         );
         s.set_state(&readable, serde_json::json!({"line": 42})).unwrap();
         assert_eq!(s.get_state(&readable).unwrap(), serde_json::json!({"line": 42}));
+    }
+
+    #[test]
+    fn html_mounts_never_stack_inline_above_chat() {
+        assert_eq!(normalize_surface(""), "pane");
+        assert_eq!(normalize_surface("inline"), "pane");
+        assert_eq!(normalize_surface("pane"), "pane");
+        assert_eq!(normalize_surface("split"), "split");
+        assert_eq!(normalize_surface("sticky"), "sticky");
+        let s = WidgetStore::new();
+        let id = s.mount("clock".into(), "<p>12:00</p>", HashMap::new(), vec![], vec![]);
+        assert_eq!(s.meta(&id).unwrap().surface, "pane");
     }
 }

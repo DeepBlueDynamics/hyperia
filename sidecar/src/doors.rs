@@ -273,7 +273,7 @@ pub const DOORS: &[Door] = &[
     },
     Door {
         name: "ui",
-        description: "Inline widgets: inputs, buttons, pickers, forms & tool mounts",
+        description: "Native TUI inline/floating widgets, charts, forms & WebPane app mounts",
         ghost_tools: &[
             "show_input",
             "show_button",
@@ -283,6 +283,7 @@ pub const DOORS: &[Door] = &[
             "tool_mount_update",
             "tool_mount_read",
             "tui_chart",
+            "tui_widget",
         ],
         mcp_tools: &[],
     },
@@ -406,7 +407,7 @@ pub const DEFAULT_TOOL_CAP: usize = 20;
 /// Live-tool cap for cloud (token-billed) providers in `auto`/`on` mode. Doors
 /// still cut token billing there, so they stay on — just with more headroom
 /// than a small local model needs.
-pub const CLOUD_TOOL_CAP: usize = 24;
+pub const CLOUD_TOOL_CAP: usize = 32;
 
 fn env_cap_override() -> Option<usize> {
     std::env::var("HYPERIA_TOOL_CAP")
@@ -1082,5 +1083,23 @@ mod tests {
         // closed door absent
         assert!(!live.contains(&"sticky_note_list"));
         assert_eq!(live.len(), s.live_tool_count());
+    }
+
+    #[test]
+    fn cloud_cap_holds_two_common_doors_without_eviction() {
+        let mut s = DoorState::with_cap(Surface::Ghost, CLOUD_TOOL_CAP);
+        assert!(s.open_door("terminal").is_empty());
+        assert!(
+            s.open_door("web").is_empty(),
+            "terminal + web should coexist under CLOUD_TOOL_CAP ({CLOUD_TOOL_CAP})"
+        );
+        assert_eq!(s.open_doors(), &["terminal".to_string(), "web".to_string()]);
+
+        let mut s2 = DoorState::with_cap(Surface::Ghost, CLOUD_TOOL_CAP);
+        assert!(s2.open_door("terminal").is_empty());
+        assert!(
+            s2.open_door("ui").is_empty(),
+            "terminal + ui should coexist under CLOUD_TOOL_CAP ({CLOUD_TOOL_CAP})"
+        );
     }
 }

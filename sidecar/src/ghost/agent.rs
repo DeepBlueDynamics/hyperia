@@ -934,7 +934,35 @@ After cleanup, reply to the human and end the turn."
                             .as_u64()
                             .or_else(|| input["height"].as_str().and_then(|s| s.trim().parse().ok()))
                             .unwrap_or(320) as u32;
-                        let surface = input["surface"].as_str().unwrap_or("inline").to_string();
+                        let split_pane = input["split_pane"]
+                            .as_str()
+                            .or_else(|| input["pane"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let split_tab = input["split_tab"]
+                            .as_str()
+                            .or_else(|| input["tab"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let split_direction = input["direction"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("vertical")
+                            .to_string();
+                        let wants_split = split_pane.is_some()
+                            || split_tab.is_some()
+                            || input["surface"]
+                                .as_str()
+                                .map(|s| s.trim().eq_ignore_ascii_case("split"))
+                                .unwrap_or(false);
+                        let surface = if wants_split {
+                            "pane".to_string()
+                        } else {
+                            input["surface"].as_str().unwrap_or("pane").to_string()
+                        };
                         let agent_readable = parse_bool_loose(&input["agent_readable"])
                             .or_else(|| parse_bool_loose(&input["readable"]))
                             .unwrap_or(false);
@@ -957,6 +985,7 @@ After cleanup, reply to the human and end the turn."
                                 mount_id = %mount_id,
                                 name = %meta.name,
                                 surface = %meta.surface,
+                                wants_split = wants_split,
                                 agent_readable = meta.agent_readable,
                                 srcdoc_hash = %meta.srcdoc_hash,
                                 srcdoc_bytes = srcdoc_bytes,
@@ -966,6 +995,39 @@ After cleanup, reply to the human and end the turn."
                             );
                         }
 
+                        let split_outcome = if wants_split {
+                            let page_url = format!(
+                                "http://127.0.0.1:{}/api/ghost/widget/{}/page",
+                                registry.http_port(),
+                                mount_id
+                            );
+                            let mut split_req = serde_json::Map::new();
+                            split_req.insert("direction".into(), serde_json::Value::String(split_direction));
+                            split_req.insert("url".into(), serde_json::Value::String(page_url));
+                            if let Some(p) = split_pane {
+                                split_req.insert("pane".into(), serde_json::Value::String(p));
+                            }
+                            if let Some(t) = split_tab {
+                                split_req.insert("tab".into(), serde_json::Value::String(t));
+                            }
+                            if let Some(w) = input["window"].as_u64() {
+                                split_req.insert("window".into(), serde_json::Value::from(w));
+                            }
+                            Some(
+                                registry
+                                    .execute("terminal_split", &serde_json::Value::Object(split_req))
+                                    .await,
+                            )
+                        } else {
+                            None
+                        };
+
+                        let event_surface = if wants_split {
+                            "split".to_string()
+                        } else {
+                            store.meta(&mount_id).map(|m| m.surface).unwrap_or(surface)
+                        };
+
                         let _ = tx
                             .send(GhostEvent::ToolMount {
                                 id: mount_id.clone(),
@@ -974,17 +1036,26 @@ After cleanup, reply to the human and end the turn."
                                 exposes,
                                 permits,
                                 height,
-                                surface: store.meta(&mount_id).map(|m| m.surface).unwrap_or(surface),
+                                surface: event_surface,
                                 agent_readable,
                             })
                             .await;
 
-                        output = format!(
-                            "mounted widget {0} (non-blocking; page_url=/api/ghost/widget/{0}/page, agent_readable={1}). \
-                             Widget can call window.hyperiaWidget.getData(key) / sendAction(action, args) / reportState(state) / onUpdate(fn) \
-                             (or fetch /api/ghost/widget/{0}/data|action). Use tool_mount_update(id=\"{0}\", data={{...}}) to push live updates.",
-                            mount_id, agent_readable
-                        );
+                        output = if let Some(split_res) = split_outcome {
+                            format!(
+                                "mounted widget {0} in split pane (page_url=/api/ghost/widget/{0}/page, agent_readable={1}, split_result={2}). \
+                                 Widget can call window.hyperiaWidget.getData(key) / sendAction(action, args) / reportState(state) / onUpdate(fn) \
+                                 (or fetch /api/ghost/widget/{0}/data|action). Use tool_mount_update(id=\"{0}\", data={{...}}) to push live updates.",
+                                mount_id, agent_readable, split_res
+                            )
+                        } else {
+                            format!(
+                                "mounted widget {0} (non-blocking; page_url=/api/ghost/widget/{0}/page, agent_readable={1}). \
+                                 Widget can call window.hyperiaWidget.getData(key) / sendAction(action, args) / reportState(state) / onUpdate(fn) \
+                                 (or fetch /api/ghost/widget/{0}/data|action). Use tool_mount_update(id=\"{0}\", data={{...}}) to push live updates.",
+                                mount_id, agent_readable
+                            )
+                        };
                     }
                 } else if tool.name == "tool_mount_update" {
                     let mount_id = input["id"].as_str().unwrap_or("").trim().to_string();
@@ -1013,19 +1084,143 @@ After cleanup, reply to the human and end the turn."
                     let title = input["title"].as_str().unwrap_or("Chart").trim().to_string();
                     let kind = input["kind"].as_str().unwrap_or("sparkline").trim().to_ascii_lowercase();
                     let lines = render_tui_chart(&input);
-                    let _ = tx
-                        .send(GhostEvent::TuiBlock {
-                            title: title.clone(),
-                            kind: kind.clone(),
-                            lines: lines.clone(),
-                        })
-                        .await;
-                    output = format!(
-                        "rendered inline TUI {} '{}' ({} lines) in chat transcript.",
-                        kind,
-                        title,
-                        lines.len()
-                    );
+                    let pos = normalize_tui_position(input["position"].as_str());
+                    let wants_float = pos.is_some()
+                        || input["placement"]
+                            .as_str()
+                            .map(|s| s.trim().eq_ignore_ascii_case("float"))
+                            .unwrap_or(false);
+                    let custom_id = input["id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if wants_float || custom_id.is_some() {
+                        let wid = custom_id.unwrap_or_else(next_tui_widget_id);
+                        let placement = if wants_float { "float" } else { "inline" };
+                        let position = if wants_float {
+                            Some(pos.unwrap_or_else(|| "top-right".to_string()))
+                        } else {
+                            None
+                        };
+                        let _ = tx
+                            .send(GhostEvent::TuiWidget {
+                                id: wid.clone(),
+                                action: "upsert".into(),
+                                title: title.clone(),
+                                placement: placement.into(),
+                                position: position.clone(),
+                                lines: lines.clone(),
+                                width: input["width"].as_u64().map(|v| v as u32),
+                            })
+                            .await;
+                        output = if let Some(p) = position {
+                            format!(
+                                "rendered floating TUI {} '{}' (id={}, position={}, {} lines).",
+                                kind, title, wid, p, lines.len()
+                            )
+                        } else {
+                            format!(
+                                "rendered inline TUI {} '{}' (id={}, {} lines) in chat transcript.",
+                                kind, title, wid, lines.len()
+                            )
+                        };
+                    } else {
+                        let _ = tx
+                            .send(GhostEvent::TuiBlock {
+                                title: title.clone(),
+                                kind: kind.clone(),
+                                lines: lines.clone(),
+                            })
+                            .await;
+                        output = format!(
+                            "rendered inline TUI {} '{}' ({} lines) in chat transcript.",
+                            kind,
+                            title,
+                            lines.len()
+                        );
+                    }
+                } else if tool.name == "tui_widget" {
+                    let action = match input["action"]
+                        .as_str()
+                        .unwrap_or("upsert")
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "close" | "remove" | "dismiss" | "delete" => "close",
+                        _ => "upsert",
+                    };
+                    let wid = input["id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(next_tui_widget_id);
+                    if action == "close" {
+                        let _ = tx
+                            .send(GhostEvent::TuiWidget {
+                                id: wid.clone(),
+                                action: "close".into(),
+                                title: String::new(),
+                                placement: "float".into(),
+                                position: None,
+                                lines: Vec::new(),
+                                width: None,
+                            })
+                            .await;
+                        output = format!("closed TUI widget '{}'.", wid);
+                    } else {
+                        let title = input["title"]
+                            .as_str()
+                            .or_else(|| input["name"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Widget")
+                            .to_string();
+                        let lines = parse_tui_widget_lines(&input);
+                        let pos = normalize_tui_position(input["position"].as_str());
+                        let wants_float = pos.is_some()
+                            || input["placement"]
+                                .as_str()
+                                .map(|s| {
+                                    let t = s.trim().to_ascii_lowercase();
+                                    t == "float" || t == "floating" || t == "overlay"
+                                })
+                                .unwrap_or(false);
+                        let placement = if wants_float { "float" } else { "inline" };
+                        let position = if wants_float {
+                            Some(pos.unwrap_or_else(|| "top-right".to_string()))
+                        } else {
+                            None
+                        };
+                        let width = input["width"]
+                            .as_u64()
+                            .or_else(|| input["width"].as_str().and_then(|s| s.trim().parse().ok()))
+                            .map(|v| v as u32);
+                        let _ = tx
+                            .send(GhostEvent::TuiWidget {
+                                id: wid.clone(),
+                                action: "upsert".into(),
+                                title: title.clone(),
+                                placement: placement.into(),
+                                position: position.clone(),
+                                lines: lines.clone(),
+                                width,
+                            })
+                            .await;
+                        output = if let Some(p) = position {
+                            format!(
+                                "mounted floating TUI widget '{}' (id={}, position={}, {} lines). Re-call tui_widget(id=\"{}\", ...) to update in place or action=\"close\" to dismiss.",
+                                title, wid, p, lines.len(), wid
+                            )
+                        } else {
+                            format!(
+                                "mounted inline TUI app '{}' in chat transcript (id={}, {} lines). Re-call tui_widget(id=\"{}\", ...) to update in place.",
+                                title, wid, lines.len(), wid
+                            )
+                        };
+                    }
                 } else {
                     // Closed-door call guard (plan §4.3.3): the model called a
                     // real catalog tool that is behind a closed door (saw the
@@ -1875,4 +2070,80 @@ mod tui_chart_tests {
         let obj = parse_json_object_map(&serde_json::json!("{\"status\":{\"state\":\"live\"}}"));
         assert_eq!(obj["status"]["state"], serde_json::json!("live"));
     }
+
+    #[test]
+    fn tui_widget_position_normalization_and_lines_parsing() {
+        assert_eq!(normalize_tui_position(Some("top-left")).as_deref(), Some("top-left"));
+        assert_eq!(normalize_tui_position(Some("top center")).as_deref(), Some("top-middle"));
+        assert_eq!(normalize_tui_position(Some("top_right")).as_deref(), Some("top-right"));
+        assert_eq!(normalize_tui_position(Some("middle-right")).as_deref(), Some("right-middle"));
+        assert_eq!(normalize_tui_position(Some("right")).as_deref(), Some("right-middle"));
+        assert_eq!(normalize_tui_position(Some("bottom-right")).as_deref(), Some("bottom-right"));
+        assert_eq!(normalize_tui_position(Some("bottom")).as_deref(), Some("bottom-middle"));
+        assert_eq!(normalize_tui_position(Some("left-middle")).as_deref(), Some("left-middle"));
+        assert_eq!(normalize_tui_position(Some("unknown")), None);
+
+        let from_arr = parse_tui_widget_lines(&serde_json::json!({"lines": ["12:34 PM", "74°F Clear"]}));
+        assert_eq!(from_arr, vec!["12:34 PM", "74°F Clear"]);
+        let from_str = parse_tui_widget_lines(&serde_json::json!({"content": "Line A\nLine B"}));
+        assert_eq!(from_str, vec!["Line A", "Line B"]);
+    }
 }
+
+fn next_tui_widget_id() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("tui-{:x}", seq)
+}
+
+fn normalize_tui_position(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    if s.is_empty() {
+        return None;
+    }
+    let norm = match s.as_str() {
+        "top-left" | "left-top" | "tl" => "top-left",
+        "top-middle" | "top-center" | "middle-top" | "center-top" | "top" | "tm" | "tc" => "top-middle",
+        "top-right" | "right-top" | "tr" => "top-right",
+        "left-middle" | "middle-left" | "center-left" | "left-center" | "left" | "lm" | "ml" => "left-middle",
+        "right-middle" | "middle-right" | "center-right" | "right-center" | "right" | "rm" | "mr" => "right-middle",
+        "bottom-left" | "left-bottom" | "bl" => "bottom-left",
+        "bottom-middle" | "bottom-center" | "middle-bottom" | "center-bottom" | "bottom" | "bm" | "bc" => "bottom-middle",
+        "bottom-right" | "right-bottom" | "br" => "bottom-right",
+        _ => return None,
+    };
+    Some(norm.to_string())
+}
+
+fn parse_tui_widget_lines(input: &serde_json::Value) -> Vec<String> {
+    if let Some(arr) = input["lines"].as_array() {
+        let out: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string())))
+            .collect();
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if let Some(s) = input["lines"]
+        .as_str()
+        .or_else(|| input["content"].as_str())
+        .or_else(|| input["body"].as_str())
+        .or_else(|| input["text"].as_str())
+    {
+        let trimmed = s.trim();
+        if trimmed.starts_with('[') {
+            if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
+                if !arr.is_empty() {
+                    return arr;
+                }
+            }
+        }
+        let out: Vec<String> = s.lines().map(str::to_string).collect();
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    vec!["(empty)".to_string()]
+}
+

@@ -266,6 +266,8 @@ export function controller({
 				xml_tool_fallback: null
 			}
 		},
+		// Native TUI floating overlay widgets anchored above the prompt shelf
+		floatingWidgets: [],
 		...initialState
 	}
 	const resolveOrigin = () => (typeof sidecarOrigin === 'function' ? sidecarOrigin() : sidecarOrigin)
@@ -559,6 +561,78 @@ export function controller({
 		row.expanded = !row.expanded
 		onChange()
 	}
+	const FLOAT_POSITIONS = [
+		'top-left',
+		'top-middle',
+		'top-right',
+		'right-middle',
+		'bottom-right',
+		'bottom-middle',
+		'bottom-left',
+		'left-middle'
+	]
+	function normalizeFloatPosition(raw) {
+		const s = String(raw || '').trim().toLowerCase().replace(/[_\s]+/g, '-')
+		if (FLOAT_POSITIONS.includes(s)) return s
+		if (s === 'top-center' || s === 'center-top' || s === 'middle-top' || s === 'top') return 'top-middle'
+		if (s === 'bottom-center' || s === 'center-bottom' || s === 'middle-bottom' || s === 'bottom') return 'bottom-middle'
+		if (s === 'middle-right' || s === 'center-right' || s === 'right-center' || s === 'right') return 'right-middle'
+		if (s === 'middle-left' || s === 'center-left' || s === 'left-center' || s === 'left') return 'left-middle'
+		return 'top-right'
+	}
+	function applyTuiWidget(ev) {
+		const id = single(ev?.id || ('tui-' + (++entrySeq)))
+		const action = String(ev?.action || 'upsert').trim().toLowerCase()
+		if (action === 'close' || action === 'remove' || action === 'dismiss') {
+			closeTuiWidget(id, false)
+			return
+		}
+		const title = single(ev?.title || 'Widget')
+		const lines = Array.isArray(ev?.lines) && ev.lines.length
+			? ev.lines.map(l => String(l))
+			: ['(empty)']
+		const placement = String(ev?.placement || (ev?.position ? 'float' : 'inline')).trim().toLowerCase()
+		if (placement === 'float' || placement === 'floating' || placement === 'overlay') {
+			const position = normalizeFloatPosition(ev?.position)
+			const width = Number.isFinite(Number(ev?.width)) && Number(ev.width) > 0 ? Number(ev.width) : 0
+			if (!Array.isArray(state.floatingWidgets)) state.floatingWidgets = []
+			const idx = state.floatingWidgets.findIndex(w => w.id === id)
+			const item = {id, title, position, lines, width}
+			if (idx >= 0) state.floatingWidgets[idx] = item
+			else state.floatingWidgets.push(item)
+			return
+		}
+		// Inline TUI app inside the scrollable chat/prompt output — update in place if same id
+		const existing = state.history.find(m => m.kind === 'tui_app' && m.id === id)
+		if (existing) {
+			existing.text = title
+			existing.lines = lines
+		} else {
+			record('tui_app', title, {id, lines})
+		}
+	}
+	function closeTuiWidget(id, notify = true) {
+		if (!id) return
+		let changed = false
+		if (Array.isArray(state.floatingWidgets)) {
+			const before = state.floatingWidgets.length
+			state.floatingWidgets = state.floatingWidgets.filter(w => w.id !== id)
+			if (state.floatingWidgets.length !== before) changed = true
+		}
+		const beforeH = state.history.length
+		state.history = state.history.filter(m => !(m.kind === 'tui_app' && m.id === id))
+		if (state.history.length !== beforeH) changed = true
+		if (changed && notify) onChange()
+	}
+	function cycleTuiWidgetPos(id) {
+		if (!id || !Array.isArray(state.floatingWidgets)) return
+		const w = state.floatingWidgets.find(item => item.id === id)
+		if (!w) return
+		const idx = FLOAT_POSITIONS.indexOf(normalizeFloatPosition(w.position))
+		w.position = FLOAT_POSITIONS[(idx + 1) % FLOAT_POSITIONS.length]
+		state.notice = `Moved widget "${w.title}" → ${w.position}`
+		onChange()
+	}
 	function toggleHistoryView(force = null) {
 		const next = typeof force === 'boolean' ? force : !state.showAllHistory
 		state.showAllHistory = next
@@ -821,7 +895,8 @@ export function controller({
 							surface: String(ev.surface || 'inline'),
 							agent_readable: Boolean(ev.agent_readable)
 						})
-						record('info', `Mounted widget: ${name}${ev.surface === 'pane' ? ' (pane)' : ''}`)
+						const surfaceTag = ev.surface === 'pane' ? ' (pane)' : ev.surface === 'split' ? ' (split)' : ''
+						record('info', `Mounted widget: ${name}${surfaceTag}`)
 					} else {
 						record('info', 'HTML widget available in Hyperia.')
 					}
@@ -839,12 +914,14 @@ export function controller({
 						chartKind: single(ev.kind || 'sparkline'),
 						lines: Array.isArray(ev.lines) ? ev.lines.map(l => String(l)) : []
 					})
+				} else if (ev.type === 'tui_widget') {
+					endThinking()
+					applyTuiWidget(ev)
 				} else if (ev.type === 'status') {
 					state.busyLabel = single(ev.text || 'Working…').slice(0, 80)
 				} else if (ev.type === 'error') {
 					endThinking()
 					record('error', single(ev.message || 'Ghost error.').slice(0, 260))
-					return
 				} else if (ev.type === 'done') {
 					endThinking()
 					if (ev.stop_reason === 'error') {
@@ -2459,7 +2536,8 @@ export function controller({
 						surface: String(ev.surface || 'inline'),
 						agent_readable: Boolean(ev.agent_readable)
 					})
-					record('info', `Mounted widget: ${name}${ev.surface === 'pane' ? ' (pane)' : ''}`)
+					const surfaceTag = ev.surface === 'pane' ? ' (pane)' : ev.surface === 'split' ? ' (split)' : ''
+					record('info', `Mounted widget: ${name}${surfaceTag}`)
 				} else {
 					record('info', 'HTML widget available in Hyperia.')
 				}
@@ -2480,6 +2558,11 @@ export function controller({
 					chartKind: single(ev.kind || 'sparkline'),
 					lines: Array.isArray(ev.lines) ? ev.lines.map(l => String(l)) : []
 				})
+				break
+			case 'tui_widget':
+				endThinking()
+				sawText = true
+				applyTuiWidget(ev)
 				break
 			case 'retrying':
 				state.busyLabel = 'Retrying…'
@@ -2787,6 +2870,14 @@ export function controller({
 	async function activate(mode) {
 		if (typeof mode === 'string' && mode.startsWith('toggle_think:')) {
 			toggleThink(mode.slice(13))
+			return
+		}
+		if (typeof mode === 'string' && mode.startsWith('close_tui_widget:')) {
+			closeTuiWidget(mode.slice(17))
+			return
+		}
+		if (typeof mode === 'string' && mode.startsWith('cycle_tui_widget_pos:')) {
+			cycleTuiWidgetPos(mode.slice(21))
 			return
 		}
 		if (mode === 'toggle_history') {

@@ -52,6 +52,23 @@ pub enum GhostEvent {
         kind: String,
         lines: Vec<String>,
     },
+    /// Native TUI widget/app inside the Hyperia pane:
+    /// - `placement = "inline"`: loads directly inside the scrollable chat/prompt output
+    /// - `placement = "float"`: floats at an anchored corner/edge (`top-left`, `top-middle`,
+    ///   `top-right`, `left-middle`, `right-middle`, `bottom-left`, `bottom-middle`, `bottom-right`)
+    ///   strictly above the prompt shelf so it never pushes the prompt off-screen.
+    #[serde(rename = "tui_widget")]
+    TuiWidget {
+        id: String,
+        action: String,
+        title: String,
+        placement: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<String>,
+        lines: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+    },
     #[serde(rename = "watercooler")]
     Watercooler {
         summary: String,
@@ -59,7 +76,6 @@ pub enum GhostEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    #[serde(rename = "retrying")]
     Retrying { attempt: u32, wait_secs: u64 },
     #[serde(rename = "done")]
     Done { stop_reason: String, turns: usize },

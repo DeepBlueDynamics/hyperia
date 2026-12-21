@@ -1231,6 +1231,40 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				}
 				continue
 			}
+			if (kind === 'tui_app') {
+				if (transcript.length) transcript.push(null)
+				const title = safe(message.text || 'App')
+				const appId = message.id ? String(message.id) : ''
+				const innerW = max(10, textW - 4)
+				const appLines = Array.isArray(message.lines) && message.lines.length ? message.lines : ['(empty)']
+				const titleText = clip(`🧩 ${title}`, max(4, innerW - 4))
+				const fillLen = max(1, innerW - cells(titleText).length - 3)
+				transcript.push({
+					tag: '╭',
+					fg: C.blue,
+					line: `─ ${titleText} ${'─'.repeat(fillLen)}╮`,
+					content: C.mint,
+					hint: appId ? '[×]' : '',
+					hitId: appId ? ('close_tui_widget:' + appId) : ''
+				})
+				for (const al of appLines) {
+					const clipped = clip(safe(al), innerW)
+					const pad = max(0, innerW - cells(clipped).length)
+					transcript.push({
+						tag: '│',
+						fg: C.blue,
+						line: ` ${clipped}${' '.repeat(pad)} │`,
+						content: C.ink
+					})
+				}
+				transcript.push({
+					tag: '╰',
+					fg: C.blue,
+					line: `${'─'.repeat(innerW + 2)}╯`,
+					content: C.blue
+				})
+				continue
+			}
 			if (kind === 'thinking') {
 				if (transcript.length) transcript.push(null)
 				const rawText = message.text || (message.streaming ? 'Thinking…' : '')
@@ -1316,6 +1350,95 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 	if (!layoutOnly && s.motion !== false) {
 		water(grid, w, y, bottom, t, working, transcript.length > 0 && bottom - y < 14)
 		stars(grid, w, bottom, t)
+	}
+	// Floating TUI overlay widgets anchored strictly inside [y .. base - 1]
+	// so they float cleanly above the chat/stars and NEVER push the prompt shelf down.
+	if (!cfgMode && Array.isArray(s.floatingWidgets) && s.floatingWidgets.length > 0 && base - y >= 4 && w >= 24) {
+		const overlayTop = y
+		const overlayBottom = base
+		const maxOverlayH = overlayBottom - overlayTop
+		const maxBoxW = max(18, min(w - inset * 2, max(28, floor(w * 0.46))))
+		const anchorStacks = new Map()
+		const normPos = raw => {
+			const k = String(raw || 'top-right').trim().toLowerCase().replace(/[_\s]+/g, '-')
+			if (['top-left', 'top-middle', 'top-right', 'left-middle', 'right-middle', 'bottom-left', 'bottom-middle', 'bottom-right'].includes(k)) return k
+			if (k === 'top-center' || k === 'top') return 'top-middle'
+			if (k === 'bottom-center' || k === 'bottom') return 'bottom-middle'
+			if (k === 'middle-right' || k === 'right') return 'right-middle'
+			if (k === 'middle-left' || k === 'left') return 'left-middle'
+			return 'top-right'
+		}
+		for (const fw of s.floatingWidgets) {
+			if (!fw) continue
+			const pos = normPos(fw.position)
+			const wid = String(fw.id || '')
+			const title = safe(fw.title || 'Widget')
+			const rawLines = Array.isArray(fw.lines) && fw.lines.length ? fw.lines.map(l => safe(l)) : ['(empty)']
+			const longestLine = rawLines.reduce((acc, l) => max(acc, cells(l).length), 0)
+			const titleCells = cells(title).length
+			const naturalW = max(20, max(titleCells + 10, longestLine + 4))
+			const requestedW = Number(fw.width) > 0 ? Number(fw.width) : naturalW
+			const boxW = max(18, min(maxBoxW, requestedW))
+			const innerW = max(8, boxW - 4)
+			const maxBody = max(1, min(rawLines.length, maxOverlayH - 2))
+			const boxH = maxBody + 2
+			const stackOff = anchorStacks.get(pos) || 0
+			let bx = inset
+			if (pos.endsWith('-middle')) bx = max(inset, floor((w - boxW) / 2))
+			else if (pos.endsWith('-right') || pos === 'right-middle') bx = max(inset, w - inset - boxW)
+			let by = overlayTop
+			if (pos.startsWith('top-')) {
+				by = overlayTop + stackOff
+			} else if (pos.startsWith('bottom-')) {
+				by = overlayBottom - boxH - stackOff
+			} else {
+				by = floor((overlayTop + overlayBottom - boxH) / 2) + stackOff
+			}
+			if (by < overlayTop || by + boxH > overlayBottom) continue
+			anchorStacks.set(pos, stackOff + boxH + 1)
+
+			// Solid dark fill so underlying chat/water never bleeds through
+			const blankRow = ' '.repeat(boxW)
+			for (let r = 0; r < boxH; r++) put(bx, by + r, blankRow, C.ink, C.field)
+
+			// Top border with title + clickable anchor-cycle [⌖] and close [×]
+			const controlsW = wid ? 5 : 0
+			const hdrTitle = clip(title, max(4, boxW - 5 - controlsW))
+			const hdrFill = max(1, boxW - 4 - cells(hdrTitle).length - controlsW)
+			put(bx, by, '╭─ ', C.blue, C.field)
+			put(bx + 3, by, hdrTitle, C.mint, C.field, true)
+			put(bx + 3 + cells(hdrTitle).length, by, ' ' + '─'.repeat(hdrFill), C.blue, C.field)
+			if (wid) {
+				const ctrlX = bx + boxW - 6
+				put(ctrlX, by, '⌖', C.gold, C.field, true)
+				link(ctrlX, by, 1, 'cycle_tui_widget_pos:' + wid)
+				put(ctrlX + 1, by, ' ', C.blue, C.field)
+				put(ctrlX + 2, by, '×', C.red, C.field, true)
+				link(ctrlX + 2, by, 1, 'close_tui_widget:' + wid)
+				put(ctrlX + 3, by, '─╮', C.blue, C.field)
+			} else {
+				put(bx + boxW - 1, by, '╮', C.blue, C.field)
+			}
+
+			// Body lines
+			for (let r = 0; r < maxBody; r++) {
+				const lineText = clip(rawLines[r] || '', innerW)
+				put(bx, by + 1 + r, '│ ', C.blue, C.field)
+				put(bx + 2, by + 1 + r, lineText, C.ink, C.field)
+				put(bx + boxW - 2, by + 1 + r, ' │', C.blue, C.field)
+			}
+
+			// Bottom border with subtle position label when wide enough
+			const posTag = ` ${pos} `
+			if (boxW >= posTag.length + 6) {
+				const leftDashes = max(1, boxW - 2 - posTag.length - 1)
+				put(bx, by + boxH - 1, '╰' + '─'.repeat(leftDashes), C.blue, C.field)
+				put(bx + 1 + leftDashes, by + boxH - 1, posTag, C.dim, C.field)
+				put(bx + 1 + leftDashes + posTag.length, by + boxH - 1, '─╯', C.blue, C.field)
+			} else {
+				put(bx, by + boxH - 1, '╰' + '─'.repeat(boxW - 2) + '╯', C.blue, C.field)
+			}
+		}
 	}
 	if (shelf >= 4) {
 		const header = shelf === 6 ? base + 1 : base
@@ -1405,7 +1528,12 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 	return {grid, hits}
 }
 export function hitTest(state, w, h, x, y) {
-	return frame(state, w, h, 0, true).hits.find(b => b.y === y && x >= b.x && x < b.x + b.width)?.id || null
+	const hits = frame(state, w, h, 0, true).hits
+	for (let i = hits.length - 1; i >= 0; i--) {
+		const b = hits[i]
+		if (b.y === y && x >= b.x && x < b.x + b.width) return b.id
+	}
+	return null
 }
 const colors = new Map()
 function rgb(c) {

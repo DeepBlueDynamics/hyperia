@@ -88,6 +88,11 @@ impl ToolRegistry {
         self.widget_store.clone()
     }
 
+    /// Sidecar HTTP port for building local widget/API URLs.
+    pub fn http_port(&self) -> u16 {
+        self.http_port
+    }
+
     /// Called by the HTTP handler when the renderer submits a ui_response.
     /// Returns true if the id matched a pending widget.
     pub async fn resolve_ui_response(&self, id: &str, response: UiResponse) -> bool {
@@ -181,6 +186,7 @@ impl ToolRegistry {
         defs.push(tool_mount_update_def());
         defs.push(tool_mount_read_def());
         defs.push(tui_chart_def());
+        defs.push(tui_widget_def());
         defs.push(spoken_summary_def());
         let dynamic = self.dynamic.lock().unwrap();
         for dt in dynamic.iter() {
@@ -850,17 +856,7 @@ impl ToolRegistry {
                 }
             }
             "terminal_split" => {
-                // If a label is given, focus that pane first
-                if let Some(label) = input["label"].as_str() {
-                    let _ = self.client
-                        .post(format!("{}/api/pane/focus", base))
-                        .json(&serde_json::json!({ "pane": label }))
-                        .send()
-                        .await;
-                    tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
-                }
-                let dir = input["direction"].as_str().unwrap_or("vertical");
-                let body = serde_json::json!({ "direction": dir });
+                let body = build_terminal_split_payload(input, self.http_port);
                 self.client
                     .post(format!("{}/api/pane/split", base))
                     .json(&body)
@@ -2317,38 +2313,42 @@ fn spoken_summary_def() -> ToolDef {
 fn tool_mount_def() -> ToolDef {
     ToolDef {
         name: "tool_mount".into(),
-        description: "Mount a self-contained dynamic UI widget into the chat scrollback. \
+        description: "Mount a self-contained HTML/Web app in its own dedicated Hyperia pane, a split pane inside an existing tab, or a floating sticky. \
+            NEVER stacks HTML apps on top of the Hyperia chat GUI — for widgets inside the Hyperia chat pane (inline in chat output or floating at a corner/edge), use `tui_widget` or `tui_chart` instead. \n\n\
             Pass a complete HTML document (`srcdoc`) with inline CSS and JS — no external \
-            scripts or stylesheets. The widget runs in the shell pane and can fetch its data \
-            via GET /api/ghost/widget/<mount_id>/data?key=<exposed-key>, and queue actions \
+            scripts or stylesheets. The app can fetch its data via \
+            GET /api/ghost/widget/<mount_id>/data?key=<exposed-key>, and queue actions \
             back to you via POST /api/ghost/widget/<mount_id>/action. \n\n\
-            `exposes` is the allowlist of `data` keys the widget may read (other keys are \
-            rejected with 403). `permits` is the allowlist of action names the widget may \
+            Surfaces: 'pane' opens a dedicated full Hyperia WebPane tab (default); 'split' \
+            (with `split_pane` paneId/label or `split_tab` tab name + optional `direction` \
+            'vertical' or 'horizontal') mounts side-by-side inside an EXISTING app tab without \
+            stealing focus or creating a separate tab (e.g. splitting a clock tab to add weather); \
+            'sticky' pops out as a floating sticky. \n\n\
+            `exposes` is the allowlist of `data` keys the app may read (other keys are \
+            rejected with 403). `permits` is the allowlist of action names the app may \
             request — these get spliced into your next turn as a [Meanwhile a widget \
             requested:] marker, you decide whether to honor them. Both default to empty \
-            (display-only). \n\n\
-            Non-blocking — control returns to you immediately after mounting; you do NOT \
-            wait for the widget. The user can dismiss the widget at any time. \n\n\
-            The widget's mount_id is injected into the page as `window.__mount_id__` before \
-            any inline scripts run, so the widget JS can build its fetch URLs."
+            (display-only). Non-blocking — returns immediately. `window.__mount_id__` is \
+            injected before inline scripts run."
             .into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "name":   { "type": "string", "description": "Short friendly name for the widget, e.g. 'dom_inspector'. Used in the audit log and as a row label." },
+                "name":   { "type": "string", "description": "Short friendly name for the app, e.g. 'clock' or 'weather'. Used in the audit log and tab title." },
                 "srcdoc": { "type": "string", "description": "Complete self-contained HTML document with inline <style> and <script>. No external <script src> or <link href> — those won't load. window.__mount_id__ is injected before scripts run." },
-                "data":   { "type": "object", "description": "Map of key → JSON value the widget may fetch via /widget/<id>/data?key=<key>. Optional; defaults to empty.", "additionalProperties": true },
-                "exposes": { "type": "array", "items": { "type": "string" }, "description": "Allowlist of `data` keys the widget may fetch. Defaults to empty (no data access)." },
-                "permits": { "type": "array", "items": { "type": "string" }, "description": "Allowlist of action names the widget may queue back to you. Defaults to empty (display-only)." },
-                "height":  { "type": "integer", "description": "Initial pixel height of the widget container in inline mode. Default 320." },
-                "surface": { "type": "string", "enum": ["inline", "pane", "sticky"], "description": "Presentation tier: 'pane' opens as its own full Hyperia WebPane (recommended for dashboards, editors, prototypes); 'sticky' pops out as a floating sticky; 'inline' docks above the chat terminal (default)." },
-                "agent_readable": { "type": "boolean", "description": "Eyes-off by default (false). Set true only when the widget should opt into reporting structured state readable via tool_mount_read." }
+                "data":   { "type": "object", "description": "Map of key → JSON value the app may fetch via /widget/<id>/data?key=<key>. Optional; defaults to empty.", "additionalProperties": true },
+                "exposes": { "type": "array", "items": { "type": "string" }, "description": "Allowlist of `data` keys the app may fetch. Defaults to empty (no data access)." },
+                "permits": { "type": "array", "items": { "type": "string" }, "description": "Allowlist of action names the app may queue back to you. Defaults to empty (display-only)." },
+                "surface": { "type": "string", "enum": ["pane", "split", "sticky"], "description": "Presentation tier: 'pane' opens a dedicated Hyperia WebPane tab (default); 'split' (or setting split_pane/split_tab) mounts side-by-side inside an existing tab; 'sticky' pops out as a floating sticky. Never stacks above the chat terminal." },
+                "split_pane": { "type": "string", "description": "Optional paneId or pane label (from terminal_status) to split beside. When set, mounts the app directly into a new split inside that pane's tab." },
+                "split_tab": { "type": "string", "description": "Optional tab name (e.g. 'clock') to split inside. Use with or instead of split_pane to mount side-by-side inside an existing tab." },
+                "direction": { "type": "string", "enum": ["vertical", "horizontal"], "description": "Split direction when split_pane or split_tab is set: 'vertical' (left/right, default) or 'horizontal' (top/bottom)." },
+                "agent_readable": { "type": "boolean", "description": "Eyes-off by default (false). Set true only when the app should opt into reporting structured state readable via tool_mount_read." }
             },
             "required": ["name", "srcdoc"]
         }),
     }
 }
-
 fn tool_mount_update_def() -> ToolDef {
     ToolDef {
         name: "tool_mount_update".into(),
@@ -2382,23 +2382,49 @@ fn tool_mount_read_def() -> ToolDef {
 fn tui_chart_def() -> ToolDef {
     ToolDef {
         name: "tui_chart".into(),
-        description: "Render a Tier 1 inline TUI visualization (Unicode sparkline, horizontal bar chart, or compact aligned table) directly inside the Ghost chat transcript so it scrolls naturally with the conversation in both Electron and CLI/SSH.".into(),
+        description: "Render a native TUI visualization (Unicode sparkline, horizontal bar chart, or compact aligned table) either inline inside the Ghost chat transcript (default, scrolls with chat & tool runs) or as a floating TUI overlay anchored to a corner/edge (`placement: 'float'` + `position`) without pushing the prompt down.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "title":  { "type": "string", "description": "Short chart/table title" },
-                "kind":   { "type": "string", "enum": ["sparkline", "bar", "table"], "description": "Chart style: 'sparkline' (series of numbers), 'bar' (labeled horizontal bars), or 'table' (headers + rows)" },
-                "unit":   { "type": "string", "description": "Optional unit suffix (e.g. '%', 'ms', 'KB')" },
-                "values": { "type": "array", "items": { "type": "number" }, "description": "Numeric series for 'sparkline'" },
-                "items":  { "type": "array", "items": { "type": "object", "properties": { "label": { "type": "string" }, "value": { "type": "number" } } }, "description": "Labeled bars [{label, value}] for 'bar'" },
-                "headers": { "type": "array", "items": { "type": "string" }, "description": "Column headers for 'table'" },
-                "rows":   { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "Row cells for 'table'" }
+                "id":        { "type": "string", "description": "Optional stable widget id so subsequent calls update this chart in place instead of appending a duplicate." },
+                "title":     { "type": "string", "description": "Short chart/table title" },
+                "kind":      { "type": "string", "enum": ["sparkline", "bar", "table"], "description": "Chart style: 'sparkline' (series of numbers), 'bar' (labeled horizontal bars), or 'table' (headers + rows)" },
+                "unit":      { "type": "string", "description": "Optional unit suffix (e.g. '%', 'ms', 'KB')" },
+                "values":    { "type": "array", "items": { "type": "number" }, "description": "Numeric series for 'sparkline'" },
+                "items":     { "type": "array", "items": { "type": "object", "properties": { "label": { "type": "string" }, "value": { "type": "number" } } }, "description": "Labeled bars [{label, value}] for 'bar'" },
+                "headers":   { "type": "array", "items": { "type": "string" }, "description": "Column headers for 'table'" },
+                "rows":      { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "Row cells for 'table'" },
+                "placement": { "type": "string", "enum": ["inline", "float"], "description": "'inline' renders inside the scrollable chat/prompt output (default); 'float' overlays a corner/edge without shifting the prompt." },
+                "position":  { "type": "string", "enum": ["top-left", "top-middle", "top-right", "left-middle", "right-middle", "bottom-left", "bottom-middle", "bottom-right"], "description": "Anchor slot when floating (implies placement='float'). Default 'top-right'." }
             },
             "required": ["title", "kind"]
         }),
     }
 }
 
+fn tui_widget_def() -> ToolDef {
+    ToolDef {
+        name: "tui_widget".into(),
+        description: "Mount, update, or close a native TUI widget/app inside the Hyperia pane without ever pushing the prompt off-screen. \
+            Use `placement: 'inline'` (default) to load a framed TUI app directly inside the scrollable chat/prompt output alongside messages and tool runs (re-calling with the same `id` updates it in place). \
+            Use `placement: 'float'` with `position` (`top-left`, `top-middle`, `top-right`, `left-middle`, `right-middle`, `bottom-left`, `bottom-middle`, `bottom-right`) for a floating TUI overlay box (e.g. live clock, weather badge, status monitor) anchored cleanly above the prompt shelf. \
+            Pass `action: 'close'` with `id` to dismiss a widget."
+            .into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "id":        { "type": "string", "description": "Optional stable widget id (e.g. 'clock', 'weather', 'cpu'). Re-using an id updates the existing widget in place; omit to auto-generate." },
+                "action":    { "type": "string", "enum": ["upsert", "close"], "description": "'upsert' (default) mounts or updates the widget; 'close' removes it by id." },
+                "title":     { "type": "string", "description": "Short widget title shown in the frame header." },
+                "lines":     { "type": "array", "items": { "type": "string" }, "description": "Lines of TUI text / Unicode art / metrics to display inside the widget." },
+                "content":   { "type": "string", "description": "Alternative newline-delimited string body if not passing `lines`." },
+                "placement": { "type": "string", "enum": ["inline", "float"], "description": "'inline' loads inside the chat/prompt scrollback (default); 'float' floats at `position` above the prompt shelf." },
+                "position":  { "type": "string", "enum": ["top-left", "top-middle", "top-right", "left-middle", "right-middle", "bottom-left", "bottom-middle", "bottom-right"], "description": "Floating anchor position (setting `position` automatically enables placement='float')." },
+                "width":     { "type": "integer", "description": "Optional preferred column width for floating widgets (clamped to viewport)." }
+            }
+        }),
+    }
+}
 
 fn builtin_tool_defs() -> Vec<ToolDef> {
     let defs: Vec<serde_json::Value> = serde_json::from_value(serde_json::json!([
@@ -2629,14 +2655,19 @@ fn builtin_tool_defs() -> Vec<ToolDef> {
         },
         {
             "name": "terminal_split",
-            "description": "Split a pane. Pass a label (e.g. 'b') to split that specific pane; omit label to split the currently focused pane.",
+            "description": "Split a pane into two — a shell by default, or a web/widget pane when you pass `url`. This is how you put a web page or mounted widget (`/api/ghost/widget/<id>/page`) side-by-side inside an existing tab without opening a separate tab. Pass `pane` (paneId or label from terminal_status) and/or `tab`/`window` to split a specific pane directly without stealing focus; omit them to split the focused pane.",
             "input_schema": {
                 "type": "object",
                 "properties": {
-                    "direction": { "type": "string", "enum": ["horizontal", "vertical"] },
-                    "label": { "type": "string", "description": "Pane identifier from terminal_status. Use the pane label when present, otherwise use paneId. Focuses that pane before splitting." }
-                },
-                "required": ["direction"]
+                    "direction": { "type": "string", "enum": ["vertical", "horizontal"], "description": "'vertical' (left/right, default) or 'horizontal' (top/bottom)." },
+                    "pane": { "type": "string", "description": "Target paneId or label from terminal_status to split beside (no focus change needed)." },
+                    "tab": { "type": "string", "description": "Target tab name (e.g. 'clock') or index from terminal_status." },
+                    "window": { "type": "integer", "description": "Target window index from terminal_status." },
+                    "url": { "type": "string", "description": "Optional URL to open as a WebPane in the new split (e.g. 'https://...' or '/api/ghost/widget/<mount_id>/page'). When set, profile/command are ignored." },
+                    "profile": { "type": "string", "description": "Optional shell profile name for a shell split (ignored when url is set)." },
+                    "command": { "type": "string", "description": "Optional startup command for a shell split (ignored when url is set)." },
+                    "label": { "type": "string", "description": "Legacy alias for `pane`." }
+                }
             }
         },
         {
@@ -3637,6 +3668,50 @@ async fn probe_ollama() -> serde_json::Value {
     }
 }
 
+
+/// Build the JSON payload for `POST /api/pane/split`, preserving direct target
+/// addressing (`window`/`tab`/`pane` or legacy `label`) and optional `url`
+/// (auto-qualifying relative `/api/ghost/widget/...` paths against the local
+/// sidecar port so split web/widget panes load cleanly without stealing focus).
+pub fn build_terminal_split_payload(input: &serde_json::Value, http_port: u16) -> serde_json::Value {
+    let dir = input["direction"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("vertical");
+    let mut obj = serde_json::Map::new();
+    obj.insert("direction".into(), serde_json::Value::String(dir.into()));
+
+    if let Some(w) = input["window"].as_u64() {
+        obj.insert("window".into(), serde_json::Value::from(w));
+    }
+    if let Some(tab) = input["tab"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("tab".into(), serde_json::Value::String(tab.into()));
+    }
+    if let Some(pane) = input["pane"]
+        .as_str()
+        .or_else(|| input["label"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("pane".into(), serde_json::Value::String(pane.into()));
+    }
+    if let Some(raw_url) = input["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        let qualified = if raw_url.starts_with('/') {
+            format!("http://127.0.0.1:{http_port}{raw_url}")
+        } else {
+            raw_url.to_string()
+        };
+        obj.insert("url".into(), serde_json::Value::String(qualified));
+    }
+    if let Some(profile) = input["profile"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("profile".into(), serde_json::Value::String(profile.into()));
+    }
+    if let Some(command) = input["command"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("command".into(), serde_json::Value::String(command.into()));
+    }
+    serde_json::Value::Object(obj)
+}
 #[cfg(test)]
 mod doors_tests {
     use super::*;
@@ -3808,5 +3883,61 @@ mod doors_tests {
             .unwrap();
         let ok = r.execute("tool_mount_read", &serde_json::json!({"id": readable})).await;
         assert!(ok.contains("agent.cpu_pct"), "expected reported state, got: {ok}");
+    }
+
+    #[test]
+    fn terminal_split_payload_forwards_url_pane_tab_and_qualifies_widget_path() {
+        let payload = build_terminal_split_payload(
+            &serde_json::json!({
+                "direction": "vertical",
+                "pane": "e6187a01-0741-4e63-ae61-89e25a26ee4a",
+                "tab": "clock",
+                "window": 1,
+                "url": "/api/ghost/widget/m-abc123/page"
+            }),
+            9800,
+        );
+        assert_eq!(payload["direction"], "vertical");
+        assert_eq!(payload["pane"], "e6187a01-0741-4e63-ae61-89e25a26ee4a");
+        assert_eq!(payload["tab"], "clock");
+        assert_eq!(payload["window"], 1);
+        assert_eq!(payload["url"], "http://127.0.0.1:9800/api/ghost/widget/m-abc123/page");
+
+        // Legacy `label` still maps to `pane` and direction defaults to vertical.
+        let legacy = build_terminal_split_payload(
+            &serde_json::json!({
+                "label": "clock",
+                "url": "https://wttr.in/New+Braunfels"
+            }),
+            9800,
+        );
+        assert_eq!(legacy["direction"], "vertical");
+        assert_eq!(legacy["pane"], "clock");
+        assert_eq!(legacy["url"], "https://wttr.in/New+Braunfels");
+    }
+
+    #[test]
+    fn terminal_split_and_tool_mount_schemas_advertise_split_fields() {
+        let r = reg();
+        let defs = r.tool_defs(None, None, None);
+        let split = defs.iter().find(|d| d.name == "terminal_split").expect("terminal_split def");
+        let split_props = split.input_schema["properties"].as_object().unwrap();
+        assert!(split_props.contains_key("url"), "terminal_split must advertise url");
+        assert!(split_props.contains_key("pane"), "terminal_split must advertise pane");
+        assert!(split_props.contains_key("tab"), "terminal_split must advertise tab");
+
+        let mount = defs.iter().find(|d| d.name == "tool_mount").expect("tool_mount def");
+        let mount = defs.iter().find(|d| d.name == "tool_mount").expect("tool_mount def");
+        let mount_props = mount.input_schema["properties"].as_object().unwrap();
+        assert!(mount_props.contains_key("split_pane"), "tool_mount must advertise split_pane");
+        assert!(mount_props.contains_key("split_tab"), "tool_mount must advertise split_tab");
+        assert!(mount_props.contains_key("direction"), "tool_mount must advertise direction");
+        let surfaces = mount_props["surface"]["enum"].as_array().unwrap();
+        assert!(!surfaces.iter().any(|v| v == "inline"), "HTML tool_mount must not advertise inline top-stacking");
+
+        let tui_w = defs.iter().find(|d| d.name == "tui_widget").expect("tui_widget def");
+        let tui_props = tui_w.input_schema["properties"].as_object().unwrap();
+        assert!(tui_props.contains_key("placement"), "tui_widget must advertise placement");
+        assert!(tui_props.contains_key("position"), "tui_widget must advertise position");
     }
 }
