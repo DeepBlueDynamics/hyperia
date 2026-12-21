@@ -139,8 +139,10 @@ export function controller({
 	open = async (_mode, _value, _live) => 'Preview only.',
 	/** @type {(mode: string, live: boolean) => Promise<string[]>} */
 	options = async (_mode, _live) => [],
-	/** @type {((mount: {id: string, name: string, srcdoc: string, height: number, exposes: string[], permits: string[]}) => void) | null} */
+	/** @type {((mount: {id: string, name: string, srcdoc: string, height: number, exposes: string[], permits: string[], surface?: string, agent_readable?: boolean}) => void) | null} */
 	onToolMount = null,
+	/** @type {((update: {id: string, version: number, data: any}) => void) | null} */
+	onToolMountUpdate = null,
 	initialState = {},
 	onChange = () => {}
 } = {}) {
@@ -239,6 +241,14 @@ export function controller({
 			lastMessageId: '',
 			pendingWake: false
 		},
+		// Tier 2 standalone live TUI telemetry monitor (!monitor / /monitor)
+		monitor: {
+			loading: false,
+			error: '',
+			data: null,
+			updatedAt: '',
+			returnMode: 'chat'
+		},
 		...initialState
 	}
 	const resolveOrigin = () => (typeof sidecarOrigin === 'function' ? sidecarOrigin() : sidecarOrigin)
@@ -256,6 +266,57 @@ export function controller({
 	state.session.workspaceLabel = folderLabel(state.session.workspace)
 	let past = [], recall = 0, draft = '', savedChat = '', active = null, widget = null, paste = false, probe = 0
 	let generation = 0, readyNotice = live ? warning : '', entrySeq = 0, watercoolerNotice = ''
+	let monitorTimer = null
+	function stopMonitor() {
+		if (monitorTimer) {
+			clearInterval(monitorTimer)
+			monitorTimer = null
+		}
+	}
+	async function refreshMonitor() {
+		if (!live) {
+			state.monitor.loading = false
+			state.monitor.error = 'Live sidecar required for telemetry monitor.'
+			onChange()
+			return
+		}
+		state.monitor.loading = !state.monitor.data
+		try {
+			const res = await postApi('/api/telemetry/query', {kind: 'summary', limit: 60}, timeout(4000))
+			const body = await res.json().catch(() => null)
+			if (res.ok && body?.ok) {
+				state.monitor.data = body
+				state.monitor.error = ''
+				state.monitor.updatedAt = new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'})
+			} else {
+				state.monitor.error = single(body?.error || `HTTP ${res.status}`)
+			}
+		} catch (e) {
+			state.monitor.error = single(e?.message || 'Sidecar unreachable.')
+		} finally {
+			state.monitor.loading = false
+			onChange()
+		}
+	}
+	function openMonitor(returnMode = 'chat') {
+		stopMonitor()
+		state.monitor.returnMode = returnMode || 'chat'
+		state.monitor.error = ''
+		state.mode = 'monitor'
+		state.notice = ''
+		void refreshMonitor()
+		if (live) {
+			monitorTimer = setInterval(() => {
+				if (state.mode !== 'monitor') {
+					stopMonitor()
+					return
+				}
+				void refreshMonitor()
+			}, 2000)
+			monitorTimer?.unref?.()
+		}
+		onChange()
+	}
 
 	function record(kind, text, extra = null) {
 		const row = extra ? {kind, text: clean(text), ...extra} : {kind, text: clean(text)}
@@ -269,7 +330,8 @@ export function controller({
 		if (last?.kind !== 'thinking' || !last.streaming) {
 			last = record('thinking', '', {id: 't' + (++entrySeq), expanded: false, streaming: true, bracketed})
 		}
-		if (!last.text) txt = txt.replace(/^(?:\s*\[Thinking:\s*)+/i, '')
+		if (!last.text || !last.text.trim()) txt = txt.replace(/^(?:\s*\[Thinking:\s*)+/i, '')
+		else txt = txt.replace(/^\s*\[Thinking:\s*/i, '')
 		if (txt) last.text = (last.text + txt).slice(-32000)
 		return last
 	}
@@ -646,12 +708,28 @@ export function controller({
 							srcdoc: String(ev.srcdoc || ''),
 							height: Number(ev.height || 240),
 							exposes: Array.isArray(ev.exposes) ? ev.exposes : [],
-							permits: Array.isArray(ev.permits) ? ev.permits : []
+							permits: Array.isArray(ev.permits) ? ev.permits : [],
+							surface: String(ev.surface || 'inline'),
+							agent_readable: Boolean(ev.agent_readable)
 						})
-						record('info', `Mounted widget: ${name}`)
+						record('info', `Mounted widget: ${name}${ev.surface === 'pane' ? ' (pane)' : ''}`)
 					} else {
 						record('info', 'HTML widget available in Hyperia.')
 					}
+				} else if (ev.type === 'tool_mount_update') {
+					if (typeof onToolMountUpdate === 'function') {
+						onToolMountUpdate({
+							id: String(ev.id || ''),
+							version: Number(ev.version || 0),
+							data: ev.data ?? {}
+						})
+					}
+				} else if (ev.type === 'tui_block') {
+					endThinking()
+					record('tui_block', single(ev.title || 'Chart'), {
+						chartKind: single(ev.kind || 'sparkline'),
+						lines: Array.isArray(ev.lines) ? ev.lines.map(l => String(l)) : []
+					})
 				} else if (ev.type === 'status') {
 					state.busyLabel = single(ev.text || 'Working…').slice(0, 80)
 				} else if (ev.type === 'error') {
@@ -1822,8 +1900,12 @@ export function controller({
 			void wakeForMail('', '', true)
 			return true
 		}
+		if (cmd === '!monitor' || cmd === '/monitor' || cmd === '/telemetry') {
+			openMonitor('chat')
+			return true
+		}
 		if (cmd === '!help' || cmd === '/help') {
-			record('info', 'Commands: !save [url] [#tag] [@col] · !crawl <url> [--links] [limit=25] · !find <query> · !bookmarks · !recent · !open <~id> · !tag <~id> #tag · !clear · !history (F4) · /sessions · /cd <dir> · /provider · /config · /hertz · /services · /update')
+			record('info', 'Commands: !monitor · !save [url] [#tag] [@col] · !crawl <url> [--links] [limit=25] · !find <query> · !bookmarks · !recent · !open <~id> · !tag <~id> #tag · !mail · !clear · !history (F4) · /sessions · /cd <dir> · /provider · /config · /hertz · /services · /update')
 			onChange()
 			return true
 		}
@@ -2145,12 +2227,31 @@ export function controller({
 						srcdoc: String(ev.srcdoc || ''),
 						height: Number(ev.height || 240),
 						exposes: Array.isArray(ev.exposes) ? ev.exposes : [],
-						permits: Array.isArray(ev.permits) ? ev.permits : []
+						permits: Array.isArray(ev.permits) ? ev.permits : [],
+						surface: String(ev.surface || 'inline'),
+						agent_readable: Boolean(ev.agent_readable)
 					})
-					record('info', `Mounted widget: ${name}`)
+					record('info', `Mounted widget: ${name}${ev.surface === 'pane' ? ' (pane)' : ''}`)
 				} else {
 					record('info', 'HTML widget available in Hyperia.')
 				}
+				break
+			case 'tool_mount_update':
+				if (typeof onToolMountUpdate === 'function') {
+					onToolMountUpdate({
+						id: String(ev.id || ''),
+						version: Number(ev.version || 0),
+						data: ev.data ?? {}
+					})
+				}
+				break
+			case 'tui_block':
+				endThinking()
+				sawText = true
+				record('tui_block', single(ev.title || 'Chart'), {
+					chartKind: single(ev.kind || 'sparkline'),
+					lines: Array.isArray(ev.lines) ? ev.lines.map(l => String(l)) : []
+				})
 				break
 			case 'retrying':
 				state.busyLabel = 'Retrying…'
@@ -2237,6 +2338,7 @@ export function controller({
 		}
 	}
 	function detach() {
+		stopMonitor()
 		const job = active
 		if (!job) return
 		job.abort.abort()
@@ -2502,6 +2604,10 @@ export function controller({
 				onChange()
 				return
 			}
+			if (state.mode === 'monitor') {
+				stopMonitor()
+				return switchTo(state.monitor.returnMode || 'chat')
+			}
 			const ret = state.config.returnMode || 'pick'
 			if (ret === 'config') return openConfigHub('pick')
 			return switchTo(ret)
@@ -2538,6 +2644,11 @@ export function controller({
 		if (mode === 'config') return openConfigHub(state.mode === 'chat' ? 'chat' : 'pick')
 		if (mode === 'provider') return openProviderConfig('')
 		if (mode === 'hertz') return openHertzConfig()
+		if (mode === 'monitor') return openMonitor(state.mode === 'chat' ? 'chat' : 'pick')
+		if (mode === 'monitor_refresh') {
+			void refreshMonitor()
+			return
+		}
 		if (mode === 'services') return openServicesConfig()
 		if (mode === 'toggle_n8_danger') return toggleN8Danger()
 		if (mode.startsWith('prov:')) return selectConfigProvider(mode.slice(5), true)
@@ -2943,6 +3054,19 @@ export function controller({
 			if (!state.input && text.toLowerCase() === 'f') return mutateSelectedWorkspace('forget')
 			edit(text, name, ctrl)
 			state.session.index = 0
+			return
+		}
+
+		// ── Tier 2 live telemetry monitor (!monitor / /monitor) ──────────────
+		if (state.mode === 'monitor') {
+			if (name === 'escape' || text.toLowerCase() === 'q') {
+				stopMonitor()
+				return switchTo(state.monitor.returnMode || 'chat')
+			}
+			if (text.toLowerCase() === 'r') {
+				void refreshMonitor()
+				return
+			}
 			return
 		}
 

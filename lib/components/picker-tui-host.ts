@@ -139,7 +139,10 @@ export interface PickerTuiHostCallbacks {
     height: number;
     exposes: string[];
     permits: string[];
+    surface?: string;
+    agent_readable?: boolean;
   }) => void;
+  onToolMountUpdate?: (update: {id: string; version: number; data: unknown}) => void;
 }
 
 const activeGhostHosts = new Set<PickerTuiHost>();
@@ -299,6 +302,7 @@ export class PickerTuiHost {
       options: (mode: string) => this.loadOptions(mode),
       open: (mode: string, value: string) => this.handleOpen(mode, value),
       onToolMount: cb.onToolMount,
+      onToolMountUpdate: cb.onToolMountUpdate,
       onChange: () => {
         this.dirty = true;
         this.persistPaneSession();

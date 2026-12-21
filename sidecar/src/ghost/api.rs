@@ -692,6 +692,110 @@ pub async fn ghost_widget_action(
 
 // ─── Capabilities probe (boot-level for the shell page) ────────────────────
 
+/// POST /api/ghost/widget/:id/data — live `agent → widget` data update.
+pub async fn ghost_widget_update_data(
+    State(state): State<GhostState>,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let patch: HashMap<String, serde_json::Value> = body
+        .get("data")
+        .and_then(|v| v.as_object())
+        .or_else(|| body.as_object())
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    let also_expose = body.get("expose").and_then(|v| v.as_bool()).unwrap_or(true);
+    let store = state.registry.widget_store();
+    match store.update_data(&id, patch, also_expose) {
+        Ok((version, data)) => Ok(Json(serde_json::json!({ "ok": true, "version": version, "data": data }))),
+        Err(e) => Err(widget_error_response(e)),
+    }
+}
+
+/// GET /api/ghost/widget/:id/all — all exposed data + monotonic version.
+pub async fn ghost_widget_all_data(
+    State(state): State<GhostState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let store = state.registry.widget_store();
+    match store.get_all_exposed_data(&id) {
+        Ok((version, data)) => Ok(Json(serde_json::json!({ "ok": true, "version": version, "data": data }))),
+        Err(e) => Err(widget_error_response(e)),
+    }
+}
+
+/// POST /api/ghost/widget/:id/state — widget reports structured state.
+pub async fn ghost_widget_post_state(
+    State(state): State<GhostState>,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let payload = body.get("state").cloned().unwrap_or(body);
+    let store = state.registry.widget_store();
+    match store.set_state(&id, payload) {
+        Ok(()) => Ok(Json(serde_json::json!({ "ok": true }))),
+        Err(e) => Err(widget_error_response(e)),
+    }
+}
+
+/// GET /api/ghost/widget/:id/state — read reported state (403 unless `agent_readable: true`).
+pub async fn ghost_widget_get_state(
+    State(state): State<GhostState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let store = state.registry.widget_store();
+    match store.get_state(&id) {
+        Ok(val) => Ok(Json(serde_json::json!({ "ok": true, "state": val }))),
+        Err(e) => Err(widget_error_response(e)),
+    }
+}
+
+/// GET /api/ghost/widget/:id/page — serves a Tier 3 mounted app in a full Hyperia WebPane.
+pub async fn ghost_widget_page(
+    State(state): State<GhostState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let store = state.registry.widget_store();
+    match store.render_page_html(&id) {
+        Some(html) => (
+            StatusCode::OK,
+            [(
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data: 'self';",
+            )],
+            Html(html),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Html("<!doctype html><body style='background:#0f1218;color:#c8d3e0;font-family:monospace;padding:24px'>Widget not found or dismissed.</body>".to_string()),
+        )
+            .into_response(),
+    }
+}
+
+/// GET /api/ghost/widgets — list currently active mounts.
+pub async fn ghost_widget_list(State(state): State<GhostState>) -> Json<serde_json::Value> {
+    let store = state.registry.widget_store();
+    let mounts: Vec<serde_json::Value> = store
+        .list_mounts()
+        .into_iter()
+        .map(|(id, meta)| {
+            serde_json::json!({
+                "id": id,
+                "name": meta.name,
+                "surface": meta.surface,
+                "agent_readable": meta.agent_readable,
+                "data_version": meta.data_version,
+                "exposes": meta.exposes,
+                "permits": meta.permits,
+                "page_url": format!("/api/ghost/widget/{}/page", id),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "ok": true, "widgets": mounts }))
+}
+
 /// GET /api/ghost/capabilities — what the sidecar can do right now. Probed
 /// fresh per call (cheap: a config read + two short HTTP HEAD/GET to
 /// ollama + ferricula). The shell page uses this to pick boot level:

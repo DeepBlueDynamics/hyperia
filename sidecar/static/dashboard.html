@@ -374,7 +374,7 @@
   <nav>
     <a class="on" href="/dashboard">Telemetry</a>
     <a href="/guide">Guide</a>
-    <a href="#proto_viz">proto_viz</a>
+    <!-- #proto_viz retired in Phase 3: use !monitor or Ghost telemetry_query -->
   </nav>
   <div class="tb-right">
     <span class="uptime num" id="uptime">SESSION 00:00:00</span>
@@ -3417,6 +3417,20 @@ function pvLoop(ts){
 }
 
 function pvSetMode(){
+  // Phase 3: legacy static #proto_viz tab retired in favor of Ghost's live
+  // Tier 1/2/3 TUI telemetry monitor (!monitor) and structured telemetry_query.
+  if (location.hash === "#proto_viz") {
+    try { history.replaceState(null, "", "/dashboard"); } catch {}
+  }
+  PV.on = false;
+  document.body.classList.remove("proto");
+  document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("on", a.getAttribute("href") === "/dashboard"));
+  clearInterval(PV.timer); PV.timer = null;
+  clearInterval(PV.radioTimer); PV.radioTimer = null;
+  clearInterval(PVH.timer); PVH.timer = null;
+  if (PV.replay) { PV.replay.audio.pause(); PV.replay = null; }
+}
+function _pvSetModeLegacyDisabled(){
   const on = location.hash === "#proto_viz";
   PV.on = on; document.body.classList.toggle("proto", on);
   document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("on",

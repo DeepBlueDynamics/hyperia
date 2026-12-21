@@ -19,6 +19,7 @@
   ],
   "asarUnpack": [
     "**/node_modules/node-pty/**",
+    "**/node_modules/@deepbluedynamics/lume-*/**",
     "static/*.ico",
     "static/*.png"
   ],

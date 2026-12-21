@@ -14,7 +14,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use serde_json::{json, Map, Value};
 
 use crate::dashboard::DashboardState;
-use crate::telemetry::{FileOp, TelemetryEvent};
+use crate::telemetry::{FileOp, MetricSample, TelemetryEvent};
 
 const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const READ_TOOLS: [&str; 1] = ["Read"];
@@ -216,11 +216,144 @@ pub async fn post_logs(State(state): State<DashboardState>, headers: HeaderMap, 
 // TODO: claude_code.lines_of_code.count (type=added|removed) could feed
 // per-pane line totals once its temporality (delta vs cumulative) is pinned;
 // it has no file path, so it must not be turned into per-file edits.
-pub async fn post_metrics(headers: HeaderMap, _body: Bytes) -> (StatusCode, String) {
+fn dp_value(dp: &Value) -> Option<f64> {
+    if let Some(v) = dp.get("asDouble") {
+        if let Some(f) = v.as_f64() {
+            return Some(f);
+        }
+        if let Some(s) = v.as_str() {
+            if let Ok(f) = s.trim().parse::<f64>() {
+                return Some(f);
+            }
+        }
+    }
+    if let Some(v) = dp.get("asInt") {
+        if let Some(i) = v.as_i64() {
+            return Some(i as f64);
+        }
+        if let Some(f) = v.as_f64() {
+            return Some(f);
+        }
+        if let Some(s) = v.as_str() {
+            if let Ok(f) = s.trim().parse::<f64>() {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+fn dp_ts_ms(dp: &Value) -> u64 {
+    let raw = dp.get("timeUnixNano").or_else(|| dp.get("startTimeUnixNano"));
+    let nanos: Option<u128> = match raw {
+        Some(Value::String(s)) => s.trim().parse::<u128>().ok(),
+        Some(Value::Number(n)) => n.as_u64().map(|v| v as u128),
+        _ => None,
+    };
+    if let Some(ns) = nanos {
+        return (ns / 1_000_000) as u64;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn stringify_attrs(m: &Map<String, Value>) -> std::collections::HashMap<String, String> {
+    m.iter()
+        .filter_map(|(k, v)| match v {
+            Value::String(s) => Some((k.clone(), s.clone())),
+            Value::Number(n) => Some((k.clone(), n.to_string())),
+            Value::Bool(b) => Some((k.clone(), b.to_string())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Parse OTLP HTTP/JSON `resourceMetrics` into numeric `MetricSample` rows
+/// (gauges, sums, histograms) preserving `service.name`, `hyperia.pane`, and
+/// datapoint attributes.
+pub(crate) fn map_metrics(body: &Value) -> Vec<MetricSample> {
+    let mut out = Vec::new();
+    for rm in body.get("resourceMetrics").and_then(Value::as_array).into_iter().flatten() {
+        let res = attrs(rm.get("resource").and_then(|r| r.get("attributes")));
+        let service = text(&res, "service.name")
+            .or_else(|| text(&res, "container.name"))
+            .unwrap_or("unknown")
+            .to_string();
+        let pane_uid = text(&res, "hyperia.pane").unwrap_or("").to_string();
+        for sm in rm.get("scopeMetrics").and_then(Value::as_array).into_iter().flatten() {
+            for metric in sm.get("metrics").and_then(Value::as_array).into_iter().flatten() {
+                let Some(name) = metric.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let unit = metric.get("unit").and_then(Value::as_str).unwrap_or("").to_string();
+                for (kind, key) in [("gauge", "gauge"), ("sum", "sum")] {
+                    if let Some(dps) = metric.get(key).and_then(|g| g.get("dataPoints")).and_then(Value::as_array) {
+                        for dp in dps {
+                            let Some(value) = dp_value(dp) else { continue };
+                            let da = attrs(dp.get("attributes"));
+                            out.push(MetricSample {
+                                ts_ms: dp_ts_ms(dp),
+                                name: name.to_string(),
+                                unit: unit.clone(),
+                                kind: kind.to_string(),
+                                value,
+                                service: service.clone(),
+                                pane_uid: pane_uid.clone(),
+                                attrs: stringify_attrs(&da),
+                            });
+                        }
+                    }
+                }
+                if let Some(dps) = metric.get("histogram").and_then(|h| h.get("dataPoints")).and_then(Value::as_array) {
+                    for dp in dps {
+                        let sum = dp.get("sum").and_then(Value::as_f64);
+                        let count = match dp.get("count") {
+                            Some(Value::Number(n)) => n.as_u64(),
+                            Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+                            _ => None,
+                        };
+                        let value = match (sum, count) {
+                            (Some(s), Some(c)) if c > 0 => s / c as f64,
+                            (Some(s), _) => s,
+                            (None, Some(c)) => c as f64,
+                            (None, None) => continue,
+                        };
+                        let da = attrs(dp.get("attributes"));
+                        out.push(MetricSample {
+                            ts_ms: dp_ts_ms(dp),
+                            name: name.to_string(),
+                            unit: unit.clone(),
+                            kind: "histogram".to_string(),
+                            value,
+                            service: service.clone(),
+                            pane_uid: pane_uid.clone(),
+                            attrs: stringify_attrs(&da),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// POST /otel/v1/metrics — ingest OTLP/HTTP JSON metrics into `TelemetryStore`.
+pub async fn post_metrics(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, String) {
     if let Err(e) = check_json(&headers) {
         return e;
     }
-    (StatusCode::OK, "{}".into())
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return (StatusCode::BAD_REQUEST, "Bad OTLP metrics JSON".into());
+    };
+    let samples = map_metrics(&v);
+    let ingested = state.telemetry.record_metrics(samples);
+    (StatusCode::OK, json!({"ingested": ingested}).to_string())
 }
 
 #[cfg(test)]
@@ -334,5 +467,79 @@ mod tests {
         assert_eq!(check_json(&h).unwrap_err().0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         h.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
         assert!(check_json(&h).is_ok());
+    }
+
+    #[test]
+    fn otlp_metrics_ingests_gauge_sum_and_histogram() {
+        let payload = json!({
+            "resourceMetrics": [{
+                "resource": {
+                    "attributes": [
+                        kv("service.name", json!({"stringValue": "claude-code"})),
+                        kv("hyperia.pane", json!({"stringValue": "pane-m1"}))
+                    ]
+                },
+                "scopeMetrics": [{
+                    "metrics": [
+                        {
+                            "name": "cpu.utilization",
+                            "unit": "%",
+                            "gauge": {
+                                "dataPoints": [
+                                    {"timeUnixNano": "1700000000000000000", "asDouble": 42.5},
+                                    {"timeUnixNano": "1700000005000000000", "asDouble": 55.0}
+                                ]
+                            }
+                        },
+                        {
+                            "name": "claude_code.lines_of_code.count",
+                            "unit": "1",
+                            "sum": {
+                                "dataPoints": [
+                                    {
+                                        "timeUnixNano": "1700000001000000000",
+                                        "asInt": "128",
+                                        "attributes": [kv("type", json!({"stringValue": "added"}))]
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "name": "http.request.duration",
+                            "unit": "ms",
+                            "histogram": {
+                                "dataPoints": [
+                                    {"timeUnixNano": "1700000002000000000", "sum": 300.0, "count": "3"}
+                                ]
+                            }
+                        }
+                    ]
+                }]
+            }]
+        });
+        let samples = map_metrics(&payload);
+        assert_eq!(samples.len(), 4);
+        assert_eq!(samples[0].service, "claude-code");
+        assert_eq!(samples[0].pane_uid, "pane-m1");
+        assert_eq!(samples[0].ts_ms, 1_700_000_000_000);
+        assert!((samples[0].value - 42.5).abs() < 1e-6);
+        assert_eq!(samples[2].name, "claude_code.lines_of_code.count");
+        assert!((samples[2].value - 128.0).abs() < 1e-6);
+        assert_eq!(samples[2].attrs.get("type").map(String::as_str), Some("added"));
+        assert_eq!(samples[3].kind, "histogram");
+        assert!((samples[3].value - 100.0).abs() < 1e-6);
+        let store = crate::telemetry::TelemetryStore::new();
+        assert_eq!(store.record_metrics(samples), 4);
+        let q = store.query_metrics(&crate::telemetry::MetricQuery {
+            name: Some("cpu".into()),
+            ..Default::default()
+        });
+        assert_eq!(q.matched, 2);
+        assert_eq!(q.series.len(), 1);
+        assert!((q.series[0].latest - 55.0).abs() < 1e-6);
+        assert_eq!(q.series[0].series, vec![42.5, 55.0]);
+    }
+    #[allow(dead_code)]
+    fn _eof_placeholder() {
     }
 }

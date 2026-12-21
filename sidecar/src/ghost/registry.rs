@@ -160,6 +160,9 @@ impl ToolRegistry {
         defs.push(docker_run_def());
         defs.push(help_def());
         defs.push(tool_mount_def());
+        defs.push(tool_mount_update_def());
+        defs.push(tool_mount_read_def());
+        defs.push(tui_chart_def());
         defs.push(spoken_summary_def());
         let dynamic = self.dynamic.lock().unwrap();
         for dt in dynamic.iter() {
@@ -1401,6 +1404,44 @@ impl ToolRegistry {
                     Err(e) => format!("Error: {e}"),
                 };
             }
+            "telemetry_query" => {
+                let url = format!("{}/api/telemetry/query", base);
+                let payload = serde_json::json!({
+                    "kind": input["kind"].as_str().unwrap_or("summary"),
+                    "name": input["name"].as_str(),
+                    "service": input["service"].as_str(),
+                    "pane": input["pane"].as_str(),
+                    "since_ms": input["since_ms"].as_u64(),
+                    "limit": input["limit"].as_u64(),
+                    "sql": input["sql"].as_str(),
+                });
+                return match self
+                    .client
+                    .post(&url)
+                    .json(&payload)
+                    .timeout(std::time::Duration::from_secs(15))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => resp.text().await.unwrap_or_else(|e| format!("Error: {e}")),
+                    Err(e) => format!("Error: {e}"),
+                };
+            }
+            "tool_mount_read" => {
+                let id = input["id"].as_str().unwrap_or("").trim();
+                if id.is_empty() {
+                    return "Error: tool_mount_read requires 'id'.".into();
+                }
+                return match self.widget_store.get_state(id) {
+                    Ok(state) => serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "id": id,
+                        "state": state,
+                    }))
+                    .unwrap_or_else(|_| "{}".into()),
+                    Err(e) => format!("Error ({}): {}", e.status_code(), e),
+                };
+            }
             "web_read" => {
                 let id_or_url = input["id"].as_str().or_else(|| input["url"].as_str()).unwrap_or("");
                 let url = format!(
@@ -2189,12 +2230,65 @@ fn tool_mount_def() -> ToolDef {
                 "data":   { "type": "object", "description": "Map of key → JSON value the widget may fetch via /widget/<id>/data?key=<key>. Optional; defaults to empty.", "additionalProperties": true },
                 "exposes": { "type": "array", "items": { "type": "string" }, "description": "Allowlist of `data` keys the widget may fetch. Defaults to empty (no data access)." },
                 "permits": { "type": "array", "items": { "type": "string" }, "description": "Allowlist of action names the widget may queue back to you. Defaults to empty (display-only)." },
-                "height":  { "type": "integer", "description": "Initial pixel height of the widget container in the scrollback. Default 320." }
+                "height":  { "type": "integer", "description": "Initial pixel height of the widget container in inline mode. Default 320." },
+                "surface": { "type": "string", "enum": ["inline", "pane", "sticky"], "description": "Presentation tier: 'pane' opens as its own full Hyperia WebPane (recommended for dashboards, editors, prototypes); 'sticky' pops out as a floating sticky; 'inline' docks above the chat terminal (default)." },
+                "agent_readable": { "type": "boolean", "description": "Eyes-off by default (false). Set true only when the widget should opt into reporting structured state readable via tool_mount_read." }
             },
             "required": ["name", "srcdoc"]
         }),
     }
 }
+
+fn tool_mount_update_def() -> ToolDef {
+    ToolDef {
+        name: "tool_mount_update".into(),
+        description: "Push live data updates to an already-mounted widget (`id` from tool_mount). Widgets receive updates instantaneously via `window.hyperiaWidget.onUpdate((data, version) => ...)` or `/api/ghost/widget/<id>/all`.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "id":     { "type": "string", "description": "Mount id returned by tool_mount (e.g. 'm-...')" },
+                "data":   { "type": "object", "description": "Key-value JSON map merged into the widget's exposed data", "additionalProperties": true },
+                "expose": { "type": "boolean", "description": "Automatically add new keys in `data` to the mount's `exposes` allowlist (default true)" }
+            },
+            "required": ["id", "data"]
+        }),
+    }
+}
+
+fn tool_mount_read_def() -> ToolDef {
+    ToolDef {
+        name: "tool_mount_read".into(),
+        description: "Read structured state reported by a mounted widget via `window.hyperiaWidget.reportState(state)`. Returns 403 unless the widget was explicitly mounted with `agent_readable: true` (eyes-off by default).".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Mount id returned by tool_mount" }
+            },
+            "required": ["id"]
+        }),
+    }
+}
+
+fn tui_chart_def() -> ToolDef {
+    ToolDef {
+        name: "tui_chart".into(),
+        description: "Render a Tier 1 inline TUI visualization (Unicode sparkline, horizontal bar chart, or compact aligned table) directly inside the Ghost chat transcript so it scrolls naturally with the conversation in both Electron and CLI/SSH.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "title":  { "type": "string", "description": "Short chart/table title" },
+                "kind":   { "type": "string", "enum": ["sparkline", "bar", "table"], "description": "Chart style: 'sparkline' (series of numbers), 'bar' (labeled horizontal bars), or 'table' (headers + rows)" },
+                "unit":   { "type": "string", "description": "Optional unit suffix (e.g. '%', 'ms', 'KB')" },
+                "values": { "type": "array", "items": { "type": "number" }, "description": "Numeric series for 'sparkline'" },
+                "items":  { "type": "array", "items": { "type": "object", "properties": { "label": { "type": "string" }, "value": { "type": "number" } } }, "description": "Labeled bars [{label, value}] for 'bar'" },
+                "headers": { "type": "array", "items": { "type": "string" }, "description": "Column headers for 'table'" },
+                "rows":   { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "Row cells for 'table'" }
+            },
+            "required": ["title", "kind"]
+        }),
+    }
+}
+
 
 fn builtin_tool_defs() -> Vec<ToolDef> {
     let defs: Vec<serde_json::Value> = serde_json::from_value(serde_json::json!([
@@ -2703,6 +2797,22 @@ fn builtin_tool_defs() -> Vec<ToolDef> {
                     "id": { "type": "string", "description": "Saved page ~id or URL" }
                 },
                 "required": ["id"]
+            }
+        },
+        {
+            "name": "telemetry_query",
+            "description": "Query live structured Hyperia host telemetry: window/pane rollups, OTLP numeric metrics series (`POST /otel/v1/metrics`), and read-only Lume TI SQL (`kind: 'lume_sql'`). Always pair visual telemetry panes with structured queries.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["summary", "metrics", "lume_sql"], "description": "'summary' (default: rollups + metric series + Lume status), 'metrics' (filtered OTLP numeric series), or 'lume_sql' (read-only Lume TI SQL)" },
+                    "name": { "type": "string", "description": "Optional substring filter on metric name (e.g. 'cpu', 'lines_of_code')" },
+                    "service": { "type": "string", "description": "Optional substring filter on OTLP service.name / container name" },
+                    "pane": { "type": "string", "description": "Optional pane UID or prefix filter" },
+                    "since_ms": { "type": "integer", "description": "Optional epoch-ms lower bound" },
+                    "limit": { "type": "integer", "description": "Max raw samples to return (default 50..200)" },
+                    "sql": { "type": "string", "description": "Read-only SELECT/WITH/SHOW/EXPLAIN query when kind='lume_sql'" }
+                }
             }
         },
         {

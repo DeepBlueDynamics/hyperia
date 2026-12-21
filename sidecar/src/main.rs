@@ -30,6 +30,7 @@ mod deck_health;
 mod perms;
 mod process;
 mod host_telemetry;
+mod lume_cli;
 mod lume_store;
 mod screen;
 mod stream;
@@ -5561,6 +5562,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/radio/log", axum::routing::get(radio_log::get_log))
         .route("/api/radio/audio/{id}", axum::routing::get(radio_log::get_audio))
         .route("/api/telemetry/snapshot", axum::routing::get(dashboard::get_telemetry_snapshot))
+        .route("/api/telemetry/metrics", axum::routing::get(dashboard::get_telemetry_metrics))
+        .route("/api/telemetry/query", axum::routing::post(dashboard::post_telemetry_query))
+        .route("/api/lume/status", axum::routing::get(lume_cli::get_lume_status))
         .route("/api/telemetry/toggle", axum::routing::post(dashboard::post_telemetry_toggle))
         .route("/api/telemetry/reset", axum::routing::post(dashboard::post_telemetry_reset))
         .route("/api/telemetry/event", axum::routing::post(dashboard::post_telemetry_event))
@@ -5602,9 +5606,19 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/ghost/continue", axum::routing::post(ghost::api::ghost_continue))
         .route("/api/ghost/reset", axum::routing::post(ghost::api::ghost_reset))
         .route("/api/ghost/window-closed", axum::routing::post(ghost::api::ghost_window_closed))
-        // Widget data + action endpoints back the tool_mount SSE event.
-        .route("/api/ghost/widget/{id}/data", axum::routing::get(ghost::api::ghost_widget_data))
+        // Widget data + action + live-update + full-pane endpoints back tool_mount.
+        .route(
+            "/api/ghost/widget/{id}/data",
+            axum::routing::get(ghost::api::ghost_widget_data).post(ghost::api::ghost_widget_update_data),
+        )
+        .route("/api/ghost/widget/{id}/all", axum::routing::get(ghost::api::ghost_widget_all_data))
         .route("/api/ghost/widget/{id}/action", axum::routing::post(ghost::api::ghost_widget_action))
+        .route(
+            "/api/ghost/widget/{id}/state",
+            axum::routing::get(ghost::api::ghost_widget_get_state).post(ghost::api::ghost_widget_post_state),
+        )
+        .route("/api/ghost/widget/{id}/page", axum::routing::get(ghost::api::ghost_widget_page))
+        .route("/api/ghost/widgets", axum::routing::get(ghost::api::ghost_widget_list))
         // Capabilities probe — boot-level decision for the shell page.
         .route("/api/ghost/capabilities", axum::routing::get(ghost::api::ghost_capabilities))
         // Bootstub — Level-0 micro-agent for the no-model-wired case.

@@ -234,11 +234,13 @@ export default class Term extends React.PureComponent<
       srcdoc: string;
       height: number;
       collapsed: boolean;
+      agentReadable?: boolean;
     } | null;
   }
 > {
   termRef: HTMLElement | null;
   termWrapperRef: HTMLElement | null;
+  widgetIframeRef: HTMLIFrameElement | null = null;
   termOptions: ITerminalOptions;
   disposableListeners: IDisposable[];
   defaultBellSound: HTMLAudioElement | null;
@@ -321,6 +323,7 @@ export default class Term extends React.PureComponent<
       srcdoc: string;
       height: number;
       collapsed: boolean;
+      agentReadable?: boolean;
     } | null
   };
 
@@ -439,6 +442,28 @@ export default class Term extends React.PureComponent<
         ipcRenderer.send('remove-profile', name.trim());
       },
       onToolMount: (m) => {
+        const port = (window as any).__hyperiaSidecarPort || 9800;
+        const pageUrl = `http://127.0.0.1:${port}/api/ghost/widget/${encodeURIComponent(m.id)}/page`;
+        const surface = String(m.surface || 'inline').toLowerCase();
+        if (surface === 'pane') {
+          rpc.emitter.emit('open web pane req', {url: pageUrl, isAgentInitiated: true});
+          return;
+        }
+        if (surface === 'sticky') {
+          void fetch(`http://127.0.0.1:${port}/api/notes`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              name: m.name || 'Hyperia Widget',
+              content: m.srcdoc,
+              language: 'html',
+              open: true
+            })
+          }).catch(() => {
+            rpc.emitter.emit('open web pane req', {url: pageUrl, isAgentInitiated: true});
+          });
+          return;
+        }
         const clampedH = Math.max(96, Math.min(420, Number(m.height) || 240));
         this.setState({
           mountedWidget: {
@@ -446,11 +471,82 @@ export default class Term extends React.PureComponent<
             name: m.name || 'Widget',
             srcdoc: m.srcdoc,
             height: clampedH,
-            collapsed: false
+            collapsed: false,
+            agentReadable: Boolean(m.agent_readable)
           }
         });
+      },
+      onToolMountUpdate: (upd) => {
+        const cur = this.state.mountedWidget;
+        if (cur && (!upd.id || cur.id === upd.id) && this.widgetIframeRef?.contentWindow) {
+          this.widgetIframeRef.contentWindow.postMessage(
+            {type: 'hyperia:widget:update', id: upd.id, version: upd.version, data: upd.data},
+            '*'
+          );
+        }
       }
     });
+  };
+
+  private handleWidgetMessage = (ev: MessageEvent) => {
+    const cur = this.state.mountedWidget;
+    if (!cur || !this.widgetIframeRef?.contentWindow || ev.source !== this.widgetIframeRef.contentWindow) return;
+    const d = ev.data;
+    if (!d || typeof d !== 'object' || d.type !== 'hyperia:widget:req') return;
+    const reqId = String(d.reqId || '');
+    const mountId = String(d.mountId || cur.id || '');
+    if (!reqId || !mountId || mountId !== cur.id) return;
+    const op = String(d.op || '');
+    const payload = d.payload && typeof d.payload === 'object' ? d.payload : {};
+    const port = (window as any).__hyperiaSidecarPort || 9800;
+    const base = `http://127.0.0.1:${port}/api/ghost/widget/${encodeURIComponent(mountId)}`;
+    const reply = (ok: boolean, result?: unknown, error?: string) => {
+      try {
+        this.widgetIframeRef?.contentWindow?.postMessage(
+          {type: 'hyperia:widget:res', reqId, ok, result, error},
+          '*'
+        );
+      } catch {
+        /* iframe gone */
+      }
+    };
+    void (async () => {
+      try {
+        if (op === 'getData') {
+          const r = await fetch(`${base}/data?key=${encodeURIComponent(String(payload.key || ''))}`);
+          const j = await r.json();
+          if (r.ok && j.ok) reply(true, j.value);
+          else reply(false, undefined, j?.error || `HTTP ${r.status}`);
+        } else if (op === 'getAllData') {
+          const r = await fetch(`${base}/all`);
+          const j = await r.json();
+          if (r.ok && j.ok) reply(true, j);
+          else reply(false, undefined, j?.error || `HTTP ${r.status}`);
+        } else if (op === 'action') {
+          const r = await fetch(`${base}/action`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({action: String(payload.action || ''), args: payload.args ?? null})
+          });
+          const j = await r.json();
+          if (r.ok && j.ok) reply(true, j);
+          else reply(false, undefined, j?.error || `HTTP ${r.status}`);
+        } else if (op === 'state') {
+          const r = await fetch(`${base}/state`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({state: payload.state ?? null})
+          });
+          const j = await r.json();
+          if (r.ok && j.ok) reply(true, j);
+          else reply(false, undefined, j?.error || `HTTP ${r.status}`);
+        } else {
+          reply(false, undefined, `unknown widget op: ${op}`);
+        }
+      } catch (e: any) {
+        reply(false, undefined, String(e?.message || e || 'widget bridge error'));
+      }
+    })();
   };
 
   private detachPickerTui = () => {
@@ -1373,6 +1469,7 @@ export default class Term extends React.PureComponent<
     });
 
     window.addEventListener('resize', this.onWindowResize);
+    window.addEventListener('message', this.handleWidgetMessage);
     rpc.on('move', this.onWindowMove);
 
     this.dprUpdateHandler = () => {
@@ -3219,6 +3316,7 @@ export default class Term extends React.PureComponent<
     rpc.removeListener('session-cd-reply', this.handleSessionCdReply);
 
     window.removeEventListener('resize', this.onWindowResize);
+    window.removeEventListener('message', this.handleWidgetMessage);
     rpc.removeListener('move', this.onWindowMove);
     if (this.dprMediaQuery && this.dprUpdateHandler) {
       this.dprMediaQuery.removeEventListener('change', this.dprUpdateHandler);
@@ -3844,8 +3942,28 @@ export default class Term extends React.PureComponent<
         {this.state.mountedWidget && (
           <div className="hy-ghost-widget">
             <div className="hy-ghost-widget-bar">
-              <span className="hy-ghost-widget-title">🧩 {this.state.mountedWidget.name}</span>
+              <span className="hy-ghost-widget-title">
+                🧩 {this.state.mountedWidget.name}
+                <span style={{opacity: 0.65, fontSize: '11px', marginLeft: '8px'}}>
+                  {this.state.mountedWidget.agentReadable ? '👁 readable' : '🔒 eyes-off'}
+                </span>
+              </span>
               <span className="hy-ghost-widget-actions">
+                <button
+                  type="button"
+                  className="hy-ghost-widget-btn"
+                  onClick={() => {
+                    const w = this.state.mountedWidget;
+                    if (!w) return;
+                    const port = (window as any).__hyperiaSidecarPort || 9800;
+                    const pageUrl = `http://127.0.0.1:${port}/api/ghost/widget/${encodeURIComponent(w.id)}/page`;
+                    rpc.emitter.emit('open web pane req', {url: pageUrl});
+                    this.setState({mountedWidget: null});
+                  }}
+                  title="Promote widget to its own full Hyperia pane"
+                >
+                  Open in Pane
+                </button>
                 <button
                   type="button"
                   className="hy-ghost-widget-btn"
@@ -3871,6 +3989,9 @@ export default class Term extends React.PureComponent<
             </div>
             {!this.state.mountedWidget.collapsed && (
               <iframe
+                ref={(el) => {
+                  this.widgetIframeRef = el;
+                }}
                 key={this.state.mountedWidget.id || this.state.mountedWidget.name}
                 title={this.state.mountedWidget.name}
                 sandbox="allow-scripts"

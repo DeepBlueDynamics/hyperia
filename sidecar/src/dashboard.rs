@@ -317,6 +317,88 @@ pub async fn post_telemetry_event(
     }
 }
 
+/// GET /api/telemetry/metrics?name=&service=&pane=&since_ms=&limit=
+pub async fn get_telemetry_metrics(
+    State(state): State<DashboardState>,
+    axum::extract::Query(q): axum::extract::Query<crate::telemetry::MetricQuery>,
+) -> axum::Json<crate::telemetry::MetricQueryResult> {
+    axum::Json(state.telemetry.query_metrics(&q))
+}
+
+#[derive(Deserialize)]
+pub struct TelemetryQueryRequest {
+    #[serde(default = "default_query_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub pane: Option<String>,
+    #[serde(default)]
+    pub since_ms: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub sql: Option<String>,
+}
+
+fn default_query_kind() -> String {
+    "summary".into()
+}
+
+/// POST /api/telemetry/query — structured telemetry query broker supporting:
+///   - `kind: "summary"`  → window rollup + per-pane counts + metric series + Lume binary status
+///   - `kind: "metrics"`  → filtered OTLP metric series & samples
+///   - `kind: "lume_sql"` → strictly read-only SQL via host `@deepbluedynamics/lume` TI binary
+pub async fn post_telemetry_query(
+    State(state): State<DashboardState>,
+    axum::Json(req): axum::Json<TelemetryQueryRequest>,
+) -> (StatusCode, axum::Json<serde_json::Value>) {
+    match req.kind.trim().to_ascii_lowercase().as_str() {
+        "metrics" => {
+            let res = state.telemetry.query_metrics(&crate::telemetry::MetricQuery {
+                name: req.name,
+                service: req.service,
+                pane: req.pane,
+                since_ms: req.since_ms,
+                limit: req.limit,
+            });
+            (StatusCode::OK, axum::Json(serde_json::json!({ "ok": true, "kind": "metrics", "data": res })))
+        }
+        "lume_sql" => {
+            let sql = req.sql.as_deref().unwrap_or("");
+            match crate::lume_cli::ti_query(sql, None).await {
+                Ok(data) => (StatusCode::OK, axum::Json(serde_json::json!({ "ok": true, "kind": "lume_sql", "data": data }))),
+                Err(err) => (StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({ "ok": false, "kind": "lume_sql", "error": err }))),
+            }
+        }
+        _ => {
+            let window = state.telemetry.snapshot_json("window", None);
+            let panes = state.telemetry.snapshot_json("pane", req.pane.as_deref());
+            let metrics = state.telemetry.query_metrics(&crate::telemetry::MetricQuery {
+                name: req.name,
+                service: req.service,
+                pane: req.pane,
+                since_ms: req.since_ms,
+                limit: Some(req.limit.unwrap_or(50).min(200)),
+            });
+            let lume = crate::lume_cli::probe_status().await;
+            (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({
+                    "ok": true,
+                    "kind": "summary",
+                    "window": window,
+                    "panes": panes,
+                    "metrics": metrics,
+                    "lume": lume,
+                })),
+            )
+        }
+    }
+}
+
 // Helper to query and construct the system diagnostic snapshot
 async fn get_status_data(client: &reqwest::Client) -> serde_json::Value {
     let raw_cfg: serde_json::Value = crate::util::read_shared_config().unwrap_or(serde_json::Value::Null);

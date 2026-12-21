@@ -261,6 +261,66 @@ pub struct TelemetryStore {
     /// dashboard's file view. None in tests. Separate mutex so disk I/O never
     /// blocks `inner` lock holders.
     journal: Option<Arc<Mutex<JournalWriter>>>,
+    /// OTLP numeric metric samples ring (cap MAX_METRIC_SAMPLES).
+    metrics: Arc<Mutex<std::collections::VecDeque<MetricSample>>>,
+}
+
+const MAX_METRIC_SAMPLES: usize = 4000;
+
+/// One numeric metric datapoint ingested via OTLP `/otel/v1/metrics` or local probes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetricSample {
+    pub ts_ms: u64,
+    pub name: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub kind: String,
+    pub value: f64,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub pane_uid: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub attrs: HashMap<String, String>,
+}
+
+/// Filter parameters for querying stored numeric metrics.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MetricQuery {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub pane: Option<String>,
+    #[serde(default)]
+    pub since_ms: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricSeriesSummary {
+    pub name: String,
+    pub unit: String,
+    pub service: String,
+    pub count: usize,
+    pub latest: f64,
+    pub min: f64,
+    pub max: f64,
+    pub avg: f64,
+    pub latest_ts_ms: u64,
+    /// Up to the last 32 numeric values in chronological order (sparkline-ready).
+    pub series: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricQueryResult {
+    pub total_stored: usize,
+    pub matched: usize,
+    pub series: Vec<MetricSeriesSummary>,
+    pub samples: Vec<MetricSample>,
 }
 
 const MAX_TOUCHED: usize = 5000;
@@ -280,6 +340,7 @@ impl TelemetryStore {
             })),
             touched: Arc::new(Mutex::new(HashMap::new())),
             journal: None,
+            metrics: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         }
     }
 
@@ -414,7 +475,110 @@ impl TelemetryStore {
         store.panes.clear();
         store.recent.clear();
         store.recent_files.clear();
+        drop(store);
+        self.metrics.lock().unwrap().clear();
     }
+
+    /// Record a batch of numeric OTLP metric samples.
+    pub fn record_metrics(&self, samples: Vec<MetricSample>) -> usize {
+        if samples.is_empty() || !self.is_enabled() {
+            return 0;
+        }
+        let mut ring = self.metrics.lock().unwrap();
+        let n = samples.len();
+        for s in samples {
+            if ring.len() >= MAX_METRIC_SAMPLES {
+                ring.pop_front();
+            }
+            ring.push_back(s);
+        }
+        n
+    }
+
+    /// Query stored numeric metrics with optional name/service/pane/time filters
+    /// and return both aggregated sparkline-ready series and raw samples.
+    pub fn query_metrics(&self, q: &MetricQuery) -> MetricQueryResult {
+        let ring = self.metrics.lock().unwrap();
+        let total_stored = ring.len();
+        let name_q = q.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase());
+        let svc_q = q.service.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase());
+        let pane_q = q.pane.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+
+        let matched_all: Vec<&MetricSample> = ring
+            .iter()
+            .filter(|s| {
+                if let Some(since) = q.since_ms {
+                    if s.ts_ms < since {
+                        return false;
+                    }
+                }
+                if let Some(ref nf) = name_q {
+                    if !s.name.to_ascii_lowercase().contains(nf.as_str()) {
+                        return false;
+                    }
+                }
+                if let Some(ref sf) = svc_q {
+                    if !s.service.to_ascii_lowercase().contains(sf.as_str()) {
+                        return false;
+                    }
+                }
+                if let Some(pf) = pane_q {
+                    if s.pane_uid != pf && !s.pane_uid.starts_with(pf) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let matched = matched_all.len();
+        let mut grouped: HashMap<(String, String), Vec<&MetricSample>> = HashMap::new();
+        for s in &matched_all {
+            grouped.entry((s.name.clone(), s.service.clone())).or_default().push(*s);
+        }
+        let mut series: Vec<MetricSeriesSummary> = grouped
+            .into_iter()
+            .map(|((name, service), pts)| {
+                let mut min = f64::INFINITY;
+                let mut max = f64::NEG_INFINITY;
+                let mut sum = 0.0;
+                for p in &pts {
+                    if p.value < min { min = p.value; }
+                    if p.value > max { max = p.value; }
+                    sum += p.value;
+                }
+                let latest_pt = pts.last().unwrap();
+                let count = pts.len();
+                let tail_start = count.saturating_sub(32);
+                let vals: Vec<f64> = pts[tail_start..].iter().map(|p| p.value).collect();
+                MetricSeriesSummary {
+                    name,
+                    unit: latest_pt.unit.clone(),
+                    service,
+                    count,
+                    latest: latest_pt.value,
+                    min: if min.is_finite() { min } else { 0.0 },
+                    max: if max.is_finite() { max } else { 0.0 },
+                    avg: if count > 0 { sum / count as f64 } else { 0.0 },
+                    latest_ts_ms: latest_pt.ts_ms,
+                    series: vals,
+                }
+            })
+            .collect();
+        series.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.service.cmp(&b.service)));
+
+        let sample_start = matched.saturating_sub(limit);
+        let samples: Vec<MetricSample> = matched_all[sample_start..].iter().map(|s| (*s).clone()).collect();
+
+        MetricQueryResult {
+            total_stored,
+            matched,
+            series,
+            samples,
+        }
+    }
+
 
     /// JSON snapshot at requested level.
     pub fn snapshot_json(&self, level: &str, pane_uid: Option<&str>) -> serde_json::Value {

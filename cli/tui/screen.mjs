@@ -188,7 +188,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		return {grid, hits}
 	}
 	const picker = s.mode === 'pick', chat = s.mode === 'chat'
-	const cfgMode = s.mode === 'config' || s.mode === 'provider' || s.mode === 'hertz' || s.mode === 'services' || s.mode === 'add_profile' || s.mode === 'sessions'
+	const cfgMode = s.mode === 'config' || s.mode === 'provider' || s.mode === 'hertz' || s.mode === 'services' || s.mode === 'add_profile' || s.mode === 'sessions' || s.mode === 'monitor'
 	const edit = !chat && !picker && !cfgMode
 	const selected = s.selected ?? 5
 	const large = h >= 27 && w >= 41
@@ -475,7 +475,8 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				: (s.addProfile?.kind === 'shell' ? 'Hyperia  /  Add Shell' : 'Hyperia  /  Add Agent'))
 				: s.mode === 'provider' ? 'Hyperia  /  Ghost Provider'
 					: s.mode === 'hertz' ? 'Hyperia  /  Hertz Pi'
-						: 'Hyperia  /  Services'
+						: s.mode === 'monitor' ? 'Hyperia  /  Telemetry Monitor'
+							: 'Hyperia  /  Services'
 		if (h >= 14) {
 			put(inset, 0, backLabel, C.dim)
 			link(inset, 0, backLabel.length, 'back')
@@ -671,6 +672,79 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				if (c.hertzSsh && y < base - 1) {
 					putCol(y++, 'SSH tunnel:', C.dim)
 					if (y < base - 1) putCol(y++, c.hertzSsh, C.blue)
+				}
+			}
+		} else if (s.mode === 'monitor') {
+			const mon = s.monitor || {}
+			const data = mon.data || null
+			const lume = data?.lume || null
+			const lumeBadge = lume?.available
+				? `● ${lume.version || 'lume'}`
+				: '○ Embedded BM25'
+			putCol(y++, `📊 Live Telemetry Monitor · ${lumeBadge}${mon.updatedAt ? ' · ' + mon.updatedAt : ''}`, C.mint, undefined, true)
+			if (large && y < base - 2) y++
+			if (mon.loading && !data) {
+				y = putLoader(y, 'Querying host telemetry & OTLP metrics…')
+			} else if (mon.error && !data) {
+				putCol(y++, `! ${mon.error}`, C.red)
+			} else {
+				const win = data?.window || {}
+				const tokIn = Number(win.tokens_in || 0)
+				const tokOut = Number(win.tokens_out || 0)
+				const tokCache = Number(win.tokens_cache || 0)
+				const edits = Number(win.file_edits || 0)
+				const added = Number(win.lines_added || 0)
+				const removed = Number(win.lines_removed || 0)
+				const rxKb = ((Number(win.net_inbound_bytes || 0)) / 1024).toFixed(1)
+				const txKb = ((Number(win.net_outbound_bytes || 0)) / 1024).toFixed(1)
+				if (y < base - 2) {
+					putCol(y++, `Tokens ${tokIn}/${tokOut} (cache ${tokCache}) · Edits ${edits} (+${added} -${removed}) · Net ↓${rxKb} ↑${txKb}KB`, C.ink)
+				}
+				const series = Array.isArray(data?.metrics?.series) ? data.metrics.series : []
+				if (y < base - 2) {
+					y++
+					putCol(y++, `OTLP Metrics (${series.length} series · ${Number(data?.metrics?.total_stored || 0)} samples)`, C.blue, undefined, true)
+				}
+				if (!series.length && y < base - 2) {
+					putCol(y++, 'No OTLP metric samples yet (POST /otel/v1/metrics).', C.dim)
+				} else {
+					const sparks = '▁▂▃▄▅▆▇█'
+					for (const sr of series.slice(0, 6)) {
+						if (y >= base - 2) break
+						const pts = Array.isArray(sr.series) ? sr.series : []
+						const lo = Number(sr.min ?? 0), hi = Number(sr.max ?? lo), span = Math.max(hi - lo, 1e-9)
+						const graph = pts.map(v => sparks[Math.max(0, Math.min(7, Math.round(((v - lo) / span) * 7)))]).join('')
+						const unit = sr.unit ? ' ' + sr.unit : ''
+						const svc = sr.service ? ` [${sr.service}]` : ''
+						putCol(y++, `${clip(sr.name, 26).padEnd(26)}  ${graph.padEnd(16)}  ${Number(sr.latest || 0).toFixed(1)}${unit}${svc}`, C.mint)
+					}
+				}
+				const panesObj = data?.panes && typeof data.panes === 'object' ? data.panes : {}
+				const paneRows = Object.entries(panesObj)
+				if (y < base - 2) {
+					y++
+					putCol(y++, `Active Panes (${paneRows.length})`, C.blue, undefined, true)
+				}
+				if (!paneRows.length && y < base - 2) {
+					putCol(y++, 'No pane telemetry recorded yet.', C.dim)
+				} else {
+					for (const [uid, pm] of paneRows.slice(0, 5)) {
+						if (y >= base - 2) break
+						const pEdits = Number(pm?.file_edits || 0)
+						const pAdd = Number(pm?.lines_added || 0)
+						const pRem = Number(pm?.lines_removed || 0)
+						const pTok = Number(pm?.tokens_in || 0) + Number(pm?.tokens_out || 0)
+						putCol(y++, `${clip(uid, 14).padEnd(14)}  edits:${String(pEdits).padEnd(4)} +${pAdd}/-${pRem}  tokens:${pTok}`, C.dim)
+					}
+				}
+				if (y < base - 1) {
+					y++
+					const rx = centeredText ? start + max(0, floor((bodyWidth - 11) / 2)) : start
+					if (y < base - 1) {
+						tip(rx, y, 'R', 'Refresh', false)
+						link(rx, y, 11, 'monitor_refresh')
+						y++
+					}
 				}
 			}
 		} else if (s.mode === 'services') {
@@ -1017,6 +1091,17 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				transcript.push({divider: lbl})
 				continue
 			}
+			if (kind === 'tui_block') {
+				if (transcript.length) transcript.push(null)
+				const title = safe(message.text || 'Chart')
+				const kindLbl = message.chartKind ? ` · ${safe(message.chartKind)}` : ''
+				transcript.push({tag: '📊', fg: C.mint, line: `${title}${kindLbl}`, content: C.mint})
+				const blockLines = Array.isArray(message.lines) && message.lines.length ? message.lines : ['(empty)']
+				for (const bl of blockLines) {
+					transcript.push({tag: '', fg: C.blue, line: clip(safe(bl), textW), content: C.ink})
+				}
+				continue
+			}
 			if (kind === 'thinking') {
 				if (transcript.length) transcript.push(null)
 				const rawText = message.text || (message.streaming ? 'Thinking…' : '')
@@ -1161,6 +1246,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? '↑↓ provider   Enter open   D --danger   Esc back' : '↑↓ model   L level   D --danger   P/B pull·build   Enter save   Esc providers')
 						: s.mode === 'hertz' ? 'M mint   R rotate   B bind   U url   Esc back'
 							: s.mode === 'services' ? 'R refresh   Esc back'
+								: s.mode === 'monitor' ? 'R refresh   Esc / q back'
 								: (s.mode === 'shell' || s.mode === 'agent') ? '↑↓/PgUp·Dn scroll   Ctrl+E edit   Enter open   Esc back'
 									: edit ? '↑↓ choose   Enter open   Esc back'
 								: working ? 'Esc interrupt'

@@ -286,6 +286,31 @@ function findSidecarBinary(): string | null {
   return null;
 }
 
+function findLumeBinary(): string | null {
+  const fromEnv = process.env.HYPERIA_LUME_BIN?.trim();
+  if (fromEnv) return fromEnv;
+  const target = `${process.platform}-${process.arch}`;
+  const binName = process.platform === 'win32' ? 'lume.exe' : 'lume';
+  try {
+    const pkgJson = require.resolve(`@deepbluedynamics/lume-${target}/package.json`);
+    const raw = resolve(pkgJson, '..', 'bin', binName);
+    const unpacked = raw.replace(/app\.asar([\\/])/i, 'app.asar.unpacked$1');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs') as typeof import('fs');
+    for (const candidate of [unpacked, raw]) {
+      try {
+        fs.accessSync(candidate);
+        return candidate;
+      } catch {
+        /* try next */
+      }
+    }
+  } catch {
+    /* optional platform package not installed yet */
+  }
+  return null;
+}
+
 function killExistingSidecars(): Promise<void> {
   // eslint-disable-next-line @typescript-eslint/no-shadow
   return new Promise((resolve) => {
@@ -365,10 +390,16 @@ async function spawnSidecar() {
   // (including XDG paths and the dev repo-local override). The sidecar must use
   // this exact path for settings writes so Electron's existing chokidar reload
   // sees the change.
-  isDev && console.log(`[sidecar] Spawning: ${sidecarPath} --port ${SIDECAR_PORT}`);
+  const lumeBin = findLumeBinary();
+  isDev && console.log(`[sidecar] Spawning: ${sidecarPath} --port ${SIDECAR_PORT}${lumeBin ? ` (lume=${lumeBin})` : ''}`);
   sidecarProcess = spawn(sidecarPath, ['--port', String(SIDECAR_PORT)], {
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: {...process.env, HYPERIA_SYSTEM_TOKEN: SYSTEM_TOKEN, HYPERIA_CONFIG_PATH: cfgPath}
+    env: {
+      ...process.env,
+      HYPERIA_SYSTEM_TOKEN: SYSTEM_TOKEN,
+      HYPERIA_CONFIG_PATH: cfgPath,
+      ...(lumeBin ? {HYPERIA_LUME_BIN: lumeBin} : {})
+    }
   });
 
   sidecarProcess.stdout?.on('data', (data: Buffer) => {

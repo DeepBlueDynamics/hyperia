@@ -893,22 +893,29 @@ After cleanup, reply to the human and end the turn."
                             .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                             .unwrap_or_default();
                         let height = input["height"].as_u64().unwrap_or(320) as u32;
+                        let surface = input["surface"].as_str().unwrap_or("inline").to_string();
+                        let agent_readable = input["agent_readable"].as_bool().unwrap_or(false);
 
                         let store = registry.widget_store();
                         let srcdoc_bytes = srcdoc.len();
-                        let mount_id = store.mount(
+                        let mount_id = store.mount_with_options(
                             widget_name.clone(),
                             &srcdoc,
                             data,
                             exposes.clone(),
                             permits.clone(),
+                            &surface,
+                            agent_readable,
                         );
+                        let bridged_srcdoc = super::widget::inject_widget_bridge(&mount_id, &srcdoc);
 
                         if let Some(meta) = store.meta(&mount_id) {
                             tracing::info!(
                                 target: "widget_mount",
                                 mount_id = %mount_id,
                                 name = %meta.name,
+                                surface = %meta.surface,
+                                agent_readable = meta.agent_readable,
                                 srcdoc_hash = %meta.srcdoc_hash,
                                 srcdoc_bytes = srcdoc_bytes,
                                 exposes = ?meta.exposes,
@@ -921,22 +928,65 @@ After cleanup, reply to the human and end the turn."
                             .send(GhostEvent::ToolMount {
                                 id: mount_id.clone(),
                                 name: widget_name,
-                                srcdoc,
+                                srcdoc: bridged_srcdoc,
                                 exposes,
                                 permits,
                                 height,
+                                surface: store.meta(&mount_id).map(|m| m.surface).unwrap_or(surface),
+                                agent_readable,
                             })
                             .await;
 
                         output = format!(
-                            "mounted widget {0} (display-only; agent continues immediately). \
-                             Widget fetches data via GET /api/ghost/widget/{0}/data?key=<key> and \
-                             may queue actions via POST /api/ghost/widget/{0}/action — you'll \
-                             see queued actions in your next turn as a [Meanwhile a widget \
-                             requested:] marker.",
-                            mount_id
+                            "mounted widget {0} (non-blocking; page_url=/api/ghost/widget/{0}/page, agent_readable={1}). \
+                             Widget can call window.hyperiaWidget.getData(key) / sendAction(action, args) / reportState(state) / onUpdate(fn) \
+                             (or fetch /api/ghost/widget/{0}/data|action). Use tool_mount_update(id=\"{0}\", data={{...}}) to push live updates.",
+                            mount_id, agent_readable
                         );
                     }
+                } else if tool.name == "tool_mount_update" {
+                    let mount_id = input["id"].as_str().unwrap_or("").trim().to_string();
+                    let patch: std::collections::HashMap<String, serde_json::Value> = input["data"]
+                        .as_object()
+                        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                        .unwrap_or_default();
+                    let expose = input["expose"].as_bool().unwrap_or(true);
+                    if mount_id.is_empty() || patch.is_empty() {
+                        output = "Error: tool_mount_update requires non-empty 'id' and 'data' object.".into();
+                    } else {
+                        match registry.widget_store().update_data(&mount_id, patch, expose) {
+                            Ok((version, data)) => {
+                                let _ = tx
+                                    .send(GhostEvent::ToolMountUpdate {
+                                        id: mount_id.clone(),
+                                        version,
+                                        data,
+                                    })
+                                    .await;
+                                output = format!("updated widget {} to version {}", mount_id, version);
+                            }
+                            Err(e) => {
+                                output = format!("Error ({}): {}", e.status_code(), e);
+                            }
+                        }
+                    }
+                } else if tool.name == "tui_chart" {
+                    let title = input["title"].as_str().unwrap_or("Chart").trim().to_string();
+                    let kind = input["kind"].as_str().unwrap_or("sparkline").trim().to_ascii_lowercase();
+                    let lines = render_tui_chart(&input);
+                    let _ = tx
+                        .send(GhostEvent::TuiBlock {
+                            title: title.clone(),
+                            kind: kind.clone(),
+                            lines: lines.clone(),
+                        })
+                        .await;
+                    output = format!(
+                        "rendered inline TUI {} '{}' ({} lines) in chat transcript.",
+                        kind,
+                        title,
+                        lines.len()
+                    );
                 } else {
                     // Closed-door call guard (plan §4.3.3): the model called a
                     // real catalog tool that is behind a closed door (saw the
@@ -1393,4 +1443,169 @@ fn close_door_result(
         door_state.live_tool_count(),
         door_state.cap()
     )
+}
+
+/// Render a Tier 1 inline TUI visualization (Unicode sparkline, horizontal bar
+/// chart, or compact aligned table) directly into terminal lines for `tui_chart`.
+fn render_tui_chart(input: &serde_json::Value) -> Vec<String> {
+    const SPARKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let kind = input["kind"].as_str().unwrap_or("sparkline").trim().to_ascii_lowercase();
+    let unit = input["unit"].as_str().unwrap_or("").trim();
+    let mut lines = Vec::new();
+    match kind.as_str() {
+        "bar" => {
+            let items = input["items"].as_array().cloned().unwrap_or_default();
+            let parsed: Vec<(String, f64)> = items
+                .iter()
+                .filter_map(|it| {
+                    let lbl = it["label"].as_str().unwrap_or("").trim().to_string();
+                    let val = it["value"].as_f64()?;
+                    Some((if lbl.is_empty() { "item".into() } else { lbl }, val))
+                })
+                .take(16)
+                .collect();
+            if parsed.is_empty() {
+                lines.push("(no data points)".into());
+                return lines;
+            }
+            let max_v = parsed.iter().map(|(_, v)| v.abs()).fold(0.0_f64, f64::max).max(1e-9);
+            let max_lbl = parsed.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(4).min(18);
+            for (lbl, val) in parsed {
+                let short: String = lbl.chars().take(max_lbl).collect();
+                let filled = ((val.max(0.0) / max_v) * 24.0).round() as usize;
+                let bar = "█".repeat(filled.min(24));
+                let pad = "░".repeat(24usize.saturating_sub(filled.min(24)));
+                let suffix = if unit.is_empty() { String::new() } else { format!(" {unit}") };
+                lines.push(format!("{:<w$}  {}{}  {:.1}{}", short, bar, pad, val, suffix, w = max_lbl));
+            }
+        }
+        "table" => {
+            let headers: Vec<String> = input["headers"]
+                .as_array()
+                .map(|a| a.iter().map(|v| v.as_str().unwrap_or("").trim().to_string()).collect())
+                .unwrap_or_default();
+            let rows: Vec<Vec<String>> = input["rows"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| {
+                            r.as_array().map(|cells| {
+                                cells
+                                    .iter()
+                                    .map(|c| match c {
+                                        serde_json::Value::String(s) => s.trim().to_string(),
+                                        other => other.to_string(),
+                                    })
+                                    .collect()
+                            })
+                        })
+                        .take(20)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ncols = headers.len().max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+            if ncols == 0 {
+                lines.push("(empty table)".into());
+                return lines;
+            }
+            let mut widths = vec![3usize; ncols];
+            for (i, h) in headers.iter().enumerate() {
+                widths[i] = widths[i].max(h.chars().count()).min(24);
+            }
+            for row in &rows {
+                for (i, cell) in row.iter().enumerate() {
+                    if i < ncols {
+                        widths[i] = widths[i].max(cell.chars().count()).min(24);
+                    }
+                }
+            }
+            let fmt_row = |cells: &[String]| -> String {
+                (0..ncols)
+                    .map(|i| {
+                        let c = cells.get(i).map(String::as_str).unwrap_or("");
+                        let clipped: String = c.chars().take(widths[i]).collect();
+                        format!("{:<w$}", clipped, w = widths[i])
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" │ ")
+            };
+            if !headers.is_empty() {
+                lines.push(fmt_row(&headers));
+                lines.push(
+                    widths
+                        .iter()
+                        .map(|w| "─".repeat(*w))
+                        .collect::<Vec<_>>()
+                        .join("─┼─"),
+                );
+            }
+            for row in &rows {
+                lines.push(fmt_row(row));
+            }
+        }
+        _ => {
+            let vals: Vec<f64> = input["values"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
+                .unwrap_or_default();
+            if vals.is_empty() {
+                lines.push("(no data points)".into());
+                return lines;
+            }
+            let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let span = (max - min).max(1e-9);
+            let spark: String = vals
+                .iter()
+                .map(|v| {
+                    let idx = (((v - min) / span) * 7.0).round().clamp(0.0, 7.0) as usize;
+                    SPARKS[idx]
+                })
+                .collect();
+            let last = *vals.last().unwrap();
+            let avg = vals.iter().sum::<f64>() / vals.len() as f64;
+            let suffix = if unit.is_empty() { String::new() } else { format!(" {unit}") };
+            lines.push(spark);
+            lines.push(format!(
+                "latest {:.1}{}  ·  min {:.1}  ·  avg {:.1}  ·  max {:.1}  (n={})",
+                last,
+                suffix,
+                min,
+                avg,
+                max,
+                vals.len()
+            ));
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tui_chart_tests {
+    use super::*;
+
+    #[test]
+    fn renders_sparkline_bar_and_table() {
+        let sp = render_tui_chart(&serde_json::json!({
+            "kind": "sparkline", "unit": "%", "values": [10.0, 30.0, 80.0, 50.0]
+        }));
+        assert_eq!(sp.len(), 2);
+        assert_eq!(sp[0].chars().count(), 4);
+        assert!(sp[1].contains("latest 50.0 %"));
+
+        let bar = render_tui_chart(&serde_json::json!({
+            "kind": "bar", "unit": "ms",
+            "items": [{"label": "api", "value": 120}, {"label": "db", "value": 60}]
+        }));
+        assert_eq!(bar.len(), 2);
+        assert!(bar[0].contains("█") && bar[0].contains("120.0 ms"));
+
+        let tbl = render_tui_chart(&serde_json::json!({
+            "kind": "table",
+            "headers": ["Pane", "Edits"],
+            "rows": [["main", "12"], ["ghost", "4"]]
+        }));
+        assert_eq!(tbl.len(), 4);
+        assert!(tbl[1].contains("─┼─"));
+    }
 }

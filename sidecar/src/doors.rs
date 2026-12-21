@@ -135,6 +135,7 @@ pub const DOORS: &[Door] = &[
             "shell_confirm",
             "auto_describe",
             "session_report",
+            "telemetry_query",
             "terminal_ui_key",
         ],
         mcp_tools: &[
@@ -272,7 +273,16 @@ pub const DOORS: &[Door] = &[
     Door {
         name: "ui",
         description: "Inline widgets: inputs, buttons, pickers, forms & tool mounts",
-        ghost_tools: &["show_input", "show_button", "show_picker", "show_form", "tool_mount"],
+        ghost_tools: &[
+            "show_input",
+            "show_button",
+            "show_picker",
+            "show_form",
+            "tool_mount",
+            "tool_mount_update",
+            "tool_mount_read",
+            "tui_chart",
+        ],
         mcp_tools: &[],
     },
     Door {

@@ -32,6 +32,25 @@ pub enum GhostEvent {
         exposes: Vec<String>,
         permits: Vec<String>,
         height: u32,
+        #[serde(default)]
+        surface: String,
+        #[serde(default)]
+        agent_readable: bool,
+    },
+    /// Live push update for an already-mounted widget (`tool_mount_update`).
+    #[serde(rename = "tool_mount_update")]
+    ToolMountUpdate {
+        id: String,
+        version: u64,
+        data: serde_json::Value,
+    },
+    /// Tier 1 inline TUI visualization block (sparklines, bar charts, tables)
+    /// rendered directly inside the Ghost chat transcript so it scrolls naturally.
+    #[serde(rename = "tui_block")]
+    TuiBlock {
+        title: String,
+        kind: String,
+        lines: Vec<String>,
     },
     #[serde(rename = "watercooler")]
     Watercooler {
