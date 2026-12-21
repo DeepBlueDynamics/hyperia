@@ -847,6 +847,8 @@ export function controller({
 					endThinking()
 					if (ev.stop_reason === 'error') {
 						record('error', single(ev.message || 'Ghost turn ended with an error.').slice(0, 260))
+					} else if (ev.stop_reason === 'max_turns') {
+						record('info', 'Reached 25 tool turns — send a follow-up to continue or summarize.')
 					}
 					return
 				}
@@ -2383,6 +2385,8 @@ export function controller({
 					record('error', single(ev.message || 'Ghost turn ended with an error.').slice(0, 260))
 				} else if (ev.stop_reason === 'watercooler') {
 					if (!watercoolerNotice) handleWatercooler({summary: ev.message || 'Paused to check in with you'})
+				} else if (ev.stop_reason === 'max_turns') {
+					record('info', 'Reached 25 tool turns — send a follow-up to continue or summarize.')
 				} else if (ev.stop_reason === 'max_tokens') {
 					record('info', sawText
 						? 'Response hit the output token limit — send "continue" to keep going.'

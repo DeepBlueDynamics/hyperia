@@ -679,10 +679,30 @@ pub struct WebClickRequest {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct WebContentRequest {
+    /// Window ID — the `id` field from terminal_status. Omit to use the focused window.
+    pub window: Option<u32>,
+    /// Tab name (e.g. "Capybara"). Omit for active tab in the window.
+    pub tab: Option<String>,
+    /// Which pane in the tab — its name or paneId (full UUID or 4+ char prefix) from terminal_status.
+    pub pane: Option<String>,
+    /// Default false (returns clean Markdown only). Set true ONLY if raw HTML source is strictly necessary — requires `reason` and human approval.
+    #[serde(default)]
+    pub raw_source: Option<bool>,
+    /// Required when `raw_source: true`: explain why the Markdown version is insufficient (shown in the approval prompt).
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WebEvalRequest {
     /// JavaScript to run in the web pane. The LAST expression's value is returned
     /// (must be JSON-serializable). Return a Promise to await async work.
     pub js: String,
+    /// REQUIRED: explain why reading the Markdown version (`web_pane_content`) is
+    /// insufficient and why running JavaScript inside the page is necessary
+    /// (shown to the human in the approval prompt).
+    pub reason: String,
     /// Window ID — the `id` field from terminal_status. Omit to use the focused window.
     pub window: Option<u32>,
     /// Tab name. Omit for active tab in the window.
@@ -1982,18 +2002,23 @@ impl HyperiaMcp {
         Ok(CallToolResult::success(vec![Content::text(resp)]))
     }
 
-    #[tool(description = "Read the CURRENT page of a web pane as clean reader-mode MARKDOWN. Returns JSON {success, url, title, markdown}: `url` is the LIVE location.href (the opened URL in terminal_status goes stale after the user navigates — this is the real one), `title` is document.title, `markdown` is the page's main content converted from the ALREADY-RENDERED DOM (post-JS, logged-in/cookie state applied) by grub's converter — nav/footer/ads stripped. Strictly better than re-crawling the URL, which would re-fetch a possibly bot-blocked or logged-out version. Use this to see what page the user is on and extract its content (recipe, article, docs, search results). Address panes with window/tab/pane.")]
+    #[tool(description = "Read the CURRENT page of a web pane as clean reader-mode MARKDOWN (default and preferred). Returns JSON {success, url, title, markdown} converted from the rendered DOM by grub-md. Always use the Markdown version instead of scraping via web_pane_eval. Only set `raw_source: true` if raw HTML source is strictly necessary — doing so requires a concrete `reason` explaining why Markdown is insufficient AND requires human approval.")]
     async fn web_pane_content(
         &self,
-        Parameters(req): Parameters<WebReloadRequest>,
+        Parameters(req): Parameters<WebContentRequest>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let path = self.pane_path("/api/web-pane/content", req.window, req.tab.as_deref(), req.pane.as_deref());
-        let resp = self.post_text_as(&path, "", None, forwarded_auth(&ctx).as_deref()).await?;
+        let body = if req.raw_source.unwrap_or(false) {
+            serde_json::json!({ "raw_source": true, "reason": req.reason.unwrap_or_default() })
+        } else {
+            serde_json::json!({})
+        };
+        let resp = self.post_json_as(&path, &body, forwarded_auth(&ctx).as_deref()).await?;
         Ok(CallToolResult::success(vec![Content::text(resp)]))
     }
 
-    #[tool(description = "Run arbitrary JavaScript inside a web pane and return its result. The code runs in the page's context (full DOM access), with a user-gesture so gesture-gated APIs work. The value of the LAST expression is returned as JSON {success, value}; return a Promise to await async work. Use this to scrape structured data, fill forms, read computed state, drive a SPA — anything the page's own JS could do. Address panes with window/tab/pane.")]
+    #[tool(description = "Execute JavaScript inside a web pane. PERMISSION-GATED: ALWAYS requires human approval. Do NOT use web_pane_eval to read or scrape page text — read the Markdown version with `web_pane_content` instead. You MUST provide `reason` explaining why reading Markdown is insufficient and why running JavaScript in the page is strictly necessary.")]
     async fn web_pane_eval(
         &self,
         Parameters(req): Parameters<WebEvalRequest>,
@@ -2001,7 +2026,11 @@ impl HyperiaMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let path = self.pane_path("/api/web-pane/eval", req.window, req.tab.as_deref(), req.pane.as_deref());
         let resp = self
-            .post_json_as(&path, &serde_json::json!({"js": req.js}), forwarded_auth(&ctx).as_deref())
+            .post_json_as(
+                &path,
+                &serde_json::json!({"js": req.js, "reason": req.reason}),
+                forwarded_auth(&ctx).as_deref(),
+            )
             .await?;
         Ok(CallToolResult::success(vec![Content::text(resp)]))
     }

@@ -817,7 +817,12 @@ impl Bridge {
         }
         let requires_explicit_consent = matches!(
             cap,
-            "host_file_read" | "host_file_write" | "host_docker" | "host_exec"
+            "host_file_read"
+                | "host_file_write"
+                | "host_docker"
+                | "host_exec"
+                | "web_eval"
+                | "web_raw_source"
         );
         if self.is_trusted_agent(id) && !requires_explicit_consent {
             return AuthDecision::Allow;
@@ -3434,7 +3439,7 @@ mod tests {
             assert!(bridge.is_trusted_agent(&ghost_id));
 
             // 1. Host file / Docker / exec caps MUST require explicit consent even for trusted Ghost.
-            for cap in ["host_file_read", "host_file_write", "host_docker", "host_exec"] {
+            for cap in ["host_file_read", "host_file_write", "host_docker", "host_exec", "web_eval", "web_raw_source"] {
                 assert!(
                     matches!(
                         bridge.authorize_capability(&ghost_id, cap).await,

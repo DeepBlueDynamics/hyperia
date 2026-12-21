@@ -3086,7 +3086,15 @@ async fn post_perm_enforce_cap(
 ) -> (StatusCode, String) {
     let p = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
     let cap = p["cap"].as_str().unwrap_or("").trim();
-    if !matches!(cap, "host_file_read" | "host_file_write" | "host_docker" | "host_exec") {
+    if !matches!(
+        cap,
+        "host_file_read"
+            | "host_file_write"
+            | "host_docker"
+            | "host_exec"
+            | "web_eval"
+            | "web_raw_source"
+    ) {
         return (
             StatusCode::BAD_REQUEST,
             serde_json::json!({"ok": false, "error": "Unsupported capability name"}).to_string(),
@@ -4234,10 +4242,37 @@ async fn post_web_pane_content(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(addr): Query<PaneAddress>,
+    body: String,
 ) -> (StatusCode, String) {
-    if let Err(resp) = enforce_capability_with_purpose(&state, &headers, "web_nav", "Reading rendered page markdown from a web pane").await {
+    let req_body = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+    let wants_raw = req_body["raw_source"].as_bool().unwrap_or(false)
+        || req_body["format"]
+            .as_str()
+            .map(|f| matches!(f.trim().to_ascii_lowercase().as_str(), "html" | "raw" | "source"))
+            .unwrap_or(false);
+    let reason = req_body["reason"].as_str().unwrap_or("").trim().to_string();
+
+    if wants_raw {
+        if reason.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Raw page HTML source is permission-gated. Read the default Markdown version instead, \
+                 or pass `raw_source: true` with a concrete `reason` explaining why Markdown is insufficient \
+                 so the human can approve it."
+                    .into(),
+            );
+        }
+        let purpose = format!(
+            "Read raw HTML source of web pane — reason: {}",
+            crate::util::safe_prefix(&reason, 180)
+        );
+        if let Err(resp) = enforce_capability_with_purpose(&state, &headers, "web_raw_source", &purpose).await {
+            return resp;
+        }
+    } else if let Err(resp) = enforce_capability_with_purpose(&state, &headers, "web_nav", "Reading rendered page markdown from a web pane").await {
         return resp;
     }
+
     let uid = match state
         .bridge
         .resolve_web_pane_uid(addr.window, addr.tab.as_deref(), addr.pane.as_deref())
@@ -4261,12 +4296,22 @@ async fn post_web_pane_content(
     let title = parsed["title"].as_str().unwrap_or("");
     let html = parsed["html"].as_str().unwrap_or("");
     let markdown = grub_md::to_markdown(html, url);
-    let out = serde_json::json!({
-        "success": true,
-        "url": url,
-        "title": title,
-        "markdown": markdown,
-    });
+    let out = if wants_raw {
+        serde_json::json!({
+            "success": true,
+            "url": url,
+            "title": title,
+            "markdown": markdown,
+            "html": html,
+        })
+    } else {
+        serde_json::json!({
+            "success": true,
+            "url": url,
+            "title": title,
+            "markdown": markdown,
+        })
+    };
     (StatusCode::OK, out.to_string())
 }
 
@@ -4314,14 +4359,30 @@ async fn post_web_pane_eval(
     Query(addr): Query<PaneAddress>,
     body: String,
 ) -> (StatusCode, String) {
-    // Arbitrary JS in a webview — gate on "web_eval".
-    if let Err(resp) = enforce_capability_with_purpose(&state, &headers, "web_eval", "Evaluating JavaScript inside a web pane").await {
-        return resp;
-    }
     let parsed = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
     let js = parsed["js"].as_str().unwrap_or("").to_string();
     if js.is_empty() {
         return (StatusCode::BAD_REQUEST, "'js' is required".into());
+    }
+    let reason = parsed["reason"].as_str().unwrap_or("").trim().to_string();
+    if reason.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "web_pane_eval requires a non-empty 'reason' explaining why reading the Markdown version \
+             (web_pane_content) is insufficient and why running JavaScript inside the page is necessary. \
+             Use web_pane_content to read pages as Markdown; only call web_pane_eval when JS is genuinely \
+             needed and the human approves."
+                .into(),
+        );
+    }
+    // Arbitrary JS in a webview — ALWAYS permission-gated on "web_eval" (even for Ghost),
+    // showing the agent's stated reason in the approval prompt.
+    let purpose = format!(
+        "Run JavaScript in web pane — reason: {}",
+        crate::util::safe_prefix(&reason, 180)
+    );
+    if let Err(resp) = enforce_capability_with_purpose(&state, &headers, "web_eval", &purpose).await {
+        return resp;
     }
     let uid = match state
         .bridge

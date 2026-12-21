@@ -1288,8 +1288,20 @@ impl ToolRegistry {
                 };
             }
             "web_pane_content" => {
+                let raw_source = input["raw_source"].as_bool().unwrap_or(false)
+                    || input["format"]
+                        .as_str()
+                        .map(|f| matches!(f.trim().to_ascii_lowercase().as_str(), "html" | "raw" | "source"))
+                        .unwrap_or(false);
+                let reason = input["reason"].as_str().unwrap_or("").trim();
+                let payload = if raw_source {
+                    serde_json::json!({ "raw_source": true, "reason": reason })
+                } else {
+                    serde_json::json!({})
+                };
                 return match self.client
                     .post(build_target_url("/api/web-pane/content"))
+                    .json(&payload)
                     .send()
                     .await
                 {
@@ -1299,7 +1311,8 @@ impl ToolRegistry {
             }
             "web_pane_eval" => {
                 let js = input["js"].as_str().unwrap_or("");
-                let body = serde_json::json!({ "js": js });
+                let reason = input["reason"].as_str().unwrap_or("").trim();
+                let body = serde_json::json!({ "js": js, "reason": reason });
                 return match self.client
                     .post(build_target_url("/api/web-pane/eval"))
                     .json(&body)
@@ -1467,6 +1480,27 @@ impl ToolRegistry {
             "web_fetch" => {
                 let url = input["url"].as_str().unwrap_or("");
                 let method = input["method"].as_str().unwrap_or("GET");
+                let raw_source = input["raw_source"].as_bool().unwrap_or(false);
+                let reason = input["reason"].as_str().unwrap_or("").trim();
+
+                if raw_source {
+                    if reason.is_empty() {
+                        return "Error: `raw_source: true` on web_fetch requires a non-empty `reason` explaining why the Markdown version is insufficient so the human can approve it.".into();
+                    }
+                    if let Err(msg) = self
+                        .enforce_host_cap(
+                            "web_raw_source",
+                            &format!(
+                                "Fetch raw HTML source of {} — reason: {}",
+                                crate::util::safe_prefix(url, 80),
+                                crate::util::safe_prefix(reason, 120)
+                            ),
+                        )
+                        .await
+                    {
+                        return msg;
+                    }
+                }
 
                 let mut req = match method {
                     "POST" => self.client.post(url),
@@ -1490,12 +1524,24 @@ impl ToolRegistry {
                 match req.send().await {
                     Ok(resp) => {
                         let status = resp.status();
+                        let content_type = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
                         let body = resp.text().await.unwrap_or_default();
-                        let body = if body.len() > 8000 {
-                            format!("{}...[truncated at 8000 chars]", &body[..8000])
-                        } else {
-                            body
-                        };
+                        let looks_html = content_type.contains("text/html")
+                            || content_type.contains("xhtml")
+                            || {
+                                let head = body.trim_start();
+                                let low = crate::util::safe_prefix(head, 16).to_ascii_lowercase();
+                                low.starts_with("<!doctype html") || low.starts_with("<html")
+                            };
+                        if looks_html && !raw_source {
+                            let md = grub_md::to_markdown(&body, url);
+                            return format!("HTTP {} (markdown) — {}", status, md);
+                        }
                         return format!("HTTP {} — {}", status, body);
                     }
                     Err(e) => return format!("Fetch error: {}", e),
@@ -2734,14 +2780,16 @@ fn builtin_tool_defs() -> Vec<ToolDef> {
         },
         {
             "name": "web_fetch",
-            "description": "Fetch content from a URL.",
+            "description": "Fetch a URL. For HTML pages, returns ONLY the clean Markdown version by default (converted via grub-md). If you truly need raw HTML source (`raw_source: true`), you MUST provide a concrete `reason` explaining why the Markdown version is insufficient, and the human must approve it.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string" },
                     "method": { "type": "string", "enum": ["GET", "POST", "PUT", "DELETE"] },
                     "body": { "type": "string" },
-                    "headers": { "type": "object" }
+                    "headers": { "type": "object" },
+                    "raw_source": { "type": "boolean", "description": "Default false (Markdown only for HTML). Set true ONLY when raw HTML source is strictly necessary — requires `reason` and human approval." },
+                    "reason": { "type": "string", "description": "Required when `raw_source: true`: explain why the Markdown version is not enough." }
                 },
                 "required": ["url"]
             }
@@ -2909,28 +2957,31 @@ fn builtin_tool_defs() -> Vec<ToolDef> {
         },
         {
             "name": "web_pane_content",
-            "description": "Read the CURRENT page of a web pane as clean reader-mode MARKDOWN. Returns JSON {success, url, title, markdown}: `url` is the LIVE location.href (the opened URL in terminal_status goes stale after the user navigates — this is the real one), `title` is document.title, `markdown` is the page's main content converted from the ALREADY-RENDERED DOM (post-JS, logged-in/cookie state applied) by grub's converter — nav/footer/ads stripped. Strictly better than re-crawling the URL, which would re-fetch a possibly bot-blocked or logged-out version. Use this to see what page the user is on and extract its content (recipe, article, docs, search results). Address panes with window/tab/pane.",
+            "description": "Read the CURRENT page of a web pane as clean reader-mode MARKDOWN (default and preferred). Returns JSON {success, url, title, markdown}: `url` is the LIVE location.href, `title` is document.title, `markdown` is clean Markdown converted from the rendered DOM by grub-md (nav/footer/ads stripped). Always read the Markdown version instead of scraping via web_pane_eval. Only set `raw_source: true` if you genuinely need raw HTML — doing so requires a concrete `reason` explaining why Markdown is insufficient AND requires human approval.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "window": { "type": "integer", "description": "Window id from terminal_status (optional)" },
                     "tab": { "type": "string", "description": "Tab name from terminal_status (optional)" },
-                    "pane": { "type": "string", "description": "Pane label within the tab, e.g. 'a' or 'b' (optional)" }
+                    "pane": { "type": "string", "description": "Pane label or paneId from terminal_status (optional)" },
+                    "raw_source": { "type": "boolean", "description": "Default false (Markdown only). Set true ONLY if raw HTML source is strictly needed — requires `reason` and human approval." },
+                    "reason": { "type": "string", "description": "Required when `raw_source: true`: explain why the Markdown version is not sufficient." }
                 }
             }
         },
         {
             "name": "web_pane_eval",
-            "description": "Run arbitrary JavaScript inside a web pane and return its result. The code runs in the page's context (full DOM access), with a user-gesture so gesture-gated APIs work. The value of the LAST expression is returned as JSON {success, value}; return a Promise to await async work. Use this to scrape structured data, fill forms, read computed state, drive a SPA — anything the page's own JS could do. Address panes with window/tab/pane.",
+            "description": "Execute JavaScript inside a web pane. PERMISSION-GATED: ALWAYS requires human approval. Do NOT use web_pane_eval to read or scrape page text — read the Markdown version with `web_pane_content` (or `web_save`/`web_read`) instead. You MUST pass a concrete `reason` explaining why reading the Markdown version is insufficient and why running JavaScript inside the page is strictly necessary.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "js": { "type": "string", "description": "JavaScript code string to evaluate" },
+                    "reason": { "type": "string", "description": "REQUIRED: explain why the Markdown version (web_pane_content) is insufficient and why running JS in the page is necessary (shown to the human in the approval prompt)." },
                     "window": { "type": "integer", "description": "Window id from terminal_status (optional)" },
                     "tab": { "type": "string", "description": "Tab name from terminal_status (optional)" },
-                    "pane": { "type": "string", "description": "Pane label within the tab, e.g. 'a' or 'b' (optional)" }
+                    "pane": { "type": "string", "description": "Pane label or paneId from terminal_status (optional)" }
                 },
-                "required": ["js"]
+                "required": ["js", "reason"]
             }
         },
         {
