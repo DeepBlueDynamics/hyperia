@@ -457,9 +457,9 @@ export default class Term extends React.PureComponent<
     });
   };
 
-  private detachPickerTui = () => {
+  private detachPickerTui = (permanent = false) => {
     if (!this.pickerTui) return;
-    this.pickerTui.dispose();
+    this.pickerTui.dispose(permanent);
     this.pickerTui = null;
   };
 
@@ -3137,7 +3137,7 @@ export default class Term extends React.PureComponent<
     if (!wasPicker && isNowPicker) {
       this.attachPickerTui();
     } else if (wasPicker && !isNowPicker) {
-      this.detachPickerTui();
+      this.detachPickerTui(true);
     } else if (
       isNowPicker &&
       this.pickerTui &&

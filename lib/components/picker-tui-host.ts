@@ -148,6 +148,46 @@ export interface PickerTuiHostCallbacks {
 const activeGhostHosts = new Set<PickerTuiHost>();
 let lastActiveGhostHost: PickerTuiHost | null = null;
 
+interface PreservedPaneSnapshot {
+  savedAt: number;
+  mode: string;
+  history: unknown[];
+  input: string;
+  cursor: number;
+  scroll: number;
+  showAllHistory: boolean;
+  floatingWidgets: unknown[];
+  mail: unknown;
+  selected: number;
+  servicesOpen?: boolean;
+  serviceExpanded?: string;
+}
+
+// Preserves live Ghost TUI state across synchronous React unmount/remount
+// cycles caused by splitting a pane or closing a sibling split in the BSP tree.
+const preservedPaneSnapshots = new Map<string, PreservedPaneSnapshot>();
+const PRESERVED_TTL_MS = 60_000;
+
+function takePreservedSnapshot(sessionId: string): PreservedPaneSnapshot | null {
+  if (!sessionId) return null;
+  const now = Date.now();
+  for (const [k, v] of preservedPaneSnapshots.entries()) {
+    if (now - v.savedAt > PRESERVED_TTL_MS) preservedPaneSnapshots.delete(k);
+  }
+  const snap = preservedPaneSnapshots.get(sessionId) || null;
+  if (snap) preservedPaneSnapshots.delete(sessionId);
+  return snap;
+}
+
+function savePreservedSnapshot(sessionId: string, snap: PreservedPaneSnapshot) {
+  if (!sessionId) return;
+  preservedPaneSnapshots.set(sessionId, snap);
+  if (preservedPaneSnapshots.size > 32) {
+    const oldest = preservedPaneSnapshots.keys().next().value;
+    if (oldest) preservedPaneSnapshots.delete(oldest);
+  }
+}
+
 export class PickerTuiHost {
   private term: Terminal;
   private cb: PickerTuiHostCallbacks;
@@ -269,6 +309,7 @@ export class PickerTuiHost {
     this.paneStorageKey = cb.sessionId ? `hyperia.picker.pane.${cb.sessionId}` : '';
     let restoredSid = cb.sessionId || '';
     let restoredWorkspace = '';
+    let restoredMode = '';
     if (this.paneStorageKey) {
       try {
         const raw = window.sessionStorage.getItem(this.paneStorageKey);
@@ -278,11 +319,16 @@ export class PickerTuiHost {
           if (typeof parsed?.workspace === 'string' && parsed.workspace.trim()) {
             restoredWorkspace = parsed.workspace.trim();
           }
+          if (typeof parsed?.mode === 'string' && parsed.mode.trim()) {
+            restoredMode = parsed.mode.trim();
+          }
         }
       } catch {
         /* sessionStorage unavailable */
       }
     }
+    const preserved = takePreservedSnapshot(cb.sessionId || '');
+    const initialMode = preserved?.mode || (restoredMode === 'chat' ? 'chat' : undefined);
 
     this.app = controller({
       live: true,
@@ -292,6 +338,19 @@ export class PickerTuiHost {
       motion: readStoredMotion(),
       sidecarOrigin: origin(),
       initialState: {
+        ...(initialMode ? {mode: initialMode} : {}),
+        ...(preserved
+          ? {
+              history: Array.isArray(preserved.history) ? preserved.history : [],
+              input: preserved.input || '',
+              cursor: Number(preserved.cursor || 0),
+              scroll: Number(preserved.scroll || 0),
+              showAllHistory: Boolean(preserved.showAllHistory),
+              floatingWidgets: Array.isArray(preserved.floatingWidgets) ? preserved.floatingWidgets : [],
+              ...(preserved.mail ? {mail: preserved.mail} : {}),
+              selected: Number(preserved.selected ?? 5)
+            }
+          : {}),
         shell: defaults.shell,
         agent: defaults.agent,
         restore: defaults.restore,
@@ -308,6 +367,14 @@ export class PickerTuiHost {
         this.persistPaneSession();
       }
     } as any);
+    if (preserved && this.app.state?.config) {
+      if (typeof preserved.servicesOpen === 'boolean') {
+        this.app.state.config.servicesOpen = preserved.servicesOpen;
+      }
+      if (typeof preserved.serviceExpanded === 'string') {
+        this.app.state.config.serviceExpanded = preserved.serviceExpanded;
+      }
+    }
 
     this.onWsList = ({rows}) => {
       this.savedWorkspaces = Array.isArray(rows) ? rows : [];
@@ -692,7 +759,8 @@ export class PickerTuiHost {
     if (!this.paneStorageKey || !this.app?.state?.session) return;
     const payload = JSON.stringify({
       sid: String(this.app.state.session.id || ''),
-      workspace: String(this.app.state.session.workspace || '')
+      workspace: String(this.app.state.session.workspace || ''),
+      mode: String(this.app.state.mode || 'pick')
     });
     if (payload === this.lastPersisted) return;
     this.lastPersisted = payload;
@@ -810,9 +878,37 @@ export class PickerTuiHost {
     if (frame) this.term.write(frame);
   }
 
-  dispose() {
+  dispose(permanent = false) {
     if (this.disposed) return;
     this.disposed = true;
+    const sidKey = this.cb.sessionId || '';
+    if (permanent) {
+      if (sidKey) preservedPaneSnapshots.delete(sidKey);
+      if (this.paneStorageKey) {
+        try {
+          window.sessionStorage.removeItem(this.paneStorageKey);
+        } catch {
+          /* sessionStorage unavailable */
+        }
+      }
+    } else if (sidKey && this.app?.state) {
+      const st = this.app.state;
+      savePreservedSnapshot(sidKey, {
+        savedAt: Date.now(),
+        mode: String(st.mode || 'pick'),
+        history: Array.isArray(st.history) ? st.history.slice(-400) : [],
+        input: String(st.input || ''),
+        cursor: Number(st.cursor || 0),
+        scroll: Number(st.scroll || 0),
+        showAllHistory: Boolean(st.showAllHistory),
+        floatingWidgets: Array.isArray(st.floatingWidgets) ? st.floatingWidgets.slice() : [],
+        mail: st.mail ? {...st.mail} : undefined,
+        selected: Number(st.selected ?? 5),
+        servicesOpen: st.config?.servicesOpen,
+        serviceExpanded: st.config?.serviceExpanded
+      });
+      this.persistPaneSession();
+    }
     if (this.tick) {
       clearInterval(this.tick);
       this.tick = null;
