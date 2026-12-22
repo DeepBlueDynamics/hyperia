@@ -327,6 +327,13 @@ export default class Term extends React.PureComponent<
     this.pickerTui = new PickerTuiHost(this.term, {
       sessionId: this.props.uid || (this.props as any).groupUid || '',
       getWorkspace: () => (this.props as any).sessionCwd || (this.props as any).cwd || '',
+      onWorkspaceChange: (cwd: string) => {
+        if (!cwd) return;
+        if ((this.props as any).onCwd) {
+          (this.props as any).onCwd(cwd);
+        }
+        rpc.emit('picker-cwd-change', {uid: this.props.uid, path: cwd});
+      },
       getProfiles: () => (this.props as any).profiles || [],
       getDefaultProfile: () => (this.props as any).defaultProfile || undefined,
       launchProfile: (profile: string, cwd?: string) => {
@@ -3091,6 +3098,9 @@ export default class Term extends React.PureComponent<
       // Sync shell CWD changes to directory picker if open and not manually navigated away
       if (this.state.isDirNavigatorOpen && this.state.navigatorCurrentPath === prevSessionCwd) {
         this.loadNavigatorDirs(sessionCwd);
+      }
+      if (this.pickerTui) {
+        this.pickerTui.syncWorkspace(sessionCwd);
       }
     }
 

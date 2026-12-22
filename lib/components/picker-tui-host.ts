@@ -121,6 +121,7 @@ export interface CustomProfilePayload {
 export interface PickerTuiHostCallbacks {
   sessionId?: string;
   getWorkspace?: () => string;
+  onWorkspaceChange?: (cwd: string) => void;
   getProfiles: () => any[];
   getDefaultProfile: () => string | undefined;
   launchProfile: (profile: string, cwd?: string) => void;
@@ -335,6 +336,10 @@ export class PickerTuiHost {
       inlineConfig: true,
       sessionId: restoredSid,
       getWorkspace: () => restoredWorkspace || cb.getWorkspace?.() || '',
+      onWorkspaceChange: (cwd: string) => {
+        this.persistPaneSession();
+        cb.onWorkspaceChange?.(cwd);
+      },
       motion: readStoredMotion(),
       sidecarOrigin: origin(),
       initialState: {
@@ -754,8 +759,15 @@ export class PickerTuiHost {
     return ws || undefined;
   }
 
+  syncWorkspace(cwd: string) {
+    if (this.disposed || !cwd) return;
+    this.app?.syncWorkspace?.(cwd);
+    this.persistPaneSession();
+    this.dirty = true;
+    this.paint();
+  }
+
   private persistPaneSession() {
-    if (!this.paneStorageKey || !this.app?.state?.session) return;
     const payload = JSON.stringify({
       sid: String(this.app.state.session.id || ''),
       workspace: String(this.app.state.session.workspace || ''),

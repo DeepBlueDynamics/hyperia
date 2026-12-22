@@ -135,24 +135,79 @@ test('Main picker shows Harness and Sessions cards, Harness excludes sessions, a
 	}
 })
 
-test('Ghost approval wake-up records notice in transcript and /cd rotates session when prior dir had messages', async () => {
+test('Ghost approval wake-up records notice in transcript, /cd rotates session, and change_directory syncs host picker', async () => {
+	const workspaceChanges = []
 	const app = controller({
 		motion: false,
 		sessionId: 'pane-alpha',
-		getWorkspace: () => '/workspace/hyperia'
+		getWorkspace: () => '/workspace/hyperia',
+		onWorkspaceChange: ws => workspaceChanges.push(ws)
 	})
 	app.notifyApproval('[Hyperia] Your request was approved (message:agent:nemesis8/n8-nimble-weasel).', true)
 	assert.equal(app.state.history.at(-1)?.kind, 'info')
 	assert.ok(app.state.history.at(-1)?.text.includes('approved'))
 	assert.ok(app.state.notice.includes('approved'))
 
-	// Switching directory after history exists rotates sid so old dir history stays isolated
+	// Switching directory after history exists rotates sid and notifies host picker
 	const prevSid = app.state.session.id
 	await app.activate('chat')
 	for (const ch of '/cd /workspace/dbd-site') await app.key(ch, {name: ch})
 	await enter(app)
 	assert.equal(app.state.session.workspaceLabel, 'dbd-site')
 	assert.notEqual(app.state.session.id, prevSid)
+	assert.equal(workspaceChanges.at(-1), '/workspace/dbd-site')
+
+	// External sync from the pane header directory picker updates TUI state without echoing back
+	const beforeSync = workspaceChanges.length
+	app.syncWorkspace('/workspace/ferricula-alpha')
+	assert.equal(app.state.session.workspace, '/workspace/ferricula-alpha')
+	assert.equal(app.state.session.workspaceLabel, 'ferricula-alpha')
+	assert.equal(workspaceChanges.length, beforeSync)
+
+	// Ghost tool_result for `change_directory` updates TUI workspace list AND notifies host directory picker
+	const origFetch = globalThis.fetch
+	globalThis.fetch = async url => {
+		const u = String(url)
+		if (u.includes('/api/ghost/debug')) {
+			return Response.json({state: 'idle', provider: 'ollama', model: 'test-model', ollama_reachable: true, model_installed: true})
+		}
+		if (u.includes('/api/ghost/v2/workspaces')) {
+			return Response.json({
+				workspaces: [
+					{id: 'ws-new', label: 'chonk.cpp', display_path: 'D:\\Code\\research\\chonk.cpp', current: true, session_count: 2, active_count: 0}
+				]
+			})
+		}
+		if (u.includes('/api/ghost/chat')) {
+			const sse = [
+				`data: ${JSON.stringify({type: 'tool_start', name: 'change_directory', id: 'tc1'})}\n\n`,
+				`data: ${JSON.stringify({type: 'tool_result', id: 'tc1', name: 'change_directory', input: {path: 'D:\\Code\\research\\chonk.cpp'}, output: JSON.stringify({ok: true, workspace: 'D:\\Code\\research\\chonk.cpp', label: 'chonk.cpp', session_count: 2, active_count: 0})})}\n\n`,
+				`data: ${JSON.stringify({type: 'done', stop_reason: 'end_turn'})}\n\n`
+			].join('')
+			return new Response(sse, {status: 200, headers: {'content-type': 'text/event-stream'}})
+		}
+		return Response.json({ok: true})
+	}
+	try {
+		const liveChanges = []
+		const liveApp = controller({
+			live: true,
+			motion: false,
+			sessionId: 'pane-beta',
+			getWorkspace: () => 'D:\\Code\\research',
+			onWorkspaceChange: ws => liveChanges.push(ws)
+		})
+		await liveApp.connect()
+		await liveApp.activate('chat')
+		for (const ch of 'switch to chonk.cpp') await liveApp.key(ch, {name: ch})
+		await enter(liveApp)
+		assert.equal(liveApp.state.session.workspace, 'D:\\Code\\research\\chonk.cpp')
+		assert.equal(liveApp.state.session.workspaceLabel, 'chonk.cpp')
+		assert.equal(liveChanges.at(-1), 'D:\\Code\\research\\chonk.cpp')
+		assert.equal(liveApp.state.session.workspaces.find(w => w.current)?.display_path, 'D:\\Code\\research\\chonk.cpp')
+	} finally {
+		globalThis.fetch = origFetch
+	}
 })
 
 test('Inline Ghost widgets support password show_input (masked), show_form, arrow-key show_picker, and Enter show_button', async () => {

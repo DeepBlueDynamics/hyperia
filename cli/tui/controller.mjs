@@ -134,6 +134,8 @@ export function controller({
 	sessionId = '',
 	/** @type {() => string} */
 	getWorkspace = () => '',
+	/** @type {((workspace: string) => void) | null} */
+	onWorkspaceChange = null,
 	/** @type {string | (() => string)} */
 	sidecarOrigin = 'http://localhost:9800',
 	/** @type {(mode: string, value: string, live: boolean) => Promise<string | null | undefined>} */
@@ -737,6 +739,65 @@ export function controller({
 		}
 		return status
 	}
+	function notifyWorkspaceChanged(rawPath) {
+		const ws = String(rawPath || '').trim()
+		if (!ws) return
+		if (typeof onWorkspaceChange === 'function') {
+			try { onWorkspaceChange(ws) } catch {}
+		}
+	}
+	function applyGhostChangeDirectory(rawOutput) {
+		if (typeof rawOutput !== 'string') return false
+		try {
+			const parsed = JSON.parse(rawOutput)
+			if (!parsed?.ok || typeof parsed.workspace !== 'string' || !parsed.workspace.trim()) return false
+			const nextWs = parsed.workspace.trim()
+			const nextLbl = single(parsed.label || folderLabel(nextWs))
+			state.session.workspace = nextWs
+			state.session.workspaceLabel = nextLbl
+			if (typeof parsed.session_count === 'number') state.session.count = parsed.session_count
+			if (typeof parsed.active_count === 'number') state.session.activeCount = parsed.active_count
+			if (Array.isArray(state.session.workspaces)) {
+				const norm = p => String(p || '').toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '')
+				const targetNorm = norm(nextWs)
+				let found = false
+				state.session.workspaces = state.session.workspaces.map(w => {
+					const match = norm(w?.display_path) === targetNorm
+					if (match) found = true
+					return {...w, current: match}
+				})
+				if (!found) {
+					state.session.workspaces = [
+						{
+							id: 'ws_' + Date.now().toString(36),
+							label: nextLbl,
+							display_path: nextWs,
+							pinned: false,
+							current: true,
+							session_count: Number(state.session.count || 0),
+							active_count: Number(state.session.activeCount || 0)
+						},
+						...state.session.workspaces
+					]
+				}
+			}
+			notifyWorkspaceChanged(nextWs)
+			void refreshDirectorySummary(nextWs)
+			return true
+		} catch {
+			return false
+		}
+	}
+	function syncWorkspace(rawPath) {
+		const ws = String(rawPath || '').trim()
+		if (!ws) return
+		const norm = p => String(p || '').toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '')
+		if (norm(ws) === norm(state.session.workspace)) return
+		state.session.workspace = ws
+		state.session.workspaceLabel = folderLabel(ws)
+		void refreshDirectorySummary(ws)
+		onChange()
+	}
 	async function refreshDirectorySummary(pathOverride = '') {
 		const target = String(pathOverride || state.session.workspace || currentWs() || '').trim()
 		if (target) {
@@ -817,6 +878,7 @@ export function controller({
 		state.session.index = 0
 		set('')
 		state.notice = `Directory: ${state.session.workspaceLabel} (${state.session.count} saved)`
+		notifyWorkspaceChanged(state.session.workspace)
 		onChange()
 		return true
 	}
@@ -841,6 +903,7 @@ export function controller({
 				state.session.workspace = data.session.workspace_path
 				state.session.workspaceLabel = folderLabel(data.session.workspace_path)
 			}
+				notifyWorkspaceChanged(data.session.workspace_path)
 			if (hydrateHistory && Array.isArray(data.history) && data.history.length && !state.history.length) {
 				for (const item of data.history.slice(-400)) {
 					if (item && typeof item.kind === 'string' && typeof item.text === 'string') {
@@ -892,6 +955,8 @@ export function controller({
 					state.busyLabel = 'Running ' + single(ev.name).slice(0, 40) + '…'
 					record('tool', single(ev.name).slice(0, 120))
 				} else if (ev.type === 'watercooler') {
+				} else if (ev.type === 'tool_result') {
+					if (ev.name === 'change_directory') applyGhostChangeDirectory(ev.output)
 					handleWatercooler(ev)
 				} else if (ev.type === 'tool_mount') {
 					if (typeof onToolMount === 'function') {
@@ -2722,17 +2787,10 @@ export function controller({
 				record('tool', single(ev.name).slice(0, 120))
 				break
 			case 'tool_result': {
-				// Sync active directory immediately when Ghost calls `change_directory`.
-				if (ev.name === 'change_directory' && typeof ev.output === 'string') {
-					try {
-						const parsed = JSON.parse(ev.output)
-						if (parsed?.ok && typeof parsed.workspace === 'string' && parsed.workspace.trim()) {
-							state.session.workspace = parsed.workspace.trim()
-							state.session.workspaceLabel = single(parsed.label || folderLabel(parsed.workspace))
-							if (typeof parsed.session_count === 'number') state.session.count = parsed.session_count
-							if (typeof parsed.active_count === 'number') state.session.activeCount = parsed.active_count
-						}
-					} catch { /* ignore non-JSON tool output */ }
+				// Sync active directory immediately (TUI + Electron pane directory picker)
+				// when Ghost calls `change_directory`.
+				if (ev.name === 'change_directory') {
+					applyGhostChangeDirectory(ev.output)
 				}
 				// Enrich the matching tool line only with an allowlisted public target
 				// (pane/door/profile/url origin); never echo arbitrary inputs or raw output.
@@ -4059,5 +4117,5 @@ export function controller({
 		}
 		onChange()
 	}
-	return {state, key, connect, stop, detach, notifyApproval, handleMailboxEvent, activate, setDefaults, openAddProfile}
+	return {state, key, connect, stop, detach, notifyApproval, handleMailboxEvent, activate, setDefaults, openAddProfile, syncWorkspace}
 }

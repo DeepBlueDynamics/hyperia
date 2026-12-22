@@ -1207,6 +1207,18 @@ export function newWindow(
     const result = executeSessionCd(uid, path, undefined, true);
     rpc.emit('session-cd-reply', {uid, ...result});
   });
+  rpc.on('picker-cwd-change', ({uid, path: nextPath}) => {
+    const clean = typeof nextPath === 'string' ? nextPath.trim() : '';
+    if (!uid || !clean) return;
+    const session = sessions.get(uid);
+    if (session) {
+      session.cwd = clean;
+    }
+    updateSessionCwd(uid, clean);
+    if (window.isFocused()) recordLastCwd(clean);
+    rpc.emit('session cwd', {uid, cwd: clean});
+    if ((window as any).layoutReady) scheduleLastSessionSave();
+  });
   // Drag-and-drop: copy OS files dropped onto an IDLE terminal pane into that
   // pane's cwd. The renderer gates on shell state (idle) + a known cwd and sends
   // absolute source paths; we copy collision-safely (never overwrite — a name

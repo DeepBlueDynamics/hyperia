@@ -166,6 +166,7 @@ export type MainEvents = {
   'picker-zoom-out': {uid: string};
   'picker-zoom-reset': {uid: string};
   'session-cd': {uid: string; path: string};
+  'picker-cwd-change': {uid: string; path: string};
   /** Copy OS-dragged files into an idle terminal pane's cwd (drag-and-drop). */
   'pane copy files': {uid: string; cwd: string; paths: string[]};
   /** Tab-scoped workspace save (#183): renderer-captured tab layout + choices. */
