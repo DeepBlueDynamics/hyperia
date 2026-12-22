@@ -143,6 +143,19 @@ pub struct FerriculaBackend {
 }
 
 impl FerriculaBackend {
+    /// Live-reloading backend for production: re-reads `/services` config and
+    /// operator token on every call so changes take effect without restarting.
+    pub fn live() -> Self {
+        Self {
+            override_cfg: None,
+            client: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(2))
+                .timeout(std::time::Duration::from_secs(12))
+                .build()
+                .unwrap_or_default(),
+        }
+    }
+
     pub fn new(config: &FerriculaConfig) -> Self {
         let override_cfg = if config.url.is_empty() && config.mode == FerriculaMode::Off && config.token.is_none() {
             None

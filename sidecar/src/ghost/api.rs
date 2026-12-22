@@ -65,8 +65,7 @@ impl GhostState {
     pub fn with_store(http_port: u16, ghost_token: String, store: super::store::GhostStore) -> Self {
         let mut sessions = HashMap::new();
         sessions.insert("default".to_string(), Arc::new(Mutex::new(GhostSession::new(25))));
-        let fc_config = load_ferricula_config();
-        let ferricula = Arc::new(FerriculaBackend::new(&fc_config));
+        let ferricula = Arc::new(FerriculaBackend::live());
         let registry = Arc::new(ToolRegistry::new(http_port, ghost_token).with_ferricula(ferricula.clone()));
         let assets = Arc::new(AssetStore::new());
         Self {
