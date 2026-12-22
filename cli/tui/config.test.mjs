@@ -76,8 +76,14 @@ async function mockSidecar(t) {
 		if (req.url === '/api/radio/setup') {
 			return res.end(JSON.stringify({ok: true, has_token: false, bind_active: '127.0.0.1', bind_configured: '127.0.0.1', port: 9800, lan_ip: '192.168.1.25'}))
 		}
-		if (req.url === '/api/radio/setup/token') {
-			return res.end(JSON.stringify({ok: true, scope: 'radio', env_snippet: 'HYPERIA_URL=http://192.168.1.25:9800\nHYPERIA_TOKEN=hyp_agent_test', ssh_tunnel_cmd: 'ssh -N -R 9800:127.0.0.1:9800 pi@host'}))
+		if (pathname === '/api/radio/setup/token' && req.method === 'POST') {
+			return res.end(JSON.stringify({
+				ok: true,
+				scope: 'radio',
+				token: 'hyp_agent_67f1160ebedec46dab25c999cd4903112233445566778899aabbccddeeff0011',
+				env_snippet: 'HYPERIA_URL=http://192.168.1.25:9800\nHYPERIA_AGENT_TOKEN=hyp_agent_67f1160ebedec46dab25c999cd4903112233445566778899aabbccddeeff0011',
+				ssh_tunnel_cmd: 'ssh -N -R 9800:127.0.0.1:9800 pi@host'
+			}))
 		}
 		if (req.url === '/api/radio/setup/config') {
 			return res.end(JSON.stringify({ok: true, bind_configured: body.bind || '127.0.0.1', needs_restart: body.bind === '0.0.0.0'}))
@@ -169,7 +175,8 @@ test('/config shows Ghost Provider & Model, vertical provider list, Ollama cloud
 
 test('Chat slash commands /provider, /hertz, /services and clickable model badge work locally', async t => {
 	const {origin} = await mockSidecar(t)
-	const app = controller({live: true, inlineConfig: true, sidecarOrigin: origin})
+	const copied = []
+	const app = controller({live: true, inlineConfig: true, sidecarOrigin: origin, copyText: txt => copied.push(txt)})
 	await app.connect()
 
 	// Model badge on shelf is clickable and targets 'provider'
@@ -178,17 +185,22 @@ test('Chat slash commands /provider, /hertz, /services and clickable model badge
 	assert.ok(badge, 'model badge on shelf should be clickable')
 	assert.equal(hitTest(app.state, 80, 24, badge.x + 1, badge.y), 'provider')
 
-	// Slash command /hertz from chat mints radio snippet in-TUI
+	// Slash command /hertz from chat mints radio snippet in-TUI without truncating the token
 	press(app, 'tab')
 	type(app, '/hertz')
 	await press(app, 'return')
 	assert.equal(app.state.mode, 'hertz')
 	await app.key('m')
-	const hzOut = textOf(frame(app.state, 80, 26).grid)
-	assert.match(hzOut, /HYPERIA_TOKEN=hyp_agent_test/)
-	assert.match(hzOut, /ssh -N -R/)
-
-	// Esc returns to chat, then /services works with dedicated rows for all 5 services (never Transcription)
+	const fullTok = 'hyp_agent_67f1160ebedec46dab25c999cd4903112233445566778899aabbccddeeff0011'
+	const hzOutWide = textOf(frame(app.state, 120, 30).grid)
+	assert.ok(hzOutWide.includes('HYPERIA_AGENT_TOKEN=' + fullTok), 'full radio token must not be truncated on wide pane')
+	assert.match(hzOutWide, /Copy token/)
+	assert.match(hzOutWide, /ssh -N -R/)
+	// Pressing C copies the exact raw token; pressing E copies the full .env snippet
+	await app.key('c')
+	assert.equal(copied.at(-1), fullTok)
+	await app.key('e')
+	assert.ok(copied.at(-1).includes('HYPERIA_AGENT_TOKEN=' + fullTok))
 	await press(app, 'escape')
 	assert.equal(app.state.mode, 'chat')
 	type(app, '/services')

@@ -122,6 +122,7 @@ export interface PickerTuiHostCallbacks {
   sessionId?: string;
   getWorkspace?: () => string;
   onWorkspaceChange?: (cwd: string) => void;
+  copyText?: (text: string) => void;
   getProfiles: () => any[];
   getDefaultProfile: () => string | undefined;
   launchProfile: (profile: string, cwd?: string) => void;
@@ -340,6 +341,7 @@ export class PickerTuiHost {
         this.persistPaneSession();
         cb.onWorkspaceChange?.(cwd);
       },
+      copyText: cb.copyText,
       motion: readStoredMotion(),
       sidecarOrigin: origin(),
       initialState: {

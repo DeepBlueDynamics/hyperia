@@ -147,6 +147,8 @@ export function controller({
 	/** @type {((update: {id: string, version: number, data: any}) => void) | null} */
 	onToolMountUpdate = null,
 	initialState = {},
+	/** @type {((text: string) => void | Promise<void>) | null} */
+	copyText = null,
 	onChange = () => {}
 } = {}) {
 	const state = {
@@ -1709,6 +1711,36 @@ export function controller({
 			}
 			return
 		}
+		if (action === 'hertz_copy_token' || action === 'hertz_copy_env') {
+			const extractToken = snip => {
+				const m = String(snip || '').match(/^HYPERIA(?:_AGENT)?_TOKEN=(.+)$/m)
+				return m ? m[1].trim() : ''
+			}
+			const payload = action === 'hertz_copy_token'
+				? String(c.hertzToken || extractToken(c.hertzSnippet) || '').trim()
+				: String(c.hertzSnippet || '').trim()
+			if (!payload) {
+				state.notice = 'Mint a radio token first (press M).'
+				onChange()
+				return
+			}
+			try {
+				if (typeof copyText === 'function') {
+					await copyText(payload)
+				} else if (typeof navigator !== 'undefined' && navigator?.clipboard?.writeText) {
+					await navigator.clipboard.writeText(payload)
+				} else {
+					throw new Error('Clipboard unavailable in this terminal')
+				}
+				state.notice = action === 'hertz_copy_token'
+					? `Copied full radio token (${payload.length} chars) to clipboard.`
+					: 'Copied full Pi .env snippet to clipboard.'
+			} catch (err) {
+				state.notice = single(err?.message || 'Clipboard copy failed — select text manually.')
+			}
+			onChange()
+			return
+		}
 		if (action === 'hertz_mint' || action === 'hertz_rotate') {
 			const rotate = action === 'hertz_rotate'
 			state.busy = true
@@ -1719,13 +1751,16 @@ export function controller({
 					const d = await (await postApi('/api/radio/setup/token', {rotate})).json()
 					if (!d.ok) throw new PublicError(d.error || 'Token provisioning failed.')
 					c.hertzSnippet = String(d.env_snippet || '')
+					const mTok = c.hertzSnippet.match(/^HYPERIA(?:_AGENT)?_TOKEN=(.+)$/m)
+					c.hertzToken = String(d.token || (mTok ? mTok[1].trim() : '') || '')
 					c.hertzSsh = String(d.ssh_tunnel_cmd || '')
 					c.hertz = {...(c.hertz || {}), has_token: true, token_scope: d.scope || 'radio'}
-					state.notice = `${rotate ? 'Rotated' : 'Minted'} (${d.scope || 'radio'} scope). Drag-select snippet to copy to Pi.`
+					state.notice = `${rotate ? 'Rotated' : 'Minted'} (${d.scope || 'radio'} scope). Press C to copy token or E to copy .env.`
 				} else {
-					c.hertzSnippet = 'HYPERIA_URL=http://192.168.1.10:9800\nHYPERIA_TOKEN=hyp_agent_preview'
+					c.hertzToken = 'hyp_agent_preview'
+					c.hertzSnippet = 'HYPERIA_URL=http://192.168.1.10:9800\nHYPERIA_AGENT_TOKEN=hyp_agent_preview'
 					c.hertzSsh = 'ssh -N -R 9800:127.0.0.1:9800 pi@192.168.1.50'
-					state.notice = 'Preview · radio snippet generated.'
+					state.notice = 'Preview · radio snippet generated. Press C to copy token or E to copy .env.'
 				}
 			} catch (err) {
 				state.notice = single(err?.message || 'Token provisioning failed.')
@@ -3784,6 +3819,8 @@ export function controller({
 			const low = text.toLowerCase()
 			if (low === 'm') return runHertzAction('hertz_mint')
 			if (low === 'r') return runHertzAction('hertz_rotate')
+			if (low === 'c') return runHertzAction('hertz_copy_token')
+			if (low === 'e') return runHertzAction('hertz_copy_env')
 			if (low === 'b') return runHertzAction('hertz_bind')
 			if (low === 'u') return runHertzAction('hertz_url')
 			return

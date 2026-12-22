@@ -334,6 +334,9 @@ export default class Term extends React.PureComponent<
         }
         rpc.emit('picker-cwd-change', {uid: this.props.uid, path: cwd});
       },
+      copyText: (text: string) => {
+        if (text) clipboard.writeText(text);
+      },
       getProfiles: () => (this.props as any).profiles || [],
       getDefaultProfile: () => (this.props as any).defaultProfile || undefined,
       launchProfile: (profile: string, cwd?: string) => {

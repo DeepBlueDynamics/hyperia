@@ -832,15 +832,48 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					if (y < base - 2) y++
 				}
 				if (c.hertzSnippet && y < base - 1) {
-					putCol(y++, 'Pi .env snippet (drag to select & copy):', C.mint)
+					const copyActs = [['C', 'Copy token', 'hertz_copy_token'], ['E', 'Copy .env', 'hertz_copy_env']]
+					let cx = start
+					for (const [k, lbl, id] of copyActs) {
+						const len = k.length + lbl.length + 3
+						if (cx + len > w - inset) break
+						tip(cx, y, k, lbl, true)
+						link(cx, y, len, id)
+						cx += len + 2
+					}
+					y += 2
+					const fullW = max(16, w - inset * 2)
+					const putFull = (rawLine, fg = C.ink) => {
+						const str = safe(rawLine)
+						if (!str) return
+						const lineLen = cells(str).length
+						if (lineLen <= w - start - inset) {
+							if (y < base - 1) put(start, y++, str, fg)
+							return
+						}
+						if (lineLen <= fullW) {
+							if (y < base - 1) put(inset, y++, str, fg)
+							return
+						}
+						// Hard-wrap across full pane width with ZERO ellipsis truncation so tokens are always complete.
+						for (let pos = 0; pos < str.length && y < base - 1; pos += fullW) {
+							put(inset, y++, str.slice(pos, pos + fullW), fg)
+						}
+					}
+					if (y < base - 1) putCol(y++, 'Pi .env snippet (full, untruncated):', C.mint)
 					for (const line of String(c.hertzSnippet).split(/\r?\n/)) {
 						if (y >= base - 1) break
-						if (line.trim()) putCol(y++, line, C.ink)
+						if (line.trim()) putFull(line, line.startsWith('HYPERIA_') ? C.mint : C.ink)
 					}
 				}
 				if (c.hertzSsh && y < base - 1) {
+					const fullW = max(16, w - inset * 2)
 					putCol(y++, 'SSH tunnel:', C.dim)
-					if (y < base - 1) putCol(y++, c.hertzSsh, C.blue)
+					const sshStr = safe(c.hertzSsh)
+					const sx = cells(sshStr).length <= w - start - inset ? start : inset
+					for (let pos = 0; pos < sshStr.length && y < base - 1; pos += fullW) {
+						put(sx, y++, sshStr.slice(pos, pos + fullW), C.blue)
+					}
 				}
 			}
 		} else if (s.mode === 'model_settings') {
@@ -1639,7 +1672,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				: s.mode === 'config' ? (s.config?.serviceEditId ? 'Enter save   Esc cancel' : '↑↓ move   Enter expand/edit   R refresh   Esc back')
 					: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? '↑↓ provider   Enter open   D --danger   Esc back' : '↑↓ model   C config   L level   P/B pull·build   Enter save   Esc providers')
 						: s.mode === 'model_settings' ? '↑↓ field   ←→/Enter cycle   S save   R reset   Esc back'
-						: s.mode === 'hertz' ? 'M mint   R rotate   B bind   U url   Esc back'
+			: s.mode === 'hertz' ? 'M mint   R rotate   C copy token   E copy .env   B bind   U url   Esc back'
 							: s.mode === 'services' ? (s.config?.serviceEditId ? 'Enter save   Esc cancel' : '↑↓ select   Enter/E edit   M mode   T token   R refresh   Esc back')
 								: s.mode === 'monitor' ? 'R refresh   Esc / q back'
 								: s.mode === 'toolbox' ? '↑↓ select   Enter launch app   X export MCP   R refresh   Esc / q back'
