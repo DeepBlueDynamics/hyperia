@@ -60,6 +60,59 @@ pub struct FerriculaConfig {
     pub token: Option<String>,
 }
 
+const FERRICULA_KEYRING_SERVICE: &str = "hyperia-agent";
+const FERRICULA_KEYRING_USER: &str = "ferricula:steve";
+
+/// Read the Ferricula / Steve operator bearer token from the OS credential store.
+pub fn read_ferricula_token_keyring() -> Option<String> {
+    keyring::Entry::new(FERRICULA_KEYRING_SERVICE, FERRICULA_KEYRING_USER)
+        .ok()?
+        .get_password()
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Store the Ferricula / Steve operator bearer token securely: tries the OS
+/// credential store first, falling back to `~/.config/ferricula/operator_token`
+/// (mode 0600 on Unix). Never writes raw tokens into `hyperia.json`.
+pub fn save_operator_token(secret: &str) -> Result<&'static str, String> {
+    let val = secret.trim();
+    if val.is_empty() {
+        return Err("Token cannot be empty".into());
+    }
+    if keyring::Entry::new(FERRICULA_KEYRING_SERVICE, FERRICULA_KEYRING_USER)
+        .and_then(|e| e.set_password(val))
+        .is_ok()
+    {
+        return Ok("os_keyring");
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .ok_or_else(|| "Could not determine home directory for token file".to_string())?;
+    let dir = home.join(".config").join("ferricula");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    let path = dir.join("operator_token");
+    std::fs::write(&path, val).map_err(|e| format!("write operator_token failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok("token_file")
+}
+
+/// Delete the stored Ferricula / Steve operator token from OS keyring (best-effort).
+pub fn delete_operator_token() {
+    if let Ok(entry) = keyring::Entry::new(FERRICULA_KEYRING_SERVICE, FERRICULA_KEYRING_USER) {
+        let _ = entry.delete_credential();
+    }
+    if let Some(h) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from) {
+        let default_path = h.join(".config").join("ferricula").join("operator_token");
+        let _ = std::fs::remove_file(default_path);
+    }
+}
+
 /// Resolve the host-side operator bearer token for Ferricula / Steve.
 /// Never exposed to prompts, widgets, or container envs.
 pub fn resolve_operator_token(cfg: &serde_json::Value) -> Option<String> {
@@ -84,6 +137,10 @@ pub fn resolve_operator_token(cfg: &serde_json::Value) -> Option<String> {
                 }
             }
         }
+    }
+
+    if let Some(t) = read_ferricula_token_keyring() {
+        return Some(t);
     }
 
     let explicit_path = cfg["config"]["ferricula"]["token_path"]

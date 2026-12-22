@@ -968,18 +968,22 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				}
 				if (c.serviceEditId && y < base - 1) {
 					y++
-					const promptLabel = `Edit ${c.serviceEditId}: `
-					const fieldText = promptLabel + (s.input || '')
+					const isSecret = c.serviceEditId === 'ferricula_token'
+					const promptLabel = isSecret ? 'Ferricula / Steve token: ' : `Edit ${c.serviceEditId}: `
+					const shown = isSecret ? '•'.repeat((s.input || '').length) : (s.input || '')
+					const fieldText = promptLabel + shown
 					putCol(y, fieldText + '▎', C.mint, '12332f', true)
 					y++
 				} else if (y < base - 1) {
 					y++
-					const rx = centeredText ? start + max(0, floor((bodyWidth - 36) / 2)) : start
+					const rx = centeredText ? start + max(0, floor((bodyWidth - 48) / 2)) : start
 					if (y < base - 1) {
 						let cx = rx
 						cx = tip(cx, y, 'E', 'Edit URL/port', false); link(rx, y, cx - rx, 'service_edit'); cx += 2
 						const mx = cx
 						cx = tip(cx, y, 'M', 'Mode', false); link(mx, y, cx - mx, 'service_mode'); cx += 2
+						const tx = cx
+						cx = tip(cx, y, 'T', 'Steve token', false); link(tx, y, cx - tx, 'service_token'); cx += 2
 						const rfx = cx
 						cx = tip(cx, y, 'R', 'Refresh', false); link(rfx, y, cx - rfx, 'services_refresh')
 						y++
@@ -1570,7 +1574,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? '↑↓ provider   Enter open   D --danger   Esc back' : '↑↓ model   C config   L level   P/B pull·build   Enter save   Esc providers')
 						: s.mode === 'model_settings' ? '↑↓ field   ←→/Enter cycle   S save   R reset   Esc back'
 						: s.mode === 'hertz' ? 'M mint   R rotate   B bind   U url   Esc back'
-							: s.mode === 'services' ? (s.config?.serviceEditId ? 'Enter save   Esc cancel' : '↑↓ select   Enter/E edit   M mode   R refresh   Esc back')
+							: s.mode === 'services' ? (s.config?.serviceEditId ? 'Enter save   Esc cancel' : '↑↓ select   Enter/E edit   M mode   T token   R refresh   Esc back')
 								: s.mode === 'monitor' ? 'R refresh   Esc / q back'
 								: s.mode === 'toolbox' ? '↑↓ select   Enter launch app   X export MCP   R refresh   Esc / q back'
 								: (s.mode === 'shell' || s.mode === 'agent') ? '↑↓/PgUp·Dn scroll   Ctrl+E edit   Enter open   Esc back'

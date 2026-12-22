@@ -1737,6 +1737,17 @@ export function controller({
 		onChange()
 	}
 
+	function startEditFerriculaToken() {
+		const id = SERVICE_ORDER[state.config.serviceIndex || 0] || ''
+		if (id !== 'ferricula') {
+			state.config.serviceIndex = SERVICE_ORDER.indexOf('ferricula')
+		}
+		state.config.serviceEditId = 'ferricula_token'
+		set('')
+		state.notice = 'Paste Ferricula / Steve operator token (masked · OS keyring; "-" to clear) — Enter save · Esc cancel'
+		onChange()
+	}
+
 	async function saveServiceEdit() {
 		const id = state.config.serviceEditId
 		if (!id) return
@@ -1757,21 +1768,33 @@ export function controller({
 			payload = {services: {grubcrawler: {url: val}}}
 		} else if (id === 'ferricula') {
 			payload = {ferricula: {url: val}}
+		} else if (id === 'ferricula_token') {
+			if (!val) {
+				state.config.serviceEditId = ''
+				set('')
+				state.notice = 'Cancelled (empty token).'
+				return onChange()
+			}
+			payload = {ferricula: {token: val}}
 		}
 		state.config.serviceEditId = ''
 		set('')
 		if (!payload) return onChange()
+		const focusId = id === 'ferricula_token' ? 'ferricula' : id
 		if (live) {
 			try {
 				await postApi('/api/agent/config', payload)
-				await openServicesConfig(state.config.returnMode, id)
-				state.notice = `Saved ${id} configuration.`
+				await openServicesConfig(state.config.returnMode, focusId)
+				state.notice = id === 'ferricula_token'
+					? (val === '-' ? 'Cleared Ferricula / Steve operator token.' : 'Saved Ferricula / Steve operator token (OS keyring).')
+					: `Saved ${id} configuration.`
 			} catch (err) {
 				state.notice = single(err?.message || `Failed saving ${id}.`)
 			}
 		} else {
 			if (!state.config.services) state.config.services = {}
 			if (id === 'ollama') state.config.services.ollama = {...(state.config.services.ollama || {}), port: Number(val)}
+			else if (id === 'ferricula_token') state.config.services.ferricula = {...(state.config.services.ferricula || {}), has_token: val !== '-'}
 			else state.config.services[id] = {...(state.config.services[id] || {}), url: val, configured: Boolean(val)}
 			state.notice = `Saved ${id} (preview).`
 		}
@@ -3147,6 +3170,7 @@ export function controller({
 		if (mode === 'services_refresh') return openServicesConfig(state.config.returnMode)
 		if (mode === 'service_edit') return startEditSelectedService()
 		if (mode === 'service_mode') return cycleSelectedServiceMode()
+		if (mode === 'service_token') return startEditFerriculaToken()
 		if (mode.startsWith('svc:')) {
 			const sid = mode.slice(4)
 			if (state.mode === 'services') {
@@ -3636,6 +3660,7 @@ export function controller({
 			}
 			if (enter || text.toLowerCase() === 'e') return startEditSelectedService()
 			if (text.toLowerCase() === 'm') return cycleSelectedServiceMode()
+			if (text.toLowerCase() === 't') return startEditFerriculaToken()
 			if (text.toLowerCase() === 'r') return activate('services_refresh')
 			return
 		}

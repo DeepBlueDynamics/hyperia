@@ -3452,34 +3452,54 @@ async fn probe_nemesis() -> serde_json::Value {
 // ferricula probe is the single source of truth for the embedding pipeline.
 
 async fn probe_ferricula() -> serde_json::Value {
-    let url = std::env::var("FERRICULA_URL").ok()
-        .or_else(|| {
-            read_hyperia_config()
-                .and_then(|c| c["config"]["ferricula"]["url"].as_str().map(|s| s.to_string()))
-        })
-        .unwrap_or_else(|| "http://localhost:8765".to_string());
+    let fc_cfg = super::ferricula::load_ferricula_config();
+    let url = if fc_cfg.url.is_empty() {
+        "http://127.0.0.1:18875".to_string()
+    } else {
+        fc_cfg.url.clone()
+    };
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .unwrap_or_default();
-    let status_resp = client.get(format!("{}/status", url.trim_end_matches('/'))).send().await;
-    let (reachable, memory_count) = match status_resp {
+    let mut req = client.get(format!("{}/status", url.trim_end_matches('/')));
+    if let Some(ref tok) = fc_cfg.token {
+        req = req.bearer_auth(tok);
+    }
+    let status_resp = req.send().await;
+    let (reachable, authenticated, auth_required, memory_count) = match status_resp {
         Ok(r) if r.status().is_success() => {
             let text = r.text().await.unwrap_or_default();
-            // Status is typically a formatted string with "rows=N"; extract.
             let count = text
                 .lines()
                 .find_map(|l| l.trim().strip_prefix("rows="))
                 .and_then(|s| s.split_whitespace().next())
-                .and_then(|s| s.parse::<u64>().ok());
-            (true, count)
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| {
+                    serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|v| v["memory_count"].as_u64().or_else(|| v["rows"].as_u64()))
+                });
+            (true, true, false, count)
         }
-        _ => (false, None),
+        Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
+            (true, false, true, None)
+        }
+        _ => (false, false, false, None),
     };
     serde_json::json!({
         "reachable": reachable,
+        "authenticated": authenticated,
+        "auth_required": auth_required,
+        "has_token": fc_cfg.token.is_some(),
+        "mode": fc_cfg.mode.as_str(),
         "url": url,
         "memory_count": memory_count,
+        "hint": if auth_required {
+            "Steve is reachable but requires the operator bearer token — open /services, select Ferricula / Steve, and press T to paste it (stored in OS keyring; never paste tokens in chat)."
+        } else {
+            ""
+        }
     })
 }
 

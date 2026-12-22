@@ -1373,6 +1373,14 @@ pub async fn post_agent_config(
         if let Some(tp) = fc.get("token_path").and_then(|v| v.as_str()) {
             json["config"]["ferricula"]["token_path"] = serde_json::json!(tp.trim());
         }
+        if let Some(tok) = fc.get("token").and_then(|v| v.as_str()) {
+            let trimmed = tok.trim();
+            if trimmed == "-" {
+                super::ferricula::delete_operator_token();
+            } else if !trimmed.is_empty() {
+                let _ = super::ferricula::save_operator_token(trimmed);
+            }
+        }
     }
     if let Some(danger) = body["n8_danger"].as_bool() {
         json["config"]["agent"]["n8_danger"] = serde_json::json!(danger);
