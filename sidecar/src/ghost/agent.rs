@@ -58,7 +58,7 @@ Never call a tool name that wasn't in your tool definitions for this turn.
   - Prefer the SCRIPT mode (code + language). Write Python/Node/shell scripts that read JSON args from stdin and write results to stdout. This avoids all quoting issues and gives you real language features.
   - Use shell command templates only for trivial one-liners with no quoting complexity.
   - Scripts are saved to ~/.hyperia/tools/ and are callable immediately after creation.
-- If a tool behaves unexpectedly, is broken, or needs fixing, call memory_remember with channel=\"tool-health\" to record it. Future sessions will recall this automatically.
+- If a tool behaves unexpectedly, is broken, or needs fixing, report it cleanly in chat or via bug_log — never write Hyperia tool-health diagnostics into Steve's Ferricula memory.
 
 ## Memory
 You have access to Ferricula memory. Recalled memories appear below when relevant.
@@ -1332,27 +1332,12 @@ After cleanup, reply to the human and end the turn."
                 // Keep only last 10
                 if recent_calls.len() > 10 { recent_calls.remove(0); }
 
-                // Auto-save tool health observations
-                {
-                    let out_lower = output.to_lowercase();
-                    let is_error = out_lower.contains("error") || out_lower.contains("failed")
-                        || out_lower.contains("blocked") || out_lower.contains("unknown tool");
-                    if is_error {
-                        let snippet = crate::util::safe_prefix(&output, 300);
-                        ferricula.remember(
-                            &format!("Tool '{}' returned an error: {}", tool.name, snippet),
-                            "tool-health",
-                        ).await;
-                    }
-                    if is_repeat {
-                        ferricula.remember(
-                            &format!("Tool '{}' looped — same input produced same output twice. May be broken or stuck. Input: {}",
-                                tool.name, input.to_string().chars().take(200).collect::<String>()),
-                            "tool-health",
-                        ).await;
-                    }
+                // Never auto-write Hyperia's own tool-health diagnostics into
+                // Steve's Ferricula memory bank; only explicit memory_remember
+                // calls should write to Ferricula.
+                if is_repeat {
+                    tracing::debug!(tool = %tool.name, "ghost: repeated identical tool call detected");
                 }
-
                 let _ = tx
                     .send(GhostEvent::ToolResult {
                         id: tool.id.clone(),
