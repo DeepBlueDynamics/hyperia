@@ -616,8 +616,7 @@ export class PickerTuiHost {
     if (mode === 'web') {
       const target = value.trim();
       if (!target) {
-        this.cb.openUrlInPane(`${origin}/guide`);
-        return null;
+        return 'Enter a URL to open in a web pane.';
       }
       this.cb.submitUrl(target);
       return null;

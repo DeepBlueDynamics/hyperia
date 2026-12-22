@@ -1,5 +1,5 @@
 <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Hyperia Control Deck</title>
+<title>Hyperia Overwatch</title>
 <style>
   :root{
     --ground:#0a0e15; --panel:#10161f; --panel-2:#141c28;
@@ -341,7 +341,7 @@
   @media(max-width:1250px){#proto{grid-template-columns:minmax(0,1fr);grid-template-rows:none;overflow:auto}
     .pv-toprow,.pv-botrow{grid-template-columns:minmax(0,1fr)}.pv-toprow .pv-col,.pv-botrow .pv-col{height:150px}
     .pv-ring{min-height:460px}.pv-right{overflow:visible}}
-</style></head><body>
+</style></head><body class="proto">
 <div id="pv-ed" role="dialog" aria-label="File editor">
   <div class="ed-box">
     <div class="ed-top"><div class="ed-tabs" id="ed-tabs"></div><button class="ed-close" id="ed-close" title="Close editor (Esc) — open files stay in their tabs">✕</button></div>
@@ -369,18 +369,13 @@
 
 
 <div class="topbar">
-  <span class="brand">HYPERIA CONTROL DECK</span>
+  <span class="brand">HYPERIA OVERWATCH</span>
   <span class="live"><span class="dot"></span>SYSTEM LIVE</span>
   <nav>
-    <a class="on" href="/dashboard">Telemetry</a>
-    <a href="/guide">Guide</a>
-    <!-- #proto_viz retired in Phase 3: use !monitor or Ghost telemetry_query -->
+    <a class="on" href="/dashboard">Overwatch</a>
   </nav>
   <div class="tb-right">
     <span class="uptime num" id="uptime">SESSION 00:00:00</span>
-    <button class="ghost on" id="scope-window">Window</button>
-    <button class="ghost" id="btn-pause">Pause</button>
-    <button class="ghost" id="btn-reset" title="Clear all telemetry counters">Reset</button>
   </div>
 </div>
 
@@ -426,84 +421,6 @@
   </div>
 </section>
 
-<div class="svcbar" id="svcbar"><span class="empty">connecting to services…</span></div>
-
-<div class="shell">
-  <main>
-    <section>
-      <div class="ov-head">
-        <span class="panel-t">Telemetry Overview</span>
-        <div class="ranges" id="ranges">
-          <button data-r="60">1m</button><button data-r="300">5m</button>
-          <button data-r="900" class="on">15m</button><button data-r="3600">1h</button>
-        </div>
-      </div>
-      <div class="cards">
-        <div class="stat c-vio"><div class="lbl">Tokens</div><div class="v" id="s-tok"><span class="nodata">no data</span></div>
-          <div class="sub" id="s-tok-now">no producer reporting tokens</div>
-          <div class="sub" id="s-tok-max"></div>
-          <div class="sub" id="s-tok-all"></div>
-          <canvas id="sp-tok"></canvas></div>
-        <div class="stat c-green"><div class="lbl">File Ops</div><div class="v" id="s-files">0</div><canvas id="sp-files"></canvas></div>
-        <div class="stat c-cyan"><div class="lbl">Network</div><div class="v" id="s-net">0 B</div><canvas id="sp-net"></canvas></div>
-        <div class="stat c-amber"><div class="lbl">Active Panes</div><div class="v" id="s-panes">0</div><canvas id="sp-panes"></canvas></div>
-        <div class="stat c-amber"><div class="lbl">VRAM</div><div class="v" id="s-vram">—</div>
-          <div class="sub" id="s-vram-sub"></div><div class="bar"><i id="s-vram-bar" style="width:0%"></i></div></div>
-      </div>
-    </section>
-
-    <div class="row-flow">
-      <section class="card">
-        <div class="flow-head"><span class="panel-t">Token Flow</span>
-          <span class="legend"><span><span class="sw" style="background:var(--violet)"></span>Input</span>
-          <span><span class="sw" style="background:var(--cyan)"></span>Output</span></span></div>
-        <canvas id="flow"></canvas>
-      </section>
-      <section class="card">
-        <div class="flow-head"><span class="panel-t">Tokens by Pane</span></div>
-        <div class="donut-wrap">
-          <canvas id="donut" width="150" height="150"></canvas>
-          <div class="dlegend" id="dlegend"><div class="empty" style="padding:4px 0">no producer reporting tokens</div></div>
-        </div>
-      </section>
-    </div>
-
-    <section class="card">
-      <div class="flow-head"><span class="panel-t">Pane Activity</span><span class="eyebrow" id="lead-total">—</span></div>
-      <div style="overflow-x:auto">
-      <table>
-        <thead><tr><th>Pane</th><th>In</th><th>Out</th><th>Files</th><th>Net</th><th class="share">Share</th></tr></thead>
-        <tbody id="leaderboard"><tr><td colspan="6"><span class="empty">no per-pane telemetry yet</span></td></tr></tbody>
-      </table>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="flow-head"><span class="panel-t">Live Event Stream</span>
-        <span class="live" style="font-size:9.5px;padding:2px 8px"><span class="dot"></span><span id="ev-state">waiting</span></span></div>
-      <div class="stream" id="stream"><div class="empty" style="padding:8px 0">No events yet — the stream fills as producers report file/network/token events.</div></div>
-    </section>
-  </main>
-
-  <div class="filecol closed-rail" id="filecol">
-    <section class="card">
-      <div class="file-head" onclick="toggleFiles()">
-        <span class="panel-t">File Ops</span>
-        <span class="eyebrow"><span id="fm-count">no data</span> <span id="files-caret">◂</span></span>
-      </div>
-      <div id="fmatrix"><div class="empty" style="padding:8px 0">no file activity reported yet</div></div>
-    </section>
-  </div>
-
-</div>
-
-<div class="botbar">
-  <span class="pill"><span class="led" id="conn-led" style="background:var(--ink-dim)"></span><span id="conn-text">connecting…</span></span>
-  <span class="pill" id="page-src">page: —</span>
-  <span style="flex:1"></span>
-  <span id="poll-state">polling 2s</span>
-</div>
-
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -515,284 +432,20 @@ const fmtB = (n) => { n = n ?? 0;
   return n+" B"; };
 function esc(s){ const d=document.createElement("div"); d.textContent=s??""; return d.innerHTML; }
 
-let names = {};                // uid -> {name, app}
-let lastPaneCount = 0;         // live pane count, sampled into hist for the sparkline
-let paneAgg = {};
-let rangeSecs = 900;
-let paused = false;
 const t0 = Date.now();
-// history rings: [{t, in, out, files, net}] window-level, 2s cadence, ~2h cap
+// Token history ring [{t, in, out}] for the 30-min token flow chart; survives live reloads.
 const hist = [];
-// History survives the live-edit reloads: restore last 2h, save every 10s.
 try{ const s=JSON.parse(localStorage.getItem("deck.hist")||"[]");
   if(Array.isArray(s)) hist.push(...s.filter(h=>h&&h.t>Date.now()-7200000)); }catch(_e){}
 let histSavedAt=0;
-const DONUT_COLORS = ["#a78bfa","#38bdf8","#34d399","#fbbf24","#fb5b6d","#e879f9","#94a3b8"];
 
 setInterval(()=>{ const s=Math.floor((Date.now()-t0)/1000);
   $("uptime").textContent = "SESSION " + [3600,60,1].map(d=>String(Math.floor(s/d)%(d===3600?100:60)).padStart(2,"0")).join(":");
 },1000);
 
-async function fetchNames(){
-  try {
-    const r = await fetch("/api/status"); const j = await r.json();
-    const map = {}; let count = 0;
-    for (const w of j.windows||[]) for (const t of w.tabs||[]) for (const p of t.panes||[]) {
-      map[p.paneId] = { name: p.name || p.title || p.paneId.slice(0,8), app: (p.app&&p.app.name)||p.process||"" };
-      if (p.shell !== "web") count++;
-    }
-    names = map; lastPaneCount = count; $("s-panes").textContent = count;
-  } catch(_e){}
-}
-
-function renderServices(sys){
-  const items = [];
-  const si=(led,name,tip)=>items.push(`<span class="si" title="${esc(tip)}"><i class="led ${led}"></i>${esc(name)}</span>`);
-  const ol = sys.providers?.ollama || {};
-  si(ol.reachable?"up":"down","Ollama",
-     ol.reachable?`up · ${(ol.endpoint||"").replace(/^https?:\/\//,"")} · ${(ol.models||[]).length} models`:"down · not reachable");
-  const fe = sys.ferricula||{};
-  si(fe.reachable?"up":"down","Ferricula",(fe.reachable?"up":"down")+" · "+(fe.base_url||"").replace(/^https?:\/\//,""));
-  const kk = sys.kokoro||{};
-  si(kk.model_present?"up":"na","Kokoro",kk.model_present?"ready":"model downloads on first use");
-  const tr = sys.transcription||{};
-  si(tr.configured?(tr.reachable?"up":"down"):"na","Whisper",
-     tr.configured?((tr.reachable?"up":"down")+" · "+(tr.target||"")):"not configured");
-  $("svcbar").innerHTML = items.join("");
-}
-
-function slice(){ const cut = Date.now() - rangeSecs*1000; return hist.filter(h=>h.t>=cut); }
-
-function drawMini(id, pts, color){
-  const c=$(id); if(!c) return;
-  const w=c.clientWidth||140, h=26; c.width=w; c.height=h;
-  const ctx=c.getContext("2d"); ctx.clearRect(0,0,w,h);
-  if(pts.length<2) return;
-  // Zero-baseline pinned to the bottom edge on every card; curves autoscale to
-  // their own max with fixed headroom above.
-  const max=Math.max(...pts,1);
-  ctx.beginPath();
-  pts.forEach((v,i)=>{ const x=(i/(pts.length-1))*w, y=(h-1)-(v/max)*(h-7); i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
-  ctx.strokeStyle=color; ctx.lineWidth=1.4; ctx.stroke();
-}
-
-function rates(sel){ // per-sample deltas/sec from sliced history
-  const s = slice(); const out=[];
-  for(let i=1;i<s.length;i++){ const dt=(s[i].t-s[i-1].t)/1000;
-    out.push(dt>0?Math.max(0,(sel(s[i])-sel(s[i-1]))/dt):0); }
-  return out;
-}
-
-function drawFlow(){
-  const c=$("flow"); const w=c.clientWidth||700, h=190; c.width=w; c.height=h;
-  const ctx=c.getContext("2d"); ctx.clearRect(0,0,w,h);
-  const rIn=rates(x=>x.in), rOut=rates(x=>x.out);
-  if(rIn.length<2) return;
-  const max=Math.max(...rIn,...rOut,1);
-  const line=(pts,color,fill)=>{
-    ctx.beginPath();
-    pts.forEach((v,i)=>{ const x=(i/(pts.length-1))*w, y=(h-1)-(v/max)*(h-16); i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
-    ctx.strokeStyle=color; ctx.lineWidth=1.6; ctx.stroke();
-    if(fill){ ctx.lineTo(w,h); ctx.lineTo(0,h); ctx.closePath();
-      const g=ctx.createLinearGradient(0,0,0,h); g.addColorStop(0,color+"40"); g.addColorStop(1,color+"00");
-      ctx.fillStyle=g; ctx.fill(); }
-  };
-  line(rIn,"#a78bfa",true); line(rOut,"#38bdf8",true);
-}
-
-function drawDonut(rows){
-  const c=$("donut"); const ctx=c.getContext("2d"); ctx.clearRect(0,0,150,150);
-  const total=rows.reduce((s,r)=>s+r.tot,0);
-  if(!total){ $("dlegend").innerHTML='<div class="empty" style="padding:4px 0">no producer reporting tokens</div>'; return; }
-  let a=-Math.PI/2;
-  rows.slice(0,6).forEach((r,i)=>{
-    const frac=r.tot/total, end=a+frac*2*Math.PI;
-    ctx.beginPath(); ctx.arc(75,75,66,a,end); ctx.arc(75,75,44,end,a,true); ctx.closePath();
-    ctx.fillStyle=DONUT_COLORS[i%DONUT_COLORS.length]; ctx.fill(); a=end;
-  });
-  ctx.fillStyle="#e8eef6"; ctx.font="600 17px ui-monospace,monospace"; ctx.textAlign="center";
-  ctx.fillText(total>=1e6?(total/1e6).toFixed(1)+"M":total>=1e3?(total/1e3).toFixed(1)+"k":String(total),75,72);
-  ctx.fillStyle="#5f6d80"; ctx.font="9px ui-monospace,monospace"; ctx.fillText("tokens",75,86);
-  $("dlegend").innerHTML = rows.slice(0,6).map((r,i)=>
-    `<div class="li"><span><span class="sw" style="background:${DONUT_COLORS[i%DONUT_COLORS.length]}"></span>${esc(r.name)}</span><b>${Math.round(100*r.tot/total)}%</b></div>`).join("");
-}
-
-function renderLeaderboard(){
-  const rows = Object.entries(paneAgg)
-    .map(([uid,t])=>({uid, name:(names[uid]?.name)||(uid==="probe"?"probe (test)":uid.slice(0,8)+" (closed pane)"),
-      app:names[uid]?.app||"", in_:t.tokens_in||0, out:t.tokens_out||0,
-      files:(t.file_reads||0)+(t.file_writes||0)+(t.file_creates||0),
-      net:(t.net_inbound_bytes||0)+(t.net_outbound_bytes||0),
-      tot:(t.tokens_in||0)+(t.tokens_out||0)}))
-    .filter(r=>r.tot>0||r.files>0||r.net>0)
-    .sort((a,b)=>b.tot-a.tot);
-  const grand=rows.reduce((s,r)=>s+r.tot,0);
-  $("lead-total").textContent = fmt(grand)+" tokens total";
-  drawDonut(rows);
-  if(!rows.length){ $("leaderboard").innerHTML='<tr><td colspan="6"><span class="empty">no per-pane telemetry yet</span></td></tr>'; return; }
-  const max=rows[0].tot||1;
-  $("leaderboard").innerHTML = rows.map(r=>
-    `<tr title="${esc(r.uid)}"><td><div class="who">${esc(r.name)}${r.app?`<div class="mdl">${esc(r.app)}</div>`:""}</div></td>
-     <td>${fmt(r.in_)}</td><td>${fmt(r.out)}</td><td>${fmt(r.files)}</td><td>${fmtB(r.net)}</td>
-     <td class="share"><div class="track"><i style="width:${Math.round(100*r.tot/max)}%"></i></div></td></tr>`).join("");
-}
-
-// Client-side accumulator: the server ring (200) floods with Network events and
-// evicts rare FileOp/Tokens within ~2 min — keep everything we've seen this session.
-const evBuf=new Map();
-function renderEvents(t){
-  (t.events||[]).forEach(e=>{
-    evBuf.set(`${e.ts}|${e.pane_uid}|${e.kind}|${e.path||e.host||e.model||""}|${e.bytes||""}`,e);
-  });
-  if(!evBuf.size) return;
-  let evs=[...evBuf.values()].sort((a,b)=>(a.ts||0)-(b.ts||0));
-  if(evs.length>600){ evs=evs.slice(-600); evBuf.clear();
-    evs.forEach(e=>evBuf.set(`${e.ts}|${e.pane_uid}|${e.kind}|${e.path||e.host||e.model||""}|${e.bytes||""}`,e)); }
-  $("ev-state").textContent="streaming";
-  // Rare kinds must not scroll away under the Network flood: always show the
-  // last 12 non-Network events alongside the newest 40 overall.
-  const rare=evs.filter(e=>e.kind!=="Network").slice(-12);
-  const show=[...new Set([...evs.slice(-40),...rare])].sort((a,b)=>(b.ts||0)-(a.ts||0));
-  $("stream").innerHTML = show.map(e=>{
-    const kind=e.kind||"event";
-    const tag=kind==="FileOp"?"file":kind==="Network"?"net":kind==="Tokens"?"tok":"file";
-    const who=names[e.pane_uid]?.name||((e.pane_uid||"").slice(0,8)+" (closed)");
-    const ts=e.ts?new Date(e.ts).toISOString().replace("T"," ").slice(0,19)+"Z":"";
-    let body="";
-    if(kind==="Tokens") body=`${esc(e.model||"")} · +${fmt(e.input)} in / +${fmt(e.output)} out`;
-    else if(kind==="Network") body=`${esc(String(e.direction||"").toLowerCase())} · ${esc(e.host||"")} · ${fmtB(e.bytes)}`;
-    else if(kind==="FileOp") body=`${esc(String(e.op||"").toLowerCase())} · ${esc(e.path||"")}`;
-    else body=esc(JSON.stringify(e)).slice(0,110);
-    return `<div class="ev"><span class="ts">${ts}</span><span class="tag ${tag}">${tag}</span>
-      <span class="body">${body}</span><span class="by">${esc(who)}</span></div>`;}).join("");
-}
-
-// File Ops Matrix: aggregate FileOps per path — op counts, bytes, last touch.
-// Sources: the server's FileOp-only ring (survives page reloads, sidecar
-// 0.17.19+) merged with anything seen in the live-stream buffer.
-const fmBuf=new Map();
-const fmLast={};  // path -> last ts rendered, to flash rows that just changed
-let fmSeeded=false;  // suppress the flash on the very first paint
-function renderFileMatrix(t){
-  ((t&&t.file_events)||[]).forEach(e=>{
-    fmBuf.set(`${e.ts}|${e.pane_uid}|${e.path}|${e.op}|${e.bytes||""}`,e);
-  });
-  for(const e of evBuf.values()){ if(e.kind==="FileOp"&&e.path)
-    fmBuf.set(`${e.ts}|${e.pane_uid}|${e.path}|${e.op}|${e.bytes||""}`,e); }
-  const files={};
-  for(const e of fmBuf.values()){
-    if(!e.path) continue;
-    const f=files[e.path]||(files[e.path]={C:0,W:0,D:0,R:0,Rd:0,bytes:0,last:0,who:new Set()});
-    const op=String(e.op||"");
-    if(op==="Create")f.C++; else if(op==="Write")f.W++; else if(op==="Delete")f.D++;
-    else if(op==="Rename")f.R++; else if(op==="Read")f.Rd++;
-    f.bytes+=e.bytes||0;
-    if(e.ts>f.last)f.last=e.ts;
-    f.who.add(names[e.pane_uid]?.name||(e.pane_uid||"").slice(0,8));
-  }
-  const rows=Object.entries(files).sort((a,b)=>b[1].last-a[1].last).slice(0,40);
-  const totalOps=rows.reduce((s,[,f])=>s+f.C+f.W+f.D+f.R+f.Rd,0);
-  $("fm-count").textContent=rows.length?`${rows.length} files · ${totalOps} ops`:"no data";
-  if(!rows.length) return;
-  // First data with no explicit user choice: open the rail so it's noticed.
-  if(!fmSeeded && localStorage.getItem("deck.files")===null && $("filecol").classList.contains("closed-rail"))
-    toggleFiles(true);
-  const rel=ts=>{const s=(Date.now()-ts)/1000;
-    return s<60?Math.floor(s)+"s":s<3600?Math.floor(s/60)+"m":Math.floor(s/3600)+"h";};
-  $("fmatrix").innerHTML=rows.map(([path,f])=>{
-    const i=path.lastIndexOf("/");
-    const base=i>=0?path.slice(i+1):path, dir=i>=0?path.slice(0,i):"";
-    const chips=[["C",f.C,"cC"],["W",f.W,"cW"],["D",f.D,"cD"],["Rn",f.R,"cR"],["Rd",f.Rd,"cRd"]]
-      .filter(([,n])=>n>0).map(([l,n,c])=>`<span class="chip ${c}">${l}${n>1?"×"+n:""}</span>`).join("");
-    const hot=fmSeeded && f.last>(fmLast[path]||0); fmLast[path]=f.last;
-    return `<div class="frow${hot?" hot":""}" title="${esc(path)} — ${[...f.who].map(esc).join(", ")}${f.bytes?" · "+fmtB(f.bytes):""}">
-      <div class="fpath"><b>${esc(base)}</b><span class="fdir">${esc(dir)}</span></div>
-      <div class="fchips">${chips}</div><span class="fts">${rel(f.last)}</span></div>`;
-  }).join("");
-  fmSeeded=true;
-}
-
-async function refresh(){
-  if (paused) return;
-  try {
-    const [w,p] = await Promise.all([
-      fetch("/api/telemetry/snapshot?level=window").then(r=>r.json()),
-      fetch("/api/telemetry/snapshot?level=pane").then(r=>r.json()),
-    ]);
-    $("conn-led").style.background="var(--green)"; $("conn-text").textContent="connected to hyperia sidecar";
-    const sys=w.system||{}; const wt=w.telemetry||{};
-    paneAgg=p.telemetry||{};
-    renderServices(sys);
-    const vt=sys.vram_gb, vu=sys.vram_used_gb;
-    if(vt){
-      $("s-vram").textContent=(vu!=null?vu.toFixed(1)+" / ":"")+vt+" GB";
-      $("s-vram-bar").style.width=(vu!=null?Math.min(100,Math.round(100*vu/vt)):0)+"%";
-      $("s-vram-sub").textContent=vu!=null?Math.round(100*vu/vt)+"% used":"usage needs sidecar 0.17.21+";
-    } else $("s-vram").textContent="—";
-    $("page-src").textContent="v"+(sys.version||"?")+" · "+(sys.dashboard_source==="disk"?"disk (live)":"embedded");
-
-    // history sample
-    hist.push({t:Date.now(), panes:lastPaneCount, in:wt.tokens_in||0, out:wt.tokens_out||0,
-      files:(wt.file_reads||0)+(wt.file_writes||0)+(wt.file_creates||0)+(wt.file_deletes||0)+(wt.file_renames||0),
-      net:(wt.net_inbound_bytes||0)+(wt.net_outbound_bytes||0)});
-    if(hist.length>3600) hist.shift();
-    if(Date.now()-histSavedAt>10000){ histSavedAt=Date.now();
-      try{ localStorage.setItem("deck.hist",JSON.stringify(hist.slice(-1800))); }catch(_e){} }
-
-    // overview cards
-    const rIn=rates(x=>x.in), rOut=rates(x=>x.out);
-    const s=slice();
-    const tokEver=(wt.tokens_in||0)+(wt.tokens_out||0);
-    if(!tokEver){
-      $("s-tok").innerHTML='<span class="nodata">no data</span>';
-      $("s-tok-now").textContent="no producer reporting tokens";
-      $("s-tok-max").textContent=""; $("s-tok-all").textContent="";
-    } else {
-      const dTotal = s.length>1 ? (s[s.length-1].in+s[s.length-1].out)-(s[0].in+s[0].out) : 0;
-      $("s-tok").innerHTML=fmt(dTotal)+'<span class="u">tok</span>';
-      $("s-tok-now").textContent=`now  in ${Math.round(rIn[rIn.length-1]||0)}/s · out ${Math.round(rOut[rOut.length-1]||0)}/s`;
-      $("s-tok-max").textContent=`max  in ${Math.round(Math.max(0,...rIn))}/s · out ${Math.round(Math.max(0,...rOut))}/s`;
-      $("s-tok-all").textContent=`all-time ${fmt(tokEver)}`;
-    }
-    $("s-files").textContent=fmt((wt.file_reads||0)+(wt.file_writes||0)+(wt.file_creates||0)+(wt.file_deletes||0)+(wt.file_renames||0));
-    $("s-net").textContent=fmtB((wt.net_inbound_bytes||0)+(wt.net_outbound_bytes||0));
-    drawMini("sp-tok",s.map(x=>x.in+x.out),"#a78bfa");
-    drawMini("sp-files",rates(x=>x.files),"#34d399");
-    drawMini("sp-panes",s.map(x=>x.panes||0),"#fbbf24");
-    drawMini("sp-net",rates(x=>x.net),"#38bdf8");
-    drawFlow(); renderLeaderboard(); renderEvents(wt); renderFileMatrix(wt);
-  } catch(_e){
-    $("conn-led").style.background="var(--rose)"; $("conn-text").textContent="sidecar unreachable";
-  }
-}
-
-$("ranges").querySelectorAll("button").forEach(b=>b.onclick=()=>{
-  $("ranges").querySelectorAll("button").forEach(x=>x.classList.remove("on"));
-  b.classList.add("on"); rangeSecs=Number(b.dataset.r); refresh();
-});
-$("btn-pause").onclick=()=>{ paused=!paused;
-  $("btn-pause").textContent=paused?"Resume":"Pause";
-  $("btn-pause").classList.toggle("on",paused);
-  $("poll-state").textContent=paused?"paused":"polling 2s"; };
-$("btn-reset").onclick=async()=>{ if(confirm("Clear all telemetry counters?")){
-  await fetch("/api/telemetry/reset",{method:"POST"}); hist.length=0; refresh(); } };
-$("scope-window").onclick=()=>refresh();
-
-function toggleFiles(auto){
-  const col=$("filecol");
-  col.classList.toggle("closed-rail");
-  $("files-caret").textContent = col.classList.contains("closed-rail") ? "◂" : "▸";
-  if(!auto) try{ localStorage.setItem("deck.files", col.classList.contains("closed-rail")?"0":"1"); }catch(_e){}
-}
-try{
-  if(localStorage.getItem("deck.files")==="1") toggleFiles(true);}catch(_e){}
-
 let pageV=null;
 setInterval(async()=>{ try{ const r=await fetch("/api/dashboard/version"); const j=await r.json();
   if(pageV===null) pageV=j.v; else if(j.v!==pageV) location.reload(); }catch(_e){} },1500);
-
-fetchNames(); setInterval(fetchNames,6000);
-refresh(); setInterval(refresh,2000);
 
 // ---------------------------------------------------------------------------
 // proto_viz tab — real stats only: panes (/api/status), file edits, tokens and
@@ -3402,7 +3055,16 @@ async function pvPoll(){
   const [st, w, p, cm] = await Promise.allSettled([get("/api/status"), get("/api/telemetry/snapshot?level=window"),
     get("/api/telemetry/snapshot?level=pane"), get("/api/dashboard/comms?window_ms="+(PV.mode === "live" ? PV_LIVE_MS : PV.range))]);
   if (st.status === "fulfilled") pvIngestStatus(st.value);
-  if (w.status === "fulfilled") PV.win = w.value;
+  if (w.status === "fulfilled") {
+    PV.win = w.value;
+    const wt = (w.value && w.value.telemetry) || {};
+    hist.push({t: Date.now(), in: wt.tokens_in || 0, out: wt.tokens_out || 0});
+    if (hist.length > 3600) hist.shift();
+    if (Date.now() - histSavedAt > 10000) {
+      histSavedAt = Date.now();
+      try { localStorage.setItem("deck.hist", JSON.stringify(hist.slice(-1800))); } catch (_e) {}
+    }
+  }
   if (p.status === "fulfilled") PV.pane = p.value;
   PV.comms = cm.status === "fulfilled" && cm.value && Array.isArray(cm.value.mail_edges) ? cm.value : null;
   pvBuildNodes(); pvBuildFiles(); pvBuildNet(); pvNoteArrivals(); pvRenderAll();
@@ -3417,32 +3079,16 @@ function pvLoop(ts){
 }
 
 function pvSetMode(){
-  // Phase 3: legacy static #proto_viz tab retired in favor of Ghost's live
-  // Tier 1/2/3 TUI telemetry monitor (!monitor) and structured telemetry_query.
-  if (location.hash === "#proto_viz") {
-    try { history.replaceState(null, "", "/dashboard"); } catch {}
-  }
-  PV.on = false;
-  document.body.classList.remove("proto");
+  PV.on = true;
+  document.body.classList.add("proto");
   document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("on", a.getAttribute("href") === "/dashboard"));
   clearInterval(PV.timer); PV.timer = null;
   clearInterval(PV.radioTimer); PV.radioTimer = null;
   clearInterval(PVH.timer); PVH.timer = null;
-  if (PV.replay) { PV.replay.audio.pause(); PV.replay = null; }
-}
-function _pvSetModeLegacyDisabled(){
-  const on = location.hash === "#proto_viz";
-  PV.on = on; document.body.classList.toggle("proto", on);
-  document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("on",
-    on ? a.getAttribute("href") === "#proto_viz" : a.getAttribute("href") === "/dashboard"));
-  clearInterval(PV.timer); PV.timer = null;
-  clearInterval(PV.radioTimer); PV.radioTimer = null;
-  clearInterval(PVH.timer); PVH.timer = null;
-  if (!on) { if (PV.replay) { PV.replay.audio.pause(); PV.replay = null; } return; }
   pvPoll(); PV.timer = setInterval(pvPoll, 3000);
   clearInterval(PVSC.timer); pvScreensPoll(); PVSC.timer = setInterval(pvScreensPoll, 2000);
   pvRadioPoll(); PV.radioTimer = setInterval(pvRadioPoll, 1000);
-  clearInterval(PVH.timer); pvHealthPoll(); PVH.timer = setInterval(pvHealthPoll, 3000);
+  pvHealthPoll(); PVH.timer = setInterval(pvHealthPoll, 3000);
   if (!PV_REDUCE && !PV.raf) { PV.lastFrame = 0; PV.raf = requestAnimationFrame(pvLoop); }
 }
 window.addEventListener("hashchange", pvSetMode);

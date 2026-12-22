@@ -1220,19 +1220,9 @@ pub async fn ghost_bootchat(
     Json(super::bootstub::handle(&msg))
 }
 
-// ─── Hyperia Agent configuration (epic #131) ────────────────────────────────
-// GET /agent/config serves the config page; the API reads/writes
-// config.agent.* in the shared Hyperia config (hand-editable by design).
-// API keys live in config.agent.keys.<provider> — PLAINTEXT for now, moves to
-// the OS keystore with #130.
-
-/// GET /agent/config — the Hyperia Agent configuration page.
-/// GET /guide — the web-pane start page: DuckDuckGo/URL search bar + the
-/// Hyperia field guide (MCP add commands, basics, links to the agent).
-pub async fn guide_page() -> impl IntoResponse {
-    Html(include_str!("../../static/guide.html"))
-}
-
+// ─── Hyperia Agent configuration API ────────────────────────────────────────
+// Configuration UI lives natively in the TUI (/config); this JSON API reads
+// and writes config.agent.* (keys stored in OS keyring with config fallback).
 pub(crate) fn read_shared_config() -> serde_json::Value {
     config_raw_path()
         .and_then(|p| std::fs::read_to_string(p).ok())

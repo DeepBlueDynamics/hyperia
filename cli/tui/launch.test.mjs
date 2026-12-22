@@ -41,23 +41,25 @@ test('preview is offline, including updates and all menus', async () => {
 		assert.ok(names.length)
 		assert.match(await launch(mode, names[0], false), /Preview only/)
 	}
-	for (const mode of ['dashboard', 'configure', 'update']) assert.match(await launch(mode, '', false), /Preview only/)
+	for (const mode of ['dashboard', 'update']) assert.match(await launch(mode, '', false), /Preview only/)
+	await assert.rejects(launch('configure', '', false), /\/config/)
 	assert.deepEqual(await choices('update', true), [])
 	assert.equal(calls.length, 0)
 })
 
-test('dashboard and configure open on the actual local sidecar, using pane then CLI token', async () => {
+test('dashboard opens Overwatch on the actual local sidecar, using pane then CLI token', async () => {
 	result({paneId: 'demo'})
 	reply('event: message\ndata: ' + JSON.stringify(rpc(content({paneId: 'demo2'}))) + '\n\n')
 	await launch('dashboard', 'https://ignored.invalid', true)
 	delete process.env.HYPERIA_AGENT_TOKEN
-	await launch('configure', '', true)
-	for (const [i, path] of ['/dashboard', '/agent/config'].entries()) {
+	await launch('dashboard', '', true)
+	for (const i of [0, 1]) {
 		assert.equal(calls[i].url, local + '/mcp')
 		assert.equal(calls[i].method, 'POST')
 		assert.equal(calls[i].headers.Authorization, 'Bearer ' + (i === 0 ? 'mock-pane' : 'mock-cli'))
-		assert.deepEqual(params(i), {name: 'terminal_split', arguments: {url: local + path}})
+		assert.deepEqual(params(i), {name: 'terminal_split', arguments: {url: local + '/dashboard'}})
 	}
+	await assert.rejects(launch('configure', '', true), /\/config/)
 })
 
 test('workspace restore uses a name only, separate from saved tabs', async () => {
@@ -105,7 +107,7 @@ test('reject remote or credential-bearing sidecar URLs before any I/O', async ()
 		'http://localhost?code=test', 'http://localhost/mcp#fragment', ':::']) {
 		process.env.HYPERIA_MCP_URL = url
 		await assert.rejects(launch('update', '', true), /local Hyperia/)
-		await assert.rejects(launch('configure', '', true), /local Hyperia/)
+		await assert.rejects(launch('dashboard', '', true), /local Hyperia/)
 		await assert.rejects(choices('agent', true), /local Hyperia/)
 	}
 	assert.equal(calls.length, 0)

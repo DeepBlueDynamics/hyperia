@@ -63,8 +63,10 @@ export async function ensureSidecar(origin = sidecar(), {autostart = true} = {})
 }
 
 export function parameters(kind, value = '', origin = undefined) {
-	if (kind === 'dashboard' || kind === 'configure')
-		return {url: (origin ?? sidecar()) + (kind === 'dashboard' ? '/dashboard' : '/agent/config')}
+	if (kind === 'dashboard')
+		return {url: (origin ?? sidecar()) + '/dashboard'}
+	if (kind === 'configure')
+		throw Error('Configure Hyperia directly in the TUI (/config or press C).')
 	const name = typeof value === 'string' ? value.trim() : ''
 	if (!name || control.test(value)) throw Error('Enter a URL, profile or workspace name.')
 	if (kind === 'web') {
