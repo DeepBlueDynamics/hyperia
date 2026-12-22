@@ -1381,6 +1381,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		bottom = max(y, cardTop - (cardTop > y ? 1 : 0))
 	}
 	const transcript = []
+	let focusThinkRange = null
 	if (chat) {
 		const fullHistory = s.history || []
 		let lastClearIdx = -1
@@ -1459,6 +1460,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					? allLines
 					: allLines.slice(0, 2)
 				const hitId = message.id ? ('toggle_think:' + message.id) : ''
+				const thinkStart = transcript.length
 				for (let i = 0; i < shownLines.length; i++) {
 					const isLast = i === shownLines.length - 1
 					const hintText = expanded && allLines.length > 2 && (i === 0 || isLast)
@@ -1472,6 +1474,9 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 						hint: hintText,
 						hitId
 					})
+				}
+				if (!layoutOnly && expanded && s.pendingFocusThinkId && message.id === s.pendingFocusThinkId) {
+					focusThinkRange = {start: thinkStart, end: transcript.length}
 				}
 				continue
 			}
@@ -1495,6 +1500,19 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		}
 		if (transcript.length) transcript.push(null)
 		const room = max(0, bottom - y)
+		if (!layoutOnly && focusThinkRange && room > 0) {
+			s.pendingFocusThinkId = ''
+			const curScroll = max(0, min(s.scroll || 0, transcript.length - room))
+			const curEnd = transcript.length - curScroll
+			const curTop = max(0, curEnd - room)
+			// If expanding a long thinking block pushed its start above the visible window,
+			// scroll up so the user immediately sees the start (with `▾ collapse`) instead of
+			// watching all +N lines disappear above the top edge.
+			if (focusThinkRange.start < curTop || focusThinkRange.end > curEnd) {
+				const targetEnd = min(transcript.length, focusThinkRange.start + room)
+				s.scroll = max(0, transcript.length - targetEnd)
+			}
+		}
 		const scroll = max(0, min(s.scroll || 0, transcript.length - room)), end = transcript.length - scroll
 		if (!layoutOnly && s.scroll !== scroll) s.scroll = scroll
 		const lines = transcript.slice(max(0, end - room), end)

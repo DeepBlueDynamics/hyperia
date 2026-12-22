@@ -762,3 +762,50 @@ test('Intrinsic Ghost mailbox: renders clickable ✉ count badge and auto-activa
 		globalThis.fetch = origFetch
 	}
 })
+
+test('Thinking toggle stays unique across split/remount snapshots and scrolls long +198 line blocks into view', async () => {
+	// Simulate a pane split/remount preserving history that ALREADY contains `t1` (and even a duplicate `t1`!)
+	const longThought = Array.from({length: 200}, (_, i) => `Thought step ${i + 1}: checking details`).join('\n')
+	const app = controller({
+		live: false,
+		motion: false,
+		initialState: {
+			mode: 'chat',
+			history: [
+				{kind: 'thinking', id: 't1', text: 'Old pre-split thought line 1\nOld line 2\nOld line 3', expanded: false, streaming: false},
+				{kind: 'assistant', text: 'Pre-split reply'},
+				{kind: 'thinking', id: 't1', text: longThought, expanded: false, streaming: false},
+				{kind: 'assistant', text: Array.from({length: 12}, (_, i) => `Reply line ${i + 1}`).join('\n')}
+			]
+		}
+	})
+
+	// Controller must deduplicate colliding IDs from preserved snapshots
+	const thinkRows = app.state.history.filter(m => m.kind === 'thinking')
+	assert.equal(thinkRows.length, 2)
+	assert.notEqual(thinkRows[0].id, thinkRows[1].id, 'remounted thinking blocks must have distinct IDs')
+
+	const before = frame(app.state, 96, 26, 0)
+	const beforeText = before.grid.map(chars).join('\n')
+	assert.ok(beforeText.includes('+198 lines'), 'collapsed 200-line thinking block must show +198 lines')
+
+	// Find the hit on the +198 lines row and click it
+	const longHit = before.hits.find(h => h.id === 'toggle_think:' + thinkRows[1].id)
+	assert.ok(longHit, 'second thinking block must expose its own unique toggle_think hit')
+	await app.activate(longHit.id)
+	assert.equal(thinkRows[0].expanded, false, 'clicking second thinking block must NOT toggle the earlier block')
+	assert.equal(thinkRows[1].expanded, true, 'clicking second thinking block must expand the clicked block')
+
+	// Next paint must scroll the start of the 200-line block into view with `▾ collapse` visible
+	const after = frame(app.state, 96, 26, 0)
+	const afterText = after.grid.map(chars).join('\n')
+	assert.ok(afterText.includes('Thought step 1:'), 'expanding a long thinking block keeps its start visible')
+	assert.ok(afterText.includes('Thought step 5:'), 'expanded lines are immediately readable')
+	assert.ok(afterText.includes('collapse'), 'expanded view shows ▾ collapse toggle')
+	assert.ok(app.state.scroll > 0, 'viewport scrolled up to reveal the start of the 200-line block')
+
+	// Clicking collapse restores the pre-expand scroll position cleanly
+	await app.activate(longHit.id)
+	assert.equal(thinkRows[1].expanded, false)
+	assert.equal(app.state.scroll, 0, 'collapsing restores prior scroll position')
+})

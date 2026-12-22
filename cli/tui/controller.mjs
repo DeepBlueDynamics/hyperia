@@ -300,6 +300,24 @@ export function controller({
 	state.session.workspaceLabel = folderLabel(state.session.workspace)
 	let past = [], recall = 0, draft = '', savedChat = '', active = null, widget = null, paste = false, probe = 0
 	let generation = 0, readyNotice = live ? warning : '', entrySeq = 0, watercoolerNotice = ''
+	// Preserve monotonic IDs across pane split/remount snapshots (initialState.history)
+	// and repair any duplicate or missing IDs so clicking `▸ +N lines` always toggles the clicked block.
+	{
+		const seenIds = new Set()
+		for (const item of [...(state.history || []), ...(state.floatingWidgets || [])]) {
+			const m = typeof item?.id === 'string' && /^(?:t|tui-)(\d+)$/.exec(item.id)
+			if (m) entrySeq = Math.max(entrySeq, Number(m[1]) || 0)
+		}
+		for (const item of state.history || []) {
+			if (item?.kind === 'thinking') {
+				if (!item.id || seenIds.has(item.id)) item.id = 't' + (++entrySeq)
+				seenIds.add(item.id)
+			} else if (item?.kind === 'tui_app') {
+				if (!item.id || seenIds.has(item.id)) item.id = 'tui-' + (++entrySeq)
+				seenIds.add(item.id)
+			}
+		}
+	}
 	let pendingApprovals = []
 	function flushPendingApprovals() {
 		if (!pendingApprovals.length) return
@@ -573,7 +591,18 @@ export function controller({
 		if (!id) return
 		const row = state.history.find(m => m.id === id && m.kind === 'thinking')
 		if (!row) return
-		row.expanded = !row.expanded
+		const nextExpanded = !row.expanded
+		row.expanded = nextExpanded
+		if (nextExpanded) {
+			row._preExpandScroll = Math.max(0, Number(state.scroll) || 0)
+			state.pendingFocusThinkId = id
+		} else {
+			if (typeof row._preExpandScroll === 'number') {
+				state.scroll = Math.max(0, row._preExpandScroll)
+				delete row._preExpandScroll
+			}
+			if (state.pendingFocusThinkId === id) state.pendingFocusThinkId = ''
+		}
 		onChange()
 	}
 	const FLOAT_POSITIONS = [
