@@ -558,6 +558,7 @@ impl ToolRegistry {
                 let note = input["note"].as_str().unwrap_or("");
                 fc.record_mark(label, note).await.to_string()
             }
+            "wake" => fc.wake().await.to_string(),
             _ => {
                 let limit = input["limit"].as_u64().unwrap_or(50) as usize;
                 fc.telemetry_timeline(limit).to_string()
@@ -2404,7 +2405,7 @@ fn steve_telemetry_def() -> ToolDef {
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["mark", "snapshot", "timeline"], "description": "'mark', 'snapshot', or 'timeline' (default)" },
+                "action": { "type": "string", "enum": ["mark", "snapshot", "timeline", "wake"], "description": "'mark', 'snapshot', 'timeline' (default), or 'wake' (wakes Steve into Engaged mode via POST /control/wake)" },
                 "label": { "type": "string", "description": "Short experiment marker label when action='mark' (e.g. 'totem_snapped')" },
                 "note": { "type": "string", "description": "Optional experiment note recorded alongside the marker" },
                 "limit": { "type": "integer", "description": "Max recent events to return for action='timeline' (default 50, max 500)" }

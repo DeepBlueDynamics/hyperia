@@ -298,7 +298,7 @@ pub fn extract_memory_count(status_val: &serde_json::Value) -> Option<u64> {
     None
 }
 
-/// Combined live snapshot of Steve (`/status`, `/identity`, `/dream/latest`).
+/// Combined live snapshot of Steve (`/status`, `/identity`, `/life`, `/dream/latest`).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SteveSnapshot {
     pub ts_ms: u64,
@@ -307,12 +307,13 @@ pub struct SteveSnapshot {
     pub memory_count: Option<u64>,
     pub identity: serde_json::Value,
     pub status: serde_json::Value,
+    pub life: serde_json::Value,
     pub latest_dream: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// Fetch a full authenticated snapshot from Steve (`/status`, `/identity`, `/dream/latest`).
+/// Fetch a full authenticated snapshot from Steve (`/status`, `/identity`, `/life`, `/dream/latest`).
 pub async fn fetch_steve_full_snapshot(client: &reqwest::Client, cfg: &FerriculaConfig) -> SteveSnapshot {
     let ts_ms = now_ms();
     let base = cfg.url.trim_end_matches('/');
@@ -323,7 +324,12 @@ pub async fn fetch_steve_full_snapshot(client: &reqwest::Client, cfg: &Ferricula
         }
         r.send()
     };
-    let (st_res, id_res, dr_res) = tokio::join!(get("/status"), get("/identity"), get("/dream/latest"));
+    let (st_res, id_res, life_res, dr_res) = tokio::join!(
+        get("/status"),
+        get("/identity"),
+        get("/life?journal=10"),
+        get("/dream/latest"),
+    );
 
     let (reachable, http_status, status_val, error) = match st_res {
         Ok(r) => {
@@ -346,7 +352,7 @@ pub async fn fetch_steve_full_snapshot(client: &reqwest::Client, cfg: &Ferricula
             _ => serde_json::Value::Null,
         }
     };
-    let (identity, latest_dream) = tokio::join!(parse_opt(id_res), parse_opt(dr_res));
+    let (identity, life, latest_dream) = tokio::join!(parse_opt(id_res), parse_opt(life_res), parse_opt(dr_res));
     let memory_count = extract_memory_count(&status_val);
 
     SteveSnapshot {
@@ -356,9 +362,47 @@ pub async fn fetch_steve_full_snapshot(client: &reqwest::Client, cfg: &Ferricula
         memory_count,
         identity,
         status: status_val,
+        life,
         latest_dream,
         error,
     }
+}
+
+/// Zero-dependency RFC 4122 UUIDv4 generator for Ferricula 3.0 `ChatRequest` IDs.
+fn new_uuid_v4() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id() as u64;
+    let hi = splitmix64(nanos ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pid << 32));
+    let lo = splitmix64(hi ^ nanos.rotate_left(17) ^ seq.wrapping_add(0x517c_c1b7_2722_0a95));
+
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&hi.to_be_bytes());
+    b[8..].copy_from_slice(&lo.to_be_bytes());
+    b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // RFC 4122 variant 1
+
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3],
+        b[4], b[5],
+        b[6], b[7],
+        b[8], b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15]
+    )
 }
 
 /// Host-brokered HTTP client to Ferricula / Steve.
@@ -366,6 +410,8 @@ pub struct FerriculaBackend {
     /// Optional explicit override (used by unit tests); when `None`, reads live config.
     override_cfg: Option<FerriculaConfig>,
     client: reqwest::Client,
+    chat_client: reqwest::Client,
+    conversation_id: String,
     telemetry: Option<crate::telemetry::TelemetryStore>,
 }
 
@@ -380,6 +426,12 @@ impl FerriculaBackend {
                 .timeout(std::time::Duration::from_secs(12))
                 .build()
                 .unwrap_or_default(),
+            chat_client: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(3))
+                .timeout(std::time::Duration::from_secs(90))
+                .build()
+                .unwrap_or_default(),
+            conversation_id: new_uuid_v4(),
             telemetry: None,
         }
     }
@@ -397,6 +449,12 @@ impl FerriculaBackend {
                 .timeout(std::time::Duration::from_secs(12))
                 .build()
                 .unwrap_or_default(),
+            chat_client: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(3))
+                .timeout(std::time::Duration::from_secs(90))
+                .build()
+                .unwrap_or_default(),
+            conversation_id: new_uuid_v4(),
             telemetry: None,
         }
     }
@@ -479,7 +537,51 @@ impl FerriculaBackend {
         }
     }
 
-    /// Send a conversational peer message to Steve (`POST {url}/talk`).
+    /// Wake Steve into Engaged mode (`POST {url}/control/wake`).
+    pub async fn wake(&self) -> serde_json::Value {
+        let cfg = self.effective_config();
+        if !cfg.mode.allows_talk() || cfg.url.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "backend": "ferricula:off",
+                "error": "Ferricula / Steve is off or unconfigured.",
+            });
+        }
+        match self
+            .authed(self.client.post(format!("{}/control/wake", cfg.url)), &cfg)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let ok = (200..300).contains(&status);
+                let text = resp.text().await.unwrap_or_default();
+                let parsed = serde_json::from_str::<serde_json::Value>(&text)
+                    .unwrap_or_else(|_| serde_json::json!({ "raw": text }));
+                append_steve_event(&serde_json::json!({
+                    "ts_ms": now_ms(),
+                    "op": "control_wake",
+                    "ok": ok,
+                    "http_status": status,
+                    "response": parsed,
+                }));
+                serde_json::json!({
+                    "ok": ok,
+                    "status": status,
+                    "backend": "ferricula:steve",
+                    "response": parsed,
+                })
+            }
+            Err(e) => serde_json::json!({
+                "ok": false,
+                "backend": "ferricula:steve",
+                "error": format!("wake failed: {e}"),
+            }),
+        }
+    }
+
+    /// Send a conversational peer message to Steve (`POST {url}/chat`, matching
+    /// Ferricula 3.0's `#[serde(deny_unknown_fields)] ChatRequest`).
     pub async fn talk(&self, message: &str, sender: &str) -> serde_json::Value {
         let cfg = self.effective_config();
         if !cfg.mode.allows_talk() || cfg.url.is_empty() {
@@ -491,13 +593,21 @@ impl FerriculaBackend {
             });
         }
         let t0 = std::time::Instant::now();
+        let req_id = new_uuid_v4();
+        let conv_id = self.conversation_id.as_str();
+        let reported_origin = if sender.eq_ignore_ascii_case("human") || sender.eq_ignore_ascii_case("user") {
+            "human"
+        } else {
+            "agent"
+        };
         let body = serde_json::json!({
+            "request_id": req_id,
+            "conversation_id": conv_id,
             "message": message,
-            "sender": sender,
-            "source": "hyperia-broker",
+            "reported_origin": reported_origin,
         });
         match self
-            .authed(self.client.post(format!("{}/talk", cfg.url)), &cfg)
+            .authed(self.chat_client.post(format!("{}/chat", cfg.url)), &cfg)
             .json(&body)
             .send()
             .await
@@ -516,7 +626,10 @@ impl FerriculaBackend {
                     "ok": ok,
                     "http_status": status,
                     "latency_ms": latency_ms,
+                    "request_id": req_id,
+                    "conversation_id": conv_id,
                     "sender": sender,
+                    "reported_origin": reported_origin,
                     "message": message,
                     "reply_chars": text.chars().count(),
                     "response": parsed,
@@ -550,6 +663,7 @@ impl FerriculaBackend {
                     "ok": ok,
                     "status": status,
                     "latency_ms": latency_ms,
+                    "conversation_id": conv_id,
                     "backend": "ferricula:steve",
                     "mode": cfg.mode.as_str(),
                     "response": parsed,
@@ -627,14 +741,23 @@ impl FerriculaBackend {
         if !cfg.mode.allows_read() || cfg.url.is_empty() {
             return String::new();
         }
-        let body = serde_json::json!({ "query": query });
-        let resp = match self
-            .authed(self.client.post(format!("{}/recall", cfg.url)), &cfg)
+        let body = serde_json::json!({ "query": query, "limit": 8 });
+        let mut resp_opt = self
+            .authed(self.client.post(format!("{}/memory/recall", cfg.url)), &cfg)
             .json(&body)
             .send()
             .await
-        {
-            Ok(r) if r.status().is_success() => r,
+            .ok();
+        if resp_opt.as_ref().map(|r| r.status().as_u16()) == Some(404) {
+            resp_opt = self
+                .authed(self.client.post(format!("{}/recall", cfg.url)), &cfg)
+                .json(&body)
+                .send()
+                .await
+                .ok();
+        }
+        let resp = match resp_opt {
+            Some(r) if r.status().is_success() => r,
             _ => return String::new(),
         };
         let text = resp.text().await.unwrap_or_default();
@@ -890,21 +1013,16 @@ impl FerriculaBackend {
             })
             .to_string();
         }
-        let identity = self
-            .authed(self.client.get(format!("{}/identity", cfg.url)), &cfg)
-            .send()
-            .await
-            .ok();
-        let status = self
-            .authed(self.client.get(format!("{}/status", cfg.url)), &cfg)
-            .send()
-            .await
-            .ok();
-        let dream = self
-            .authed(self.client.get(format!("{}/dream/latest", cfg.url)), &cfg)
-            .send()
-            .await
-            .ok();
+        let (identity, status, life, dream) = tokio::join!(
+            self.authed(self.client.get(format!("{}/identity", cfg.url)), &cfg).send(),
+            self.authed(self.client.get(format!("{}/status", cfg.url)), &cfg).send(),
+            self.authed(self.client.get(format!("{}/life?journal=10", cfg.url)), &cfg).send(),
+            self.authed(self.client.get(format!("{}/dream/latest", cfg.url)), &cfg).send(),
+        );
+        let identity = identity.ok();
+        let status = status.ok();
+        let life = life.ok();
+        let dream = dream.ok();
 
         let identity_body = match identity {
             Some(r) => r.text().await.unwrap_or_default(),
@@ -913,6 +1031,10 @@ impl FerriculaBackend {
         let status_body = match status {
             Some(r) => r.text().await.unwrap_or_default(),
             None => "{}".into(),
+        };
+        let life_body = match life {
+            Some(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
+            _ => "null".into(),
         };
         let dream_body = match dream {
             Some(r) => r.text().await.unwrap_or_default(),
@@ -930,6 +1052,7 @@ impl FerriculaBackend {
             "mode": cfg.mode.as_str(),
             "identity": parse(&identity_body),
             "status": parse(&status_body),
+            "life": parse(&life_body),
             "latest_dream": parse(&dream_body),
         });
         append_steve_event(&serde_json::json!({
@@ -937,6 +1060,7 @@ impl FerriculaBackend {
             "op": "embody",
             "identity": out["identity"],
             "status": out["status"],
+            "life": out["life"],
             "latest_dream": out["latest_dream"],
         }));
         out.to_string()
@@ -1004,10 +1128,23 @@ mod tests {
     async fn steve_broker_attaches_bearer_token_and_enforces_mode() {
         let app = Router::new()
             .route(
-                "/talk",
+                "/chat",
                 post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
                     let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
                     assert_eq!(auth, "Bearer test-op-token");
+                    let obj = body.as_object().expect("ChatRequest JSON object");
+                    assert_eq!(obj.len(), 4, "Ferricula 3.0 ChatRequest has deny_unknown_fields");
+                    let is_uuid_v4 = |s: &str| {
+                        let b = s.as_bytes();
+                        b.len() == 36
+                            && b[8] == b'-' && b[13] == b'-' && b[18] == b'-' && b[23] == b'-'
+                            && b[14] == b'4'
+                            && matches!(b[19], b'8' | b'9' | b'a' | b'b')
+                            && b.iter().enumerate().all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+                    };
+                    assert!(is_uuid_v4(obj["request_id"].as_str().unwrap_or("")));
+                    assert!(is_uuid_v4(obj["conversation_id"].as_str().unwrap_or("")));
+                    assert_eq!(obj["reported_origin"].as_str(), Some("agent"));
                     Json(serde_json::json!({"reply": format!("Steve heard: {}", body["message"].as_str().unwrap_or(""))}))
                 }),
             )

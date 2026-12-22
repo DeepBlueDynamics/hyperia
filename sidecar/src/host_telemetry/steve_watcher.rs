@@ -27,6 +27,7 @@ pub struct SteveDiffState {
     pub memory_count: Option<u64>,
     pub identity: Value,
     pub status: Value,
+    pub life: Value,
     pub latest_dream: Value,
     pub last_heartbeat_ms: u64,
 }
@@ -37,6 +38,7 @@ pub struct SteveDelta {
     pub reasons: Vec<String>,
     pub memory_delta: Option<i64>,
     pub identity_changed: bool,
+    pub life_changed: bool,
     pub dream_changed: bool,
     pub status_changed: bool,
     pub reachability_changed: bool,
@@ -45,11 +47,13 @@ pub struct SteveDelta {
 /// Pure diff function comparing a newly polled `SteveSnapshot` against the
 /// previous watcher state. Mutates `prev` to the latest state and returns what
 /// changed so every transition (memory creation/deletion, identity/totem shift,
-/// dream consolidation, disconnect/recovery) is captured cleanly.
+/// inner life / urge / meditation change, dream consolidation, disconnect/recovery)
+/// is captured cleanly.
 pub fn diff_snapshot(prev: &mut SteveDiffState, snap: &SteveSnapshot) -> SteveDelta {
     let mut reasons: Vec<String> = Vec::new();
     let mut memory_delta: Option<i64> = None;
     let mut identity_changed = false;
+    let mut life_changed = false;
     let mut dream_changed = false;
     let mut status_changed = false;
     let mut reachability_changed = false;
@@ -60,6 +64,7 @@ pub fn diff_snapshot(prev: &mut SteveDiffState, snap: &SteveSnapshot) -> SteveDe
         prev.memory_count = snap.memory_count;
         prev.identity = snap.identity.clone();
         prev.status = snap.status.clone();
+        prev.life = snap.life.clone();
         prev.latest_dream = snap.latest_dream.clone();
         prev.last_heartbeat_ms = snap.ts_ms;
         return SteveDelta {
@@ -67,6 +72,7 @@ pub fn diff_snapshot(prev: &mut SteveDiffState, snap: &SteveSnapshot) -> SteveDe
             reasons: vec!["baseline_captured".into()],
             memory_delta: None,
             identity_changed: false,
+            life_changed: false,
             dream_changed: false,
             status_changed: false,
             reachability_changed: false,
@@ -100,6 +106,10 @@ pub fn diff_snapshot(prev: &mut SteveDiffState, snap: &SteveSnapshot) -> SteveDe
             identity_changed = true;
             reasons.push("identity_changed".into());
         }
+        if prev.life != snap.life {
+            life_changed = true;
+            reasons.push("life_changed".into());
+        }
         if prev.latest_dream != snap.latest_dream {
             dream_changed = true;
             reasons.push("dream_changed".into());
@@ -112,6 +122,7 @@ pub fn diff_snapshot(prev: &mut SteveDiffState, snap: &SteveSnapshot) -> SteveDe
         prev.memory_count = snap.memory_count;
         prev.identity = snap.identity.clone();
         prev.status = snap.status.clone();
+        prev.life = snap.life.clone();
         prev.latest_dream = snap.latest_dream.clone();
     }
     prev.reachable = snap.reachable;
@@ -121,6 +132,7 @@ pub fn diff_snapshot(prev: &mut SteveDiffState, snap: &SteveSnapshot) -> SteveDe
         reasons,
         memory_delta,
         identity_changed,
+        life_changed,
         dream_changed,
         status_changed,
         reachability_changed,
@@ -213,6 +225,18 @@ pub fn spawn(telemetry: TelemetryStore) {
                         attrs: HashMap::new(),
                     });
                 }
+                if delta.life_changed {
+                    samples.push(MetricSample {
+                        ts_ms: ts,
+                        name: "steve.life.changed".into(),
+                        unit: "events".into(),
+                        kind: "sum".into(),
+                        value: 1.0,
+                        service: "ferricula:steve".into(),
+                        pane_uid: String::new(),
+                        attrs: HashMap::new(),
+                    });
+                }
                 if delta.dream_changed {
                     samples.push(MetricSample {
                         ts_ms: ts,
@@ -245,10 +269,12 @@ pub fn spawn(telemetry: TelemetryStore) {
                         "memory_delta": delta.memory_delta,
                         "reasons": delta.reasons,
                         "identity_changed": delta.identity_changed,
+                        "life_changed": delta.life_changed,
                         "dream_changed": delta.dream_changed,
                         "status_changed": delta.status_changed,
                         "identity": snap.identity,
                         "status": snap.status,
+                        "life": snap.life,
                         "latest_dream": snap.latest_dream,
                     }));
                 }
@@ -274,6 +300,7 @@ mod tests {
             memory_count: mem,
             identity,
             status: json!({ "rows": mem }),
+            life: json!({ "meditating": false }),
             latest_dream: dream,
             error: None,
         }
