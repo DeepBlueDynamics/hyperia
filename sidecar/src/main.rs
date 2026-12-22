@@ -5716,7 +5716,7 @@ async fn main() -> anyhow::Result<()> {
     // shares the exact same WidgetStore and Phase 5 ToolboxStore with Ghost.
     let ghost_token = bridge.identity().mint("Ghost 👻").await.token;
     bridge.trust_agent_token(&ghost_token);
-    let ghost_state = ghost::GhostState::new(args.port, ghost_token);
+    let ghost_state = ghost::GhostState::new_with_telemetry(args.port, ghost_token, telem.clone());
     let shared_registry = ghost_state.registry.clone();
     let state = AppState {
         bridge,
@@ -5730,6 +5730,7 @@ async fn main() -> anyhow::Result<()> {
     };
     host_telemetry::forward::spawn_sender();
     host_telemetry::watcher::spawn(state.bridge.clone(), state.telemetry.clone());
+    host_telemetry::steve_watcher::spawn(state.telemetry.clone());
     radio::spawn(state.bridge.clone());
     host_telemetry::netio::spawn(state.bridge.clone(), state.telemetry.clone());
     deck_health::spawn();
@@ -5867,6 +5868,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/toolbox/ollaya-dispatch", axum::routing::post(ghost::evolve::post_toolbox_ollaya_dispatch))
         .route("/api/ferricula/steve/talk", axum::routing::post(ghost::api::post_steve_talk))
         .route("/api/ferricula/steve/status", axum::routing::get(ghost::api::get_steve_status))
+        .route("/api/ferricula/steve/mark", axum::routing::post(ghost::api::post_steve_mark))
+        .route("/api/ferricula/steve/telemetry", axum::routing::get(ghost::api::get_steve_telemetry))
         .route("/api/web-index/item/{id}", axum::routing::get(web_index::get_item).delete(web_index::delete_item))
         .route("/api/web-index/crawl", axum::routing::post(web_index::post_crawl))
         .route("/api/web-index/crawl/{id}", axum::routing::get(web_index::get_crawl_status))
@@ -5909,6 +5912,7 @@ async fn main() -> anyhow::Result<()> {
         // Claude Code OpenTelemetry (OTLP http/json) from agents in panes.
         .route("/otel/v1/logs", axum::routing::post(host_telemetry::otlp::post_logs))
         .route("/otel/v1/metrics", axum::routing::post(host_telemetry::otlp::post_metrics))
+        .route("/otel/v1/traces", axum::routing::post(host_telemetry::otlp::post_traces))
         .route("/api/dashboard/widgets", axum::routing::get(dashboard::get_widgets).post(dashboard::post_widgets))
         .with_state(dash_state);
 

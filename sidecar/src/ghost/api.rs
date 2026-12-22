@@ -59,13 +59,34 @@ pub struct GhostState {
 
 impl GhostState {
     pub fn new(http_port: u16, ghost_token: String) -> Self {
-        Self::with_store(http_port, ghost_token, super::store::GhostStore::open_default())
+        Self::with_store_and_telemetry(http_port, ghost_token, super::store::GhostStore::open_default(), None)
+    }
+
+    pub fn new_with_telemetry(
+        http_port: u16,
+        ghost_token: String,
+        telemetry: crate::telemetry::TelemetryStore,
+    ) -> Self {
+        Self::with_store_and_telemetry(http_port, ghost_token, super::store::GhostStore::open_default(), Some(telemetry))
     }
 
     pub fn with_store(http_port: u16, ghost_token: String, store: super::store::GhostStore) -> Self {
+        Self::with_store_and_telemetry(http_port, ghost_token, store, None)
+    }
+
+    pub fn with_store_and_telemetry(
+        http_port: u16,
+        ghost_token: String,
+        store: super::store::GhostStore,
+        telemetry: Option<crate::telemetry::TelemetryStore>,
+    ) -> Self {
         let mut sessions = HashMap::new();
         sessions.insert("default".to_string(), Arc::new(Mutex::new(GhostSession::new(25))));
-        let ferricula = Arc::new(FerriculaBackend::live());
+        let mut fc = FerriculaBackend::live();
+        if let Some(t) = telemetry {
+            fc = fc.with_telemetry(t);
+        }
+        let ferricula = Arc::new(fc);
         let registry = Arc::new(ToolRegistry::new(http_port, ghost_token).with_ferricula(ferricula.clone()));
         let assets = Arc::new(AssetStore::new());
         Self {
@@ -1688,7 +1709,7 @@ pub async fn post_steve_talk(
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("hyperia-broker");
-    let fc = FerriculaBackend::new(&load_ferricula_config());
+    let fc = FerriculaBackend::live().with_telemetry(state.telemetry.clone());
     (StatusCode::OK, Json(fc.talk(msg, sender).await))
 }
 
@@ -1708,8 +1729,57 @@ pub async fn get_steve_status(
             Json(serde_json::json!({"ok": false, "error": "Hyperia authentication token required for /api/ferricula/steve/* routes."})),
         );
     }
-    let fc = FerriculaBackend::new(&load_ferricula_config());
+    let fc = FerriculaBackend::live().with_telemetry(state.telemetry.clone());
     (StatusCode::OK, Json(fc.live_status().await))
+}
+
+/// POST /api/ferricula/steve/mark — record an exact-ms experiment marker (e.g. `totem_snapped`)
+/// plus an immediate full `/status` + `/identity` + `/dream/latest` snapshot into `steve-events.jsonl`.
+pub async fn post_steve_mark(
+    State(state): State<crate::AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let caller = state
+        .bridge
+        .resolve_caller(crate::bearer_token(&headers).as_deref())
+        .await;
+    if caller.is_anonymous() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"ok": false, "error": "Hyperia authentication token required for /api/ferricula/steve/* routes."})),
+        );
+    }
+    let label = body["label"].as_str().unwrap_or("mark");
+    let note = body["note"].as_str().unwrap_or("");
+    let fc = FerriculaBackend::live().with_telemetry(state.telemetry.clone());
+    (StatusCode::OK, Json(fc.record_mark(label, note).await))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SteveTimelineQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// GET /api/ferricula/steve/telemetry — return recent Steve telemetry timeline (talks, marks, deltas).
+pub async fn get_steve_telemetry(
+    State(state): State<crate::AppState>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<SteveTimelineQuery>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let caller = state
+        .bridge
+        .resolve_caller(crate::bearer_token(&headers).as_deref())
+        .await;
+    if caller.is_anonymous() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"ok": false, "error": "Hyperia authentication token required for /api/ferricula/steve/* routes."})),
+        );
+    }
+    let fc = FerriculaBackend::live().with_telemetry(state.telemetry.clone());
+    (StatusCode::OK, Json(fc.telemetry_timeline(q.limit.unwrap_or(100))))
 }
 
 /// Curated Ollama allowlist — single source of truth: crate::models.

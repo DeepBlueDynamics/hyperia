@@ -195,6 +195,7 @@ impl ToolRegistry {
         defs.push(memory_neighbors_def());
         defs.push(memory_embody_def());
         defs.push(ferricula_talk_def());
+        defs.push(steve_telemetry_def());
         // Inline-UI tools — show a widget in the chat and block until the
         // user submits a value (or dismisses it).
         defs.push(show_input_def());
@@ -308,6 +309,7 @@ impl ToolRegistry {
             "memory_neighbors" => return self.handle_memory_neighbors(input).await,
             "memory_embody" => return self.handle_memory_embody().await,
             "ferricula_talk" => return self.handle_ferricula_talk(input).await,
+            "steve_telemetry" => return self.handle_steve_telemetry(input).await,
             "show_input" => return self.handle_show(input, "input").await,
             "show_button" => return self.handle_show(input, "button").await,
             "show_picker" => return self.handle_show(input, "picker").await,
@@ -542,6 +544,24 @@ impl ToolRegistry {
         match &self.ferricula {
             Some(fc) => fc.talk(msg, "hyperia-ghost").await.to_string(),
             None => serde_json::json!({"ok": false, "backend": "ferricula:off", "error": "Ferricula / Steve not configured (set URL & mode in /services)."}).to_string(),
+        }
+    }
+
+    async fn handle_steve_telemetry(&self, input: &serde_json::Value) -> String {
+        let Some(fc) = &self.ferricula else {
+            return serde_json::json!({"ok": false, "backend": "ferricula:off", "error": "Ferricula / Steve not configured."}).to_string();
+        };
+        let action = input["action"].as_str().unwrap_or("timeline").trim().to_ascii_lowercase();
+        match action.as_str() {
+            "mark" | "snapshot" => {
+                let label = input["label"].as_str().unwrap_or(if action == "snapshot" { "snapshot" } else { "mark" });
+                let note = input["note"].as_str().unwrap_or("");
+                fc.record_mark(label, note).await.to_string()
+            }
+            _ => {
+                let limit = input["limit"].as_u64().unwrap_or(50) as usize;
+                fc.telemetry_timeline(limit).to_string()
+            }
         }
     }
 
@@ -2373,6 +2393,22 @@ fn ferricula_talk_def() -> ToolDef {
                 "message": { "type": "string", "description": "Message to send to Steve" }
             },
             "required": ["message"]
+        }),
+    }
+}
+
+fn steve_telemetry_def() -> ToolDef {
+    ToolDef {
+        name: "steve_telemetry".into(),
+        description: "Capture or inspect high-resolution telemetry for Steve (Ferricula) in ~/.hyperia/telemetry/steve-events.jsonl and live TelemetryStore. Use action='mark' with a label (e.g. 'totem_snapped', 'totem_willed_back') to drop an exact-ms experiment marker plus an immediate full /status + /identity + /dream/latest snapshot; action='snapshot' for an on-demand state capture; or action='timeline' to read recent talks, marks, memory deltas, and identity shifts.".into(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["mark", "snapshot", "timeline"], "description": "'mark', 'snapshot', or 'timeline' (default)" },
+                "label": { "type": "string", "description": "Short experiment marker label when action='mark' (e.g. 'totem_snapped')" },
+                "note": { "type": "string", "description": "Optional experiment note recorded alongside the marker" },
+                "limit": { "type": "integer", "description": "Max recent events to return for action='timeline' (default 50, max 500)" }
+            }
         }),
     }
 }

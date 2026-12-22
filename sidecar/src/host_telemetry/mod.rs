@@ -12,6 +12,7 @@ pub mod watcher;
 pub mod otlp;
 pub mod netio;
 pub mod proxy;
+pub mod steve_watcher;
 
 use std::collections::HashMap;
 use std::sync::Mutex;

@@ -357,9 +357,158 @@ pub async fn post_metrics(
     (StatusCode::OK, json!({"ingested": ingested}).to_string())
 }
 
+/// Extract span duration metrics and durable trace rows from an OTLP/HTTP JSON
+/// `ExportTraceServiceRequest` (`resourceSpans`).
+pub fn map_traces(v: &Value) -> (Vec<Value>, Vec<crate::telemetry::MetricSample>) {
+    let mut rows = Vec::new();
+    let mut samples = Vec::new();
+    let Some(rspans) = v.get("resourceSpans").and_then(|x| x.as_array()) else {
+        return (rows, samples);
+    };
+    for rs in rspans {
+        let ra = attrs(rs.get("resource").and_then(|r| r.get("attributes")));
+        let service = text(&ra, "service.name").unwrap_or("unknown").to_string();
+        let pane_uid = text(&ra, "hyperia.pane_uid")
+            .or_else(|| text(&ra, "pane.uid"))
+            .unwrap_or("")
+            .to_string();
+        let Some(sspans) = rs.get("scopeSpans").and_then(|x| x.as_array()) else {
+            continue;
+        };
+        for ss in sspans {
+            let Some(spans) = ss.get("spans").and_then(|x| x.as_array()) else {
+                continue;
+            };
+            for sp in spans {
+                let name = sp.get("name").and_then(|x| x.as_str()).unwrap_or("span").to_string();
+                let trace_id = sp.get("traceId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let span_id = sp.get("spanId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let parent_id = sp.get("parentSpanId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let parse_u64 = |v: Option<&Value>| -> u64 {
+                    v.and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0)
+                };
+                let start_ns = parse_u64(sp.get("startTimeUnixNano"));
+                let end_ns = parse_u64(sp.get("endTimeUnixNano"));
+                let dur_ms = if end_ns >= start_ns && start_ns > 0 {
+                    (end_ns - start_ns) as f64 / 1_000_000.0
+                } else {
+                    0.0
+                };
+                let ts_ms = if end_ns > 0 {
+                    end_ns / 1_000_000
+                } else if start_ns > 0 {
+                    start_ns / 1_000_000
+                } else {
+                    crate::ghost::ferricula::now_ms()
+                };
+                let sa = attrs(sp.get("attributes"));
+                let mut str_attrs = stringify_attrs(&sa);
+                str_attrs.insert("span.name".into(), name.clone());
+                if !trace_id.is_empty() {
+                    str_attrs.insert("trace_id".into(), trace_id.clone());
+                }
+                let status_code = sp
+                    .get("status")
+                    .and_then(|s| s.get("code"))
+                    .and_then(|c| c.as_i64().or_else(|| c.as_str().and_then(|s| s.parse().ok())))
+                    .unwrap_or(0);
+
+                rows.push(json!({
+                    "ts_ms": ts_ms,
+                    "service": service,
+                    "pane_uid": pane_uid,
+                    "trace_id": trace_id,
+                    "span_id": span_id,
+                    "parent_span_id": parent_id,
+                    "name": name,
+                    "duration_ms": dur_ms,
+                    "status_code": status_code,
+                    "attrs": str_attrs,
+                }));
+                samples.push(crate::telemetry::MetricSample {
+                    ts_ms,
+                    name: "otel.span.duration_ms".into(),
+                    unit: "ms".into(),
+                    kind: "gauge".into(),
+                    value: dur_ms,
+                    service: service.clone(),
+                    pane_uid: pane_uid.clone(),
+                    attrs: str_attrs,
+                });
+            }
+        }
+    }
+    (rows, samples)
+}
+
+fn append_otel_traces_disk(rows: &[Value]) {
+    if rows.is_empty() {
+        return;
+    }
+    let dir = crate::fsnav::home_dir().join(".hyperia").join("telemetry");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("otel-traces.jsonl");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        for row in rows {
+            if let Ok(line) = serde_json::to_string(row) {
+                let _ = writeln!(file, "{}", crate::util::redact_secrets(&line));
+            }
+        }
+    }
+}
+
+/// POST /otel/v1/traces — ingest OTLP/HTTP JSON traces into durable JSONL + `TelemetryStore`.
+pub async fn post_traces(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, String) {
+    if let Err(e) = check_json(&headers) {
+        return e;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return (StatusCode::BAD_REQUEST, "Bad OTLP traces JSON".into());
+    };
+    let (rows, samples) = map_traces(&v);
+    append_otel_traces_disk(&rows);
+    crate::lume_cli::append_ti_metrics_disk(&samples);
+    let ingested = state.telemetry.record_metrics(samples);
+    (StatusCode::OK, json!({"ingested": ingested, "spans": rows.len()}).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_traces_extracts_span_duration_and_service() {
+        let payload = json!({
+            "resourceSpans": [{
+                "resource": { "attributes": [kv("service.name", json!({"stringValue": "ferricula-steve"}))] },
+                "scopeSpans": [{
+                    "spans": [{
+                        "traceId": "abcd1234",
+                        "spanId": "ef56",
+                        "name": "steve.talk",
+                        "startTimeUnixNano": "1700000000000000000",
+                        "endTimeUnixNano": "1700000000250000000",
+                        "attributes": [kv("totem.state", json!({"stringValue": "absent"}))]
+                    }]
+                }]
+            }]
+        });
+        let (rows, samples) = map_traces(&payload);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].service, "ferricula-steve");
+        assert_eq!(samples[0].name, "otel.span.duration_ms");
+        assert!((samples[0].value - 250.0).abs() < 0.01);
+        assert_eq!(samples[0].attrs.get("totem.state").map(String::as_str), Some("absent"));
+    }
 
     fn kv(k: &str, v: Value) -> Value {
         json!({"key": k, "value": v})

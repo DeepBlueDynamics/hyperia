@@ -268,6 +268,7 @@ pub const DOORS: &[Door] = &[
             "memory_neighbors",
             "memory_embody",
             "ferricula_talk",
+            "steve_telemetry",
         ],
         mcp_tools: &[],
     },

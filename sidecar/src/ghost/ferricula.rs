@@ -214,11 +214,159 @@ pub fn load_ferricula_config() -> FerriculaConfig {
     FerriculaConfig { url, mode, token }
 }
 
+/// Current UNIX epoch timestamp in milliseconds.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Durable append-only JSONL journal for all Steve interactions, watcher deltas,
+/// and experiment marks (`~/.hyperia/telemetry/steve-events.jsonl`).
+pub fn steve_telemetry_path() -> PathBuf {
+    if let Ok(p) = std::env::var("HYPERIA_STEVE_TELEMETRY_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    crate::fsnav::home_dir()
+        .join(".hyperia")
+        .join("telemetry")
+        .join("steve-events.jsonl")
+}
+
+/// Append one redacted JSON event line to `steve-events.jsonl`.
+pub fn append_steve_event(event: &serde_json::Value) {
+    append_steve_event_at(event, &steve_telemetry_path());
+}
+
+pub fn append_steve_event_at(event: &serde_json::Value, path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        if let Ok(line) = serde_json::to_string(event) {
+            let safe = crate::util::redact_secrets(&line);
+            let _ = writeln!(file, "{safe}");
+        }
+    }
+}
+
+/// Read the latest `limit` events from `steve-events.jsonl`.
+pub fn read_steve_events(limit: usize) -> Vec<serde_json::Value> {
+    read_steve_events_at(limit, &steve_telemetry_path())
+}
+
+pub fn read_steve_events_at(limit: usize, path: &std::path::Path) -> Vec<serde_json::Value> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<serde_json::Value> = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    let cap = limit.max(1);
+    if rows.len() > cap {
+        rows = rows.split_off(rows.len() - cap);
+    }
+    rows
+}
+
+/// Extract numeric memory row count from Steve's `/status` response (JSON or `rows=N` text).
+pub fn extract_memory_count(status_val: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = status_val
+        .get("memory_count")
+        .or_else(|| status_val.get("rows"))
+        .or_else(|| status_val.get("memories"))
+        .or_else(|| status_val.get("count"))
+        .and_then(|v| v.as_u64())
+    {
+        return Some(n);
+    }
+    if let Some(raw) = status_val.get("raw").and_then(|v| v.as_str()).or_else(|| status_val.as_str()) {
+        for line in raw.lines() {
+            if let Some(rest) = line.trim().strip_prefix("rows=") {
+                if let Some(n) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Combined live snapshot of Steve (`/status`, `/identity`, `/dream/latest`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SteveSnapshot {
+    pub ts_ms: u64,
+    pub reachable: bool,
+    pub http_status: u16,
+    pub memory_count: Option<u64>,
+    pub identity: serde_json::Value,
+    pub status: serde_json::Value,
+    pub latest_dream: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Fetch a full authenticated snapshot from Steve (`/status`, `/identity`, `/dream/latest`).
+pub async fn fetch_steve_full_snapshot(client: &reqwest::Client, cfg: &FerriculaConfig) -> SteveSnapshot {
+    let ts_ms = now_ms();
+    let base = cfg.url.trim_end_matches('/');
+    let get = |path: &str| {
+        let mut r = client.get(format!("{base}{path}"));
+        if let Some(ref tok) = cfg.token {
+            r = r.bearer_auth(tok);
+        }
+        r.send()
+    };
+    let (st_res, id_res, dr_res) = tokio::join!(get("/status"), get("/identity"), get("/dream/latest"));
+
+    let (reachable, http_status, status_val, error) = match st_res {
+        Ok(r) => {
+            let code = r.status().as_u16();
+            let text = r.text().await.unwrap_or_default();
+            let parsed = serde_json::from_str::<serde_json::Value>(&text)
+                .unwrap_or_else(|_| serde_json::json!({ "raw": text }));
+            ((200..300).contains(&code), code, parsed, None)
+        }
+        Err(e) => (false, 0, serde_json::Value::Null, Some(e.to_string())),
+    };
+
+    let parse_opt = |res: Result<reqwest::Response, reqwest::Error>| async move {
+        match res {
+            Ok(r) if r.status().is_success() => {
+                let txt = r.text().await.unwrap_or_default();
+                serde_json::from_str::<serde_json::Value>(&txt)
+                    .unwrap_or_else(|_| serde_json::json!({ "raw": txt }))
+            }
+            _ => serde_json::Value::Null,
+        }
+    };
+    let (identity, latest_dream) = tokio::join!(parse_opt(id_res), parse_opt(dr_res));
+    let memory_count = extract_memory_count(&status_val);
+
+    SteveSnapshot {
+        ts_ms,
+        reachable,
+        http_status,
+        memory_count,
+        identity,
+        status: status_val,
+        latest_dream,
+        error,
+    }
+}
+
 /// Host-brokered HTTP client to Ferricula / Steve.
 pub struct FerriculaBackend {
     /// Optional explicit override (used by unit tests); when `None`, reads live config.
     override_cfg: Option<FerriculaConfig>,
     client: reqwest::Client,
+    telemetry: Option<crate::telemetry::TelemetryStore>,
 }
 
 impl FerriculaBackend {
@@ -232,6 +380,7 @@ impl FerriculaBackend {
                 .timeout(std::time::Duration::from_secs(12))
                 .build()
                 .unwrap_or_default(),
+            telemetry: None,
         }
     }
 
@@ -248,7 +397,74 @@ impl FerriculaBackend {
                 .timeout(std::time::Duration::from_secs(12))
                 .build()
                 .unwrap_or_default(),
+            telemetry: None,
         }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: crate::telemetry::TelemetryStore) -> Self {
+        self.telemetry = Some(telemetry);
+        self
+    }
+
+    fn emit_metrics(&self, samples: Vec<crate::telemetry::MetricSample>) {
+        if samples.is_empty() {
+            return;
+        }
+        crate::lume_cli::append_ti_metrics_disk(&samples);
+        if let Some(ref t) = self.telemetry {
+            t.record_metrics(samples);
+        }
+    }
+
+    /// Record an explicit experiment marker (e.g. `totem_snapped`, `totem_returned`)
+    /// and immediately capture Steve's full `/status` + `/identity` + `/dream/latest` snapshot.
+    pub async fn record_mark(&self, label: &str, note: &str) -> serde_json::Value {
+        let cfg = self.effective_config();
+        let clean_label = label.trim();
+        let clean_label = if clean_label.is_empty() { "mark" } else { clean_label };
+        let snap = if cfg.mode.allows_talk() && !cfg.url.is_empty() {
+            Some(fetch_steve_full_snapshot(&self.client, &cfg).await)
+        } else {
+            None
+        };
+        let ts = now_ms();
+        let ev = serde_json::json!({
+            "ts_ms": ts,
+            "op": "experiment_mark",
+            "label": clean_label,
+            "note": note.trim(),
+            "mode": cfg.mode.as_str(),
+            "snapshot": snap,
+        });
+        append_steve_event(&ev);
+        let mut attrs = std::collections::HashMap::new();
+        attrs.insert("label".into(), clean_label.to_string());
+        self.emit_metrics(vec![crate::telemetry::MetricSample {
+            ts_ms: ts,
+            name: "steve.experiment.mark".into(),
+            unit: "events".into(),
+            kind: "sum".into(),
+            value: 1.0,
+            service: "ferricula:steve".into(),
+            pane_uid: String::new(),
+            attrs,
+        }]);
+        serde_json::json!({
+            "ok": true,
+            "event": ev,
+            "journal": steve_telemetry_path().to_string_lossy(),
+        })
+    }
+
+    /// Read recent Steve telemetry events (talks, marks, watcher deltas, memories).
+    pub fn telemetry_timeline(&self, limit: usize) -> serde_json::Value {
+        let events = read_steve_events(limit.clamp(1, 500));
+        serde_json::json!({
+            "ok": true,
+            "journal": steve_telemetry_path().to_string_lossy(),
+            "count": events.len(),
+            "events": events,
+        })
     }
 
     pub fn effective_config(&self) -> FerriculaConfig {
@@ -274,6 +490,7 @@ impl FerriculaBackend {
                 "error": "Ferricula / Steve is off or unconfigured (configure in /services).",
             });
         }
+        let t0 = std::time::Instant::now();
         let body = serde_json::json!({
             "message": message,
             "sender": sender,
@@ -287,23 +504,77 @@ impl FerriculaBackend {
         {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                let ok = (200..300).contains(&status);
                 let text = resp.text().await.unwrap_or_default();
+                let latency_ms = t0.elapsed().as_millis() as u64;
                 let parsed: serde_json::Value =
                     serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "text": text }));
+                let ts = now_ms();
+                append_steve_event(&serde_json::json!({
+                    "ts_ms": ts,
+                    "op": "talk",
+                    "ok": ok,
+                    "http_status": status,
+                    "latency_ms": latency_ms,
+                    "sender": sender,
+                    "message": message,
+                    "reply_chars": text.chars().count(),
+                    "response": parsed,
+                }));
+                let mut attrs = std::collections::HashMap::new();
+                attrs.insert("sender".into(), sender.to_string());
+                attrs.insert("http_status".into(), status.to_string());
+                self.emit_metrics(vec![
+                    crate::telemetry::MetricSample {
+                        ts_ms: ts,
+                        name: "steve.talk.latency_ms".into(),
+                        unit: "ms".into(),
+                        kind: "gauge".into(),
+                        value: latency_ms as f64,
+                        service: "ferricula:steve".into(),
+                        pane_uid: String::new(),
+                        attrs: attrs.clone(),
+                    },
+                    crate::telemetry::MetricSample {
+                        ts_ms: ts,
+                        name: "steve.talk.reply_chars".into(),
+                        unit: "chars".into(),
+                        kind: "gauge".into(),
+                        value: text.chars().count() as f64,
+                        service: "ferricula:steve".into(),
+                        pane_uid: String::new(),
+                        attrs,
+                    },
+                ]);
                 serde_json::json!({
-                    "ok": (200..300).contains(&status),
+                    "ok": ok,
                     "status": status,
+                    "latency_ms": latency_ms,
                     "backend": "ferricula:steve",
                     "mode": cfg.mode.as_str(),
                     "response": parsed,
                 })
             }
-            Err(e) => serde_json::json!({
-                "ok": false,
-                "backend": "ferricula:steve",
-                "mode": cfg.mode.as_str(),
-                "error": format!("Steve unreachable: {e}"),
-            }),
+            Err(e) => {
+                let latency_ms = t0.elapsed().as_millis() as u64;
+                let ts = now_ms();
+                append_steve_event(&serde_json::json!({
+                    "ts_ms": ts,
+                    "op": "talk",
+                    "ok": false,
+                    "latency_ms": latency_ms,
+                    "sender": sender,
+                    "message": message,
+                    "error": format!("Steve unreachable: {e}"),
+                }));
+                serde_json::json!({
+                    "ok": false,
+                    "latency_ms": latency_ms,
+                    "backend": "ferricula:steve",
+                    "mode": cfg.mode.as_str(),
+                    "error": format!("Steve unreachable: {e}"),
+                })
+            }
         }
     }
 
@@ -374,6 +645,24 @@ impl FerriculaBackend {
 
         let mut results: Vec<String> = Vec::new();
         Self::extract_recall_texts_filtered(&json, &mut results);
+        let ts = now_ms();
+        append_steve_event(&serde_json::json!({
+            "ts_ms": ts,
+            "op": "recall",
+            "query": query,
+            "hits": results.len(),
+            "results": results.iter().take(8).collect::<Vec<_>>(),
+        }));
+        self.emit_metrics(vec![crate::telemetry::MetricSample {
+            ts_ms: ts,
+            name: "steve.recall.hits".into(),
+            unit: "hits".into(),
+            kind: "gauge".into(),
+            value: results.len() as f64,
+            service: "ferricula:steve".into(),
+            pane_uid: String::new(),
+            attrs: std::collections::HashMap::new(),
+        }]);
         if results.is_empty() {
             return String::new();
         }
@@ -411,11 +700,39 @@ impl FerriculaBackend {
                 "secondary": secondary,
             });
         }
-        let _ = self
+        let res = self
             .authed(self.client.post(format!("{}/remember", cfg.url)), &cfg)
             .json(&body)
             .send()
             .await;
+        let status = res.as_ref().map(|r| r.status().as_u16()).unwrap_or(0);
+        let ts = now_ms();
+        append_steve_event(&serde_json::json!({
+            "ts_ms": ts,
+            "op": "remember",
+            "ok": (200..300).contains(&status),
+            "http_status": status,
+            "channel": channel,
+            "importance": importance,
+            "keystone": keystone,
+            "emotion": emotion.map(|(p, s)| serde_json::json!({"primary": p, "secondary": s})),
+            "text": text,
+        }));
+        let mut attrs = std::collections::HashMap::new();
+        attrs.insert("keystone".into(), keystone.to_string());
+        if let Some((p, _)) = emotion {
+            attrs.insert("emotion".into(), p.to_string());
+        }
+        self.emit_metrics(vec![crate::telemetry::MetricSample {
+            ts_ms: ts,
+            name: "steve.remember.count".into(),
+            unit: "events".into(),
+            kind: "sum".into(),
+            value: 1.0,
+            service: "ferricula:steve".into(),
+            pane_uid: String::new(),
+            attrs,
+        }]);
     }
 
     pub async fn remember(&self, text: &str, channel: &str) {
@@ -608,14 +925,21 @@ impl FerriculaBackend {
                 .unwrap_or(serde_json::Value::Null)
         };
 
-        serde_json::json!({
+        let out = serde_json::json!({
             "backend": "ferricula:steve",
             "mode": cfg.mode.as_str(),
             "identity": parse(&identity_body),
             "status": parse(&status_body),
             "latest_dream": parse(&dream_body),
-        })
-        .to_string()
+        });
+        append_steve_event(&serde_json::json!({
+            "ts_ms": now_ms(),
+            "op": "embody",
+            "identity": out["identity"],
+            "status": out["status"],
+            "latest_dream": out["latest_dream"],
+        }));
+        out.to_string()
     }
 
     /// Legacy chat history endpoint — returns empty now that Ghost sessions live in JSONL `store.rs`.

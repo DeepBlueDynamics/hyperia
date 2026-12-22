@@ -974,9 +974,18 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					const fieldText = promptLabel + shown
 					putCol(y, fieldText + '▎', C.mint, '12332f', true)
 					y++
+					if (y < base - 1) {
+						const subHint = isSecret
+							? 'Enter save to OS keyring   "-" clear   Esc cancel'
+							: (c.serviceEditId === 'ferricula'
+								? 'Enter save URL   Esc cancel   (press [T] on Ferricula row to paste Steve token)'
+								: 'Enter save   Esc cancel')
+						putCol(y, subHint, C.dim)
+						y++
+					}
 				} else if (y < base - 1) {
 					y++
-					const rx = centeredText ? start + max(0, floor((bodyWidth - 48) / 2)) : start
+					const rx = centeredText ? start + max(0, floor((bodyWidth - 52) / 2)) : start
 					if (y < base - 1) {
 						let cx = rx
 						cx = tip(cx, y, 'E', 'Edit URL/port', false); link(rx, y, cx - rx, 'service_edit'); cx += 2
