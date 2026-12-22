@@ -24,6 +24,7 @@ import {
   notifyUserActivity,
   updateSessionDescription,
   updateSessionCwd,
+  updateGhostPaneMirror,
   updateSessionTabName,
   updateSessionLayout,
   updateSessionActive,
@@ -752,7 +753,7 @@ export function newWindow(
       session,
       options.rows || 24,
       options.cols || 80,
-      session.shell || 'shell',
+      session.pty ? session.shell || 'shell' : 'hyperia-ghost',
       '', // tab name assigned by renderer via 'session set tab name'
       rootTabUid,
       window.id
@@ -1218,6 +1219,10 @@ export function newWindow(
     if (window.isFocused()) recordLastCwd(clean);
     rpc.emit('session cwd', {uid, cwd: clean});
     if ((window as any).layoutReady) scheduleLastSessionSave();
+  });
+  rpc.on('picker-tui-mirror', (payload) => {
+    if (!payload?.uid) return;
+    updateGhostPaneMirror(payload.uid, payload);
   });
   // Drag-and-drop: copy OS files dropped onto an IDLE terminal pane into that
   // pane's cwd. The renderer gates on shell state (idle) + a known cwd and sends

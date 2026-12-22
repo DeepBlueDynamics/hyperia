@@ -2237,8 +2237,11 @@ impl Bridge {
                             .trim_end_matches(".exe")
                             .to_string();
                         // Walk child process tree to find the foreground app.
+                        let is_ghost_pane = info.name == "hyperia-ghost";
                         let process = if info.pid > 0 {
                             crate::process::foreground_process_with(&sys, info.pid)
+                        } else if is_ghost_pane {
+                            "hyperia-ghost".to_string()
                         } else {
                             String::new()
                         };
@@ -2266,10 +2269,17 @@ impl Bridge {
                         let is_fallback_idle = (process.is_empty() || process.to_lowercase() == shell.to_lowercase()) && user_active_secs_ago.unwrap_or(999) > 15;
                         let state = if info.shell_has_integration { &info.shell_state } else if is_fallback_idle { "idle" } else { "running" };
 
-                        let app_val = if state == "idle" {
+                        let app_val = if state == "idle" && !is_ghost_pane {
                             serde_json::Value::Null
                         } else if let Some(ref app_info) = info.shell_app {
                             serde_json::to_value(app_info).unwrap_or(serde_json::Value::Null)
+                        } else if is_ghost_pane {
+                            serde_json::json!({
+                                "name": "hyperia-ghost",
+                                "path": "",
+                                "cmdline": "Hyperia Ghost",
+                                "pid": 0
+                            })
                         } else {
                             if !process.is_empty() {
                                 serde_json::json!({
@@ -3345,6 +3355,75 @@ mod tests {
             let away = bridge.classification_for("dead").await.expect("session");
             assert!(!away.focus_protected);
         });
+    }
+
+    #[test]
+    fn ghost_pane_self_identifies_and_mirrors_screen() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let bridge = Bridge::new();
+            let b64 = |s: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s.as_bytes());
+            bridge
+                .handle_message(
+                    &serde_json::json!({
+                        "type": "SessionRegister",
+                        "uid": "ghost-1",
+                        "rows": 24,
+                        "cols": 80,
+                        "pid": 0,
+                        "name": "hyperia-ghost",
+                        "tabName": "Solid Stork",
+                        "rootTabUid": "ghost-1",
+                        "windowId": 1,
+                        "splitLabel": "a",
+                        "tabOrder": 0,
+                        "tabActive": true,
+                        "paneActive": true,
+                        "title": "Mass Swordfish"
+                    })
+                    .to_string(),
+                )
+                .await;
+            bridge
+                .handle_message(
+                    &serde_json::json!({
+                        "type": "SessionShellState",
+                        "uid": "ghost-1",
+                        "state": "idle",
+                        "lastExit": null,
+                        "app": {
+                            "name": "hyperia-ghost",
+                            "path": "",
+                            "cmdline": "Hyperia Ghost · chat · glm-5.3-flash:cloud",
+                            "pid": 0
+                        }
+                    })
+                    .to_string(),
+                )
+                .await;
+            bridge
+                .handle_message(
+                    &serde_json::json!({
+                        "type": "SessionData",
+                        "uid": "ghost-1",
+                        "data": b64("\x1b[0m\x1b[2J\x1b[H< Esc Picker\r\n◆ Hyperia · chat\r\n")
+                    })
+                    .to_string(),
+                )
+                .await;
+
+            let status = bridge.get_status().await;            let pane = &status["windows"][0]["tabs"][0]["panes"][0];
+            assert_eq!(pane["shell"].as_str(), Some("hyperia-ghost"));
+            assert_eq!(pane["process"].as_str(), Some("hyperia-ghost"));
+            assert_eq!(pane["state"].as_str(), Some("idle"));
+            assert_eq!(pane["app"]["name"].as_str(), Some("hyperia-ghost"));
+            assert_eq!(
+                pane["app"]["cmdline"].as_str(),
+                Some("Hyperia Ghost · chat · glm-5.3-flash:cloud")
+            );
+            let joined = bridge.get_screen_text_by_uid("ghost-1").await;
+            assert!(joined.contains("Esc Picker"), "screen should contain mirrored Ghost header: {joined}");
+            assert!(joined.contains("Hyperia"), "screen should contain mirrored Ghost content: {joined}");   });
     }
 
     #[test]

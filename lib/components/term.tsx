@@ -334,6 +334,9 @@ export default class Term extends React.PureComponent<
         }
         rpc.emit('picker-cwd-change', {uid: this.props.uid, path: cwd});
       },
+      onMirror: (payload) => {
+        rpc.emit('picker-tui-mirror', {uid: this.props.uid, ...payload});
+      },
       copyText: (text: string) => {
         if (text) clipboard.writeText(text);
       },

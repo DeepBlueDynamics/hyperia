@@ -75,6 +75,12 @@ interface TrackedSession {
   layoutTitle?: string;
   layoutName?: string;
   layoutUrl?: string;
+  /** Last mirrored identity & screen for a PTY-less Hyperia Ghost pane, replayed on register/reconnect. */
+  ghostShellState?: {
+    state: string;
+    app: {name: string; path: string; cmdline: string; pid: number};
+  };
+  ghostScreenB64?: string;
   /** The tab name came from a web page's title, not a terminal or a rename. */
   tabNameFromWeb?: boolean;
 }
@@ -267,6 +273,16 @@ function sendSessionRegister(uid: string, tracked: TrackedSession) {
   // The sidecar starts a register from "idle, no app"; replay what we know so a
   // reconnect doesn't make a long-running agent look like a bare shell.
   for (const m of sessionReplayMessages(uid, tracked.session)) send(m);
+  if (!tracked.session?.pty && tracked.name === 'hyperia-ghost') {
+    const gs = tracked.ghostShellState || {
+      state: 'idle',
+      app: {name: 'hyperia-ghost', path: '', cmdline: 'Hyperia Ghost · picker', pid: 0}
+    };
+    send({type: 'SessionShellState', uid, state: gs.state, lastExit: null, app: gs.app});
+    if (tracked.ghostScreenB64) {
+      send({type: 'SessionData', uid, data: tracked.ghostScreenB64});
+    }
+  }
   if (tracked.layoutTitle) send({type: 'SessionTitle', uid, title: tracked.layoutTitle});
   if (tracked.layoutName) send({type: 'SessionName', uid, name: tracked.layoutName});
   if (tracked.layoutUrl) send({type: 'SessionCwd', uid, cwd: tracked.layoutUrl});
@@ -1557,7 +1573,7 @@ export function registerSession(
       const b64 = Buffer.from(chunk).toString('base64');
       send({type: 'SessionData', uid, data: b64});
     });
-  } else {
+  } else if (name !== 'hyperia-ghost') {
     isDev && console.warn(`[bridge] No PTY on session ${uid} at registration time`);
   }
 
@@ -1896,6 +1912,60 @@ export function notifyResize(uid: string, rows: number, cols: number) {
     tracked.cols = cols;
   }
   send({type: 'Resize', uid, rows, cols});
+}
+
+/** Mirror a PTY-less Hyperia Ghost / Picker TUI pane's state and plain-text screen to the sidecar. */
+export function updateGhostPaneMirror(
+  uid: string,
+  info: {
+    mode?: string;
+    busy?: boolean;
+    provider?: string;
+    model?: string;
+    screen?: string;
+    cols?: number;
+    rows?: number;
+  }
+) {
+  const tracked = trackedSessions.get(uid);
+  if (!tracked || tracked.session?.pty) return;
+  const mode = String(info.mode || 'pick').trim() || 'pick';
+  const model = String(info.model || '').trim();
+  const provider = String(info.provider || '').trim();
+  const detailParts = ['Hyperia Ghost', mode];
+  if (model && model !== 'Checking…') {
+    detailParts.push(provider && !model.includes(provider) ? `${provider}/${model}` : model);
+  }
+  const shellState = {
+    state: info.busy ? 'running' : 'idle',
+    app: {
+      name: 'hyperia-ghost',
+      path: '',
+      cmdline: detailParts.join(' · '),
+      pid: 0
+    }
+  };
+  tracked.ghostShellState = shellState;
+  send({
+    type: 'SessionShellState',
+    uid,
+    state: shellState.state,
+    lastExit: null,
+    app: shellState.app
+  });
+  const rows = Number(info.rows) || 0;
+  const cols = Number(info.cols) || 0;
+  if (rows > 0 && cols > 0 && (tracked.rows !== rows || tracked.cols !== cols)) {
+    tracked.rows = rows;
+    tracked.cols = cols;
+    send({type: 'Resize', uid, rows, cols});
+  }
+  if (typeof info.screen === 'string') {
+    const frameText = `\x1b[0m\x1b[2J\x1b[H${info.screen.replace(/\r?\n/g, '\r\n')}`;
+    const b64 = Buffer.from(frameText, 'utf8').toString('base64');
+    tracked.ghostScreenB64 = b64;
+    send({type: 'SessionData', uid, data: b64});
+  }
 }
 
 /** Force-remove a session from bridge tracking and notify sidecar. Fallback for when session.on('exit') doesn't fire. */

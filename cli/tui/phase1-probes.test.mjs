@@ -763,49 +763,81 @@ test('Intrinsic Ghost mailbox: renders clickable ✉ count badge and auto-activa
 	}
 })
 
-test('Thinking toggle stays unique across split/remount snapshots and scrolls long +198 line blocks into view', async () => {
-	// Simulate a pane split/remount preserving history that ALREADY contains `t1` (and even a duplicate `t1`!)
+test('Thinking toggle uses non-colliding UUID IDs across split/remounts and scrolls long +198 line blocks into view', async () => {
 	const longThought = Array.from({length: 200}, (_, i) => `Thought step ${i + 1}: checking details`).join('\n')
-	const app = controller({
-		live: false,
-		motion: false,
-		initialState: {
-			mode: 'chat',
-			history: [
-				{kind: 'thinking', id: 't1', text: 'Old pre-split thought line 1\nOld line 2\nOld line 3', expanded: false, streaming: false},
-				{kind: 'assistant', text: 'Pre-split reply'},
-				{kind: 'thinking', id: 't1', text: longThought, expanded: false, streaming: false},
-				{kind: 'assistant', text: Array.from({length: 12}, (_, i) => `Reply line ${i + 1}`).join('\n')}
-			]
+	// Simulate a pane split/remount preserving earlier history that already has a thinking block
+	const origFetch = globalThis.fetch
+	let activeWriter = null
+	globalThis.fetch = async (url) => {
+		const u = String(url)
+		if (u.includes('/api/ghost/debug')) {
+			return Response.json({state: 'idle', provider: 'ollama', model: 'test-model', ollama_reachable: true, model_installed: true})
 		}
-	})
+		if (u.includes('/api/ghost/chat')) {
+			const stream = new ReadableStream({
+				start(c) {
+					const enc = new TextEncoder()
+					activeWriter = {
+						send(obj) { c.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`)) },
+						close() { c.close() }
+					}
+				}
+			})
+			return new Response(stream, {status: 200, headers: {'content-type': 'text/event-stream'}})
+		}
+		return Response.json({})
+	}
+	try {
+		const app = controller({
+			live: true,
+			sidecarOrigin: 'http://127.0.0.1:9800',
+			motion: false,
+			initialState: {
+				mode: 'chat',
+				history: [
+					{kind: 'thinking', id: 't1', text: 'Old pre-split thought line 1\nOld line 2\nOld line 3', expanded: false, streaming: false},
+					{kind: 'assistant', text: 'Pre-split reply'}
+				]
+			}
+		})
+		for (const ch of 'inspect') await app.key(ch, {name: ch})
+		const turn = enter(app)
+		for (let i = 0; i < 40 && !activeWriter; i++) await new Promise(r => setTimeout(r, 5))
+		assert.ok(activeWriter)
+		activeWriter.send({type: 'thinking_start'})
+		activeWriter.send({type: 'thinking_delta', text: longThought})
+		activeWriter.send({type: 'thinking_end'})
+		activeWriter.send({type: 'text_delta', text: Array.from({length: 12}, (_, i) => `Reply line ${i + 1}`).join('\n')})
+		activeWriter.send({type: 'done', stop_reason: 'end_turn', turns: 1})
+		activeWriter.close()
+		await turn
 
-	// Controller must deduplicate colliding IDs from preserved snapshots
-	const thinkRows = app.state.history.filter(m => m.kind === 'thinking')
-	assert.equal(thinkRows.length, 2)
-	assert.notEqual(thinkRows[0].id, thinkRows[1].id, 'remounted thinking blocks must have distinct IDs')
+		const thinkRows = app.state.history.filter(m => m.kind === 'thinking')
+		assert.equal(thinkRows.length, 2)
+		assert.notEqual(thinkRows[0].id, thinkRows[1].id, 'new thinking block must not collide with preserved history ID')
+		assert.match(thinkRows[1].id, /^t-/, 'new thinking block uses non-colliding UUID/nonce ID')
 
-	const before = frame(app.state, 96, 26, 0)
-	const beforeText = before.grid.map(chars).join('\n')
-	assert.ok(beforeText.includes('+198 lines'), 'collapsed 200-line thinking block must show +198 lines')
+		const before = frame(app.state, 96, 26, 0)
+		const beforeText = before.grid.map(chars).join('\n')
+		assert.ok(beforeText.includes('+198 lines'), 'collapsed 200-line thinking block must show +198 lines')
 
-	// Find the hit on the +198 lines row and click it
-	const longHit = before.hits.find(h => h.id === 'toggle_think:' + thinkRows[1].id)
-	assert.ok(longHit, 'second thinking block must expose its own unique toggle_think hit')
-	await app.activate(longHit.id)
-	assert.equal(thinkRows[0].expanded, false, 'clicking second thinking block must NOT toggle the earlier block')
-	assert.equal(thinkRows[1].expanded, true, 'clicking second thinking block must expand the clicked block')
+		const longHit = before.hits.find(h => h.id === 'toggle_think:' + thinkRows[1].id)
+		assert.ok(longHit, 'second thinking block must expose its own unique toggle_think hit')
+		await app.activate(longHit.id)
+		assert.equal(thinkRows[0].expanded, false, 'clicking second thinking block must NOT toggle the earlier block')
+		assert.equal(thinkRows[1].expanded, true, 'clicking second thinking block must expand the clicked block')
 
-	// Next paint must scroll the start of the 200-line block into view with `▾ collapse` visible
-	const after = frame(app.state, 96, 26, 0)
-	const afterText = after.grid.map(chars).join('\n')
-	assert.ok(afterText.includes('Thought step 1:'), 'expanding a long thinking block keeps its start visible')
-	assert.ok(afterText.includes('Thought step 5:'), 'expanded lines are immediately readable')
-	assert.ok(afterText.includes('collapse'), 'expanded view shows ▾ collapse toggle')
-	assert.ok(app.state.scroll > 0, 'viewport scrolled up to reveal the start of the 200-line block')
+		const after = frame(app.state, 96, 26, 0)
+		const afterText = after.grid.map(chars).join('\n')
+		assert.ok(afterText.includes('Thought step 1:'), 'expanding a long thinking block keeps its start visible')
+		assert.ok(afterText.includes('Thought step 5:'), 'expanded lines are immediately readable')
+		assert.ok(afterText.includes('collapse'), 'expanded view shows ▾ collapse toggle')
+		assert.ok(app.state.scroll > 0, 'viewport scrolled up to reveal the start of the 200-line block')
 
-	// Clicking collapse restores the pre-expand scroll position cleanly
-	await app.activate(longHit.id)
-	assert.equal(thinkRows[1].expanded, false)
-	assert.equal(app.state.scroll, 0, 'collapsing restores prior scroll position')
+		await app.activate(longHit.id)
+		assert.equal(thinkRows[1].expanded, false)
+		assert.equal(app.state.scroll, 0, 'collapsing restores prior scroll position')
+	} finally {
+		globalThis.fetch = origFetch
+	}
 })

@@ -62,6 +62,13 @@ export const clean = value => stripAnsi(value).replace(/[\x00-\x09\x0b-\x1f\x7f-
 export const single = value => clean(value).replaceAll('\n', ' ')
 const clamp = (n, min, max) => Math.max(min, Math.min(max, n))
 const timeout = ms => AbortSignal.timeout(ms)
+let fallbackEntrySeq = 0
+function newEntryId(prefix = 't') {
+	if (typeof globalThis.crypto?.randomUUID === 'function') {
+		return `${prefix}-${globalThis.crypto.randomUUID()}`
+	}
+	return `${prefix}-${Date.now().toString(36)}-${++fallbackEntrySeq}`
+}
 export class PublicError extends Error {}
 
 function sleep(ms, signal) {
@@ -299,24 +306,10 @@ export function controller({
 	state.session.workspace = currentWs()
 	state.session.workspaceLabel = folderLabel(state.session.workspace)
 	let past = [], recall = 0, draft = '', savedChat = '', active = null, widget = null, paste = false, probe = 0
-	let generation = 0, readyNotice = live ? warning : '', entrySeq = 0, watercoolerNotice = ''
-	// Preserve monotonic IDs across pane split/remount snapshots (initialState.history)
-	// and repair any duplicate or missing IDs so clicking `▸ +N lines` always toggles the clicked block.
-	{
-		const seenIds = new Set()
-		for (const item of [...(state.history || []), ...(state.floatingWidgets || [])]) {
-			const m = typeof item?.id === 'string' && /^(?:t|tui-)(\d+)$/.exec(item.id)
-			if (m) entrySeq = Math.max(entrySeq, Number(m[1]) || 0)
-		}
-		for (const item of state.history || []) {
-			if (item?.kind === 'thinking') {
-				if (!item.id || seenIds.has(item.id)) item.id = 't' + (++entrySeq)
-				seenIds.add(item.id)
-			} else if (item?.kind === 'tui_app') {
-				if (!item.id || seenIds.has(item.id)) item.id = 'tui-' + (++entrySeq)
-				seenIds.add(item.id)
-			}
-		}
+	let generation = 0, readyNotice = live ? warning : '', watercoolerNotice = ''
+	for (const item of state.history || []) {
+		if (item?.kind === 'thinking' && !item.id) item.id = newEntryId('t')
+		else if (item?.kind === 'tui_app' && !item.id) item.id = newEntryId('tui')
 	}
 	let pendingApprovals = []
 	function flushPendingApprovals() {
@@ -472,7 +465,7 @@ export function controller({
 		let txt = clean(chunk)
 		let last = state.history.at(-1)
 		if (last?.kind !== 'thinking' || !last.streaming) {
-			last = record('thinking', '', {id: 't' + (++entrySeq), expanded: false, streaming: true, bracketed})
+			last = record('thinking', '', {id: newEntryId('t'), expanded: false, streaming: true, bracketed})
 		}
 		if (!last.text || !last.text.trim()) txt = txt.replace(/^(?:\s*\[Thinking:\s*)+/i, '')
 		else txt = txt.replace(/^\s*\[Thinking:\s*/i, '')
@@ -526,7 +519,7 @@ export function controller({
 			const raw = last.text.replace(/^(?:\s*\[Thinking:\s*)+/i, '')
 			const closeIdx = raw.indexOf(']')
 			if (closeIdx < 0) {
-				last.id = last.id || ('t' + (++entrySeq))
+				last.id = last.id || newEntryId('t')
 				last.kind = 'thinking'
 				last.expanded = false
 				last.streaming = true
@@ -535,7 +528,7 @@ export function controller({
 			} else {
 				const thought = raw.slice(0, closeIdx).trim()
 				const rest = raw.slice(closeIdx + 1).replace(/^\s*\n?/, '')
-				last.id = last.id || ('t' + (++entrySeq))
+				last.id = last.id || newEntryId('t')
 				last.kind = 'thinking'
 				last.expanded = false
 				last.streaming = false
@@ -547,7 +540,7 @@ export function controller({
 	}
 	function recordHydrated(kind, text) {
 		if (kind !== 'assistant' || !text.includes('[Thinking:')) {
-			record(kind, text, kind === 'thinking' ? {id: 't' + (++entrySeq), expanded: false, streaming: false} : null)
+			record(kind, text, kind === 'thinking' ? {id: newEntryId('t'), expanded: false, streaming: false} : null)
 			return
 		}
 		let rem = clean(text)
@@ -563,10 +556,10 @@ export function controller({
 			const afterTag = rem.slice(startIdx + '[Thinking:'.length)
 			const endIdx = afterTag.indexOf(']')
 			if (endIdx < 0) {
-				record('thinking', afterTag.trim(), {id: 't' + (++entrySeq), expanded: false, streaming: false})
+				record('thinking', afterTag.trim(), {id: newEntryId('t'), expanded: false, streaming: false})
 				break
 			}
-			record('thinking', afterTag.slice(0, endIdx).trim(), {id: 't' + (++entrySeq), expanded: false, streaming: false})
+			record('thinking', afterTag.slice(0, endIdx).trim(), {id: newEntryId('t'), expanded: false, streaming: false})
 			rem = afterTag.slice(endIdx + 1)
 		}
 	}
@@ -625,7 +618,7 @@ export function controller({
 		return 'top-right'
 	}
 	function applyTuiWidget(ev) {
-		const id = single(ev?.id || ('tui-' + (++entrySeq)))
+		const id = single(ev?.id || newEntryId('tui'))
 		const action = String(ev?.action || 'upsert').trim().toLowerCase()
 		if (action === 'close' || action === 'remove' || action === 'dismiss') {
 			closeTuiWidget(id, false)

@@ -1,7 +1,7 @@
 import type {Terminal} from '@xterm/xterm';
 
 import {controller} from '../../cli/tui/controller.mjs';
-import {createRenderer, hitTest} from '../../cli/tui/screen.mjs';
+import {createRenderer, frame as renderFrame, hitTest} from '../../cli/tui/screen.mjs';
 import {createVtDecoder} from '../../cli/tui/vt-input.mjs';
 import rpc from '../rpc';
 import {profileFitsPlatform as fitsPlatform} from '../utils/native-shell';
@@ -122,6 +122,15 @@ export interface PickerTuiHostCallbacks {
   sessionId?: string;
   getWorkspace?: () => string;
   onWorkspaceChange?: (cwd: string) => void;
+  onMirror?: (payload: {
+    mode: string;
+    busy: boolean;
+    provider: string;
+    model: string;
+    screen?: string;
+    cols: number;
+    rows: number;
+  }) => void;
   copyText?: (text: string) => void;
   getProfiles: () => any[];
   getDefaultProfile: () => string | undefined;
@@ -225,6 +234,11 @@ export class PickerTuiHost {
   }) => void;
   private paneStorageKey = '';
   private lastPersisted = '';
+  private mirrorTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastMirroredScreen = '';
+  private lastMirroredMeta = '';
+  private lastMirroredBusy = false;
+  private lastMirroredMode = '';
   private downPos: {x: number; y: number} | null = null;
   private boundEl: HTMLElement | null = null;
   private onDomMouseDown = (e: MouseEvent) => {
@@ -372,6 +386,7 @@ export class PickerTuiHost {
       onChange: () => {
         this.dirty = true;
         this.persistPaneSession();
+        this.scheduleMirror();
       }
     } as any);
     if (preserved && this.app.state?.config) {
@@ -433,6 +448,7 @@ export class PickerTuiHost {
       el.addEventListener('wheel', this.onDomWheel, {passive: false});
     }
     this.paint();
+    this.scheduleMirror(true);
     this.tick = setInterval(() => this.paint(), 55);
     void this.app.connect();
     void this.refreshN8Providers();
@@ -873,6 +889,69 @@ export class PickerTuiHost {
     this.term.write('\x1b[0m\x1b[2J\x1b[H');
     this.dirty = true;
     this.paint();
+    this.scheduleMirror();
+  }
+
+  private scheduleMirror(immediate = false) {
+    if (this.disposed || !this.cb.onMirror) return;
+    const st = this.app?.state;
+    if (!st) return;
+    const mode = String(st.mode || 'pick');
+    const busy = Boolean(st.busy);
+    const shouldFlushNow = immediate || (this.lastMirroredBusy && !busy) || mode !== this.lastMirroredMode;
+    if (shouldFlushNow) {
+      if (this.mirrorTimer) {
+        clearTimeout(this.mirrorTimer);
+        this.mirrorTimer = null;
+      }
+      this.flushMirror();
+      return;
+    }
+    if (this.mirrorTimer) return;
+    const delayMs = busy ? 900 : 280;
+    this.mirrorTimer = setTimeout(() => {
+      this.mirrorTimer = null;
+      this.flushMirror();
+    }, delayMs);
+  }
+
+  private flushMirror() {
+    if (this.disposed || !this.cb.onMirror) return;
+    const st = this.app?.state;
+    if (!st) return;
+    const cols = Math.max(2, this.term.cols || 80);
+    const rows = Math.max(2, this.term.rows || 24);
+    const mode = String(st.mode || 'pick');
+    const busy = Boolean(st.busy);
+    const provider = String(st.provider || '');
+    const model = String(st.model || '');
+    const {grid} = renderFrame({...st, motion: false}, cols, rows, 0);
+    const plain = grid
+      .map((row: any[]) =>
+        row
+          .map((cell: any) => (cell && cell[0] ? cell[0] : ' '))
+          .join('')
+          .replace(/\s+$/, '')
+      )
+      .join('\n')
+      .replace(/\n+$/, '');
+    const meta = `${mode}|${busy ? 1 : 0}|${provider}|${model}|${cols}x${rows}`;
+    const screenChanged = plain !== this.lastMirroredScreen;
+    const metaChanged = meta !== this.lastMirroredMeta;
+    if (!screenChanged && !metaChanged) return;
+    this.lastMirroredMeta = meta;
+    this.lastMirroredBusy = busy;
+    this.lastMirroredMode = mode;
+    if (screenChanged) this.lastMirroredScreen = plain;
+    this.cb.onMirror({
+      mode,
+      busy,
+      provider,
+      model,
+      ...(screenChanged ? {screen: plain} : {}),
+      cols,
+      rows
+    });
   }
 
   private paint() {
@@ -925,6 +1004,10 @@ export class PickerTuiHost {
     if (this.tick) {
       clearInterval(this.tick);
       this.tick = null;
+    }
+    if (this.mirrorTimer) {
+      clearTimeout(this.mirrorTimer);
+      this.mirrorTimer = null;
     }
     if (this.boundEl) {
       this.boundEl.removeEventListener('mousedown', this.onDomMouseDown, true);
