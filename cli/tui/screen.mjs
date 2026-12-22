@@ -843,27 +843,38 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					}
 					y += 2
 					const fullW = max(16, w - inset * 2)
-					const putFull = (rawLine, fg = C.ink) => {
+					const putFull = (rawLine, fg = C.ink, hitId = '') => {
 						const str = safe(rawLine)
 						if (!str) return
 						const lineLen = cells(str).length
 						if (lineLen <= w - start - inset) {
-							if (y < base - 1) put(start, y++, str, fg)
+							if (y < base - 1) {
+								if (hitId) link(start, y, lineLen, hitId)
+								put(start, y++, str, fg)
+							}
 							return
 						}
 						if (lineLen <= fullW) {
-							if (y < base - 1) put(inset, y++, str, fg)
+							if (y < base - 1) {
+								if (hitId) link(inset, y, lineLen, hitId)
+								put(inset, y++, str, fg)
+							}
 							return
 						}
 						// Hard-wrap across full pane width with ZERO ellipsis truncation so tokens are always complete.
 						for (let pos = 0; pos < str.length && y < base - 1; pos += fullW) {
-							put(inset, y++, str.slice(pos, pos + fullW), fg)
+							const chunk = str.slice(pos, pos + fullW)
+							if (hitId) link(inset, y, cells(chunk).length, hitId)
+							put(inset, y++, chunk, fg)
 						}
 					}
-					if (y < base - 1) putCol(y++, 'Pi .env snippet (full, untruncated):', C.mint)
+					if (y < base - 1) putCol(y++, 'Pi .env snippet (click C / token to copy):', C.mint)
 					for (const line of String(c.hertzSnippet).split(/\r?\n/)) {
 						if (y >= base - 1) break
-						if (line.trim()) putFull(line, line.startsWith('HYPERIA_') ? C.mint : C.ink)
+						if (line.trim()) {
+							const isTok = /^HYPERIA(?:_AGENT)?_TOKEN=/.test(line.trim())
+							putFull(line, line.startsWith('HYPERIA_') ? C.mint : C.ink, isTok ? 'hertz_copy_token' : 'hertz_copy_env')
+						}
 					}
 				}
 				if (c.hertzSsh && y < base - 1) {

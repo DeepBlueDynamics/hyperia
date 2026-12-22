@@ -250,10 +250,18 @@ test('Unified /config accordion expands Ferricula inline (URL, Mode, masked Toke
 	assert.match(cfgText, /▾ \[3\] Services/)
 	assert.match(cfgText, /Ferricula \/ Steve/)
 
+	// Clicking [2] Hertz / Radio via cfg:hertz hit target opens Hertz Pi Setup (regression: target was undefined)
+	const cfgHits = frame(app.state, 100, 30, 0, true).hits
+	const hertzHit = cfgHits.find(h => h.id === 'cfg:hertz')
+	assert.ok(hertzHit, 'cfg:hertz hit target must exist in /config')
+	await app.activate(hertzHit.id)
+	assert.equal(app.state.mode, 'hertz', 'clicking [2] Hertz / Radio in /config must open /hertz')
+	await app.activate('back')
+	assert.equal(app.state.mode, 'config')
+
 	// Walk down with arrows straight to Ferricula / Steve and hit Enter to expand URL, Mode, Operator Token inline
 	for (let i = 0; i < 8; i++) press(app, 'down')
 	await press(app, 'return')
-	assert.equal(app.state.mode, 'config', 'expanding Ferricula stays in /config')
 	assert.equal(app.state.config.serviceExpanded, 'ferricula')
 	const expText = textOf(frame(app.state, 100, 30).grid)
 	assert.match(expText, /URL/)

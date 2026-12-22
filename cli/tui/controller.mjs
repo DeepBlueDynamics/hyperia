@@ -1396,6 +1396,7 @@ export function controller({
 
 	async function openConfigHub(returnMode = state.mode === 'chat' ? 'chat' : 'pick') {
 		state.config.returnMode = returnMode
+		state.config.hubReturnMode = returnMode
 		state.config.selected = 0
 		switchTo('config')
 		onChange()
@@ -3265,7 +3266,7 @@ export function controller({
 				return switchTo(state.monitor.returnMode || 'chat')
 			}
 			const ret = state.config.returnMode || 'pick'
-			if (ret === 'config') return openConfigHub('pick')
+			if (ret === 'config') return openConfigHub(state.config.hubReturnMode || 'pick')
 			return switchTo(ret)
 		}
 		if (mode === 'sessions') return openSessions()
@@ -3419,6 +3420,7 @@ export function controller({
 			return toggleServiceExpanded(sid)
 		}
 		if (mode.startsWith('cfg:')) {
+			const target = mode.slice(4)
 			return activate(target)
 		}
 		if (mode === 'check_mail') {
