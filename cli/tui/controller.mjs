@@ -1,5 +1,6 @@
 // Shared pure TUI controller for both Node (`hyperia tui`) and Electron xterm.js picker panes.
 // Zero Node-only imports so it runs identically in Node 22+ and Electron's renderer.
+import {buildConfigRows, buildServiceAccordionRows} from './screen.mjs'
 
 const modes = ['web', 'shell', 'agent', 'sessions', 'restore', 'chat', 'update']
 const shortcuts = {w: 'web', s: 'shell', h: 'agent', a: 'agent', o: 'sessions', r: 'restore', u: 'update', d: 'dashboard', c: 'configure'}
@@ -200,6 +201,8 @@ export function controller({
 			hertzSnippet: '',
 			hertzSsh: '',
 			services: null,
+			servicesOpen: true,
+			serviceExpanded: '',
 			serviceIndex: 0,
 			serviceEditId: ''
 		},
@@ -1712,40 +1715,125 @@ export function controller({
 		}
 	}
 
-	function startEditSelectedService() {
-		const id = SERVICE_ORDER[state.config.serviceIndex || 0] || 'nemesis8'
-		const sv = state.config.services || {}
-		if (id === 'nemesis8') {
-			state.notice = 'Nemesis8 runs via `n8 serve --background` on :9801 (or toggle --danger in /config).'
+	async function refreshServicesInPlace() {
+		if (!live) {
+			state.config.services = state.config.services || {
+				nemesis8: {running: true, binary: true, mcp: true, containers: ['n8-merry-eel'], url: 'http://127.0.0.1:9801'},
+				ollama: {running: true, port: 11434, url: 'http://127.0.0.1:11434', container: 'daemon'},
+				ollaya: {running: false, configured: false, url: '', mode: 'offline_router'},
+				grubcrawler: {running: false, configured: false, url: '', active_backend: 'internal_http_webpane'},
+				ferricula: {running: false, configured: false, target: 'steve', url: '', mode: 'off', has_token: false}
+			}
 			onChange()
 			return
 		}
-		state.config.serviceEditId = id
-		if (id === 'ollama') {
+		try {
+			const s = await (await fetchApi('/api/agent/services', {signal: timeout(4000)})).json()
+			state.config.services = s.services || {}
+		} catch (err) {
+			state.notice = single(err?.message || 'Could not query local services.')
+		}
+		onChange()
+	}
+
+	function serviceRowAtCursor() {
+		if (state.mode === 'config') {
+			const rows = buildConfigRows(state)
+			const r = rows[Math.max(0, Math.min(rows.length - 1, state.config.selected || 0))]
+			if (!r) return ''
+			if (r.kind === 'service') return r.id
+			if (r.kind === 'svc_field') return r.service
+			return ''
+		}
+		const rows = buildServiceAccordionRows(state.config)
+		const r = rows[Math.max(0, Math.min(rows.length - 1, state.config.serviceIndex || 0))]
+		if (!r) return SERVICE_ORDER[state.config.serviceIndex || 0] || 'nemesis8'
+		return r.kind === 'svc_field' ? r.service : r.id
+	}
+
+	function startEditServiceField(serviceId, field = 'url') {
+		const sv = state.config.services || {}
+		if (serviceId === 'nemesis8') {
+			state.notice = 'Nemesis8 runs via `n8 serve --background` on :9801 (or toggle --danger above).'
+			onChange()
+			return
+		}
+		if (field === 'mode') {
+			return cycleServiceMode(serviceId)
+		}
+		if (field === 'token' || serviceId === 'ferricula_token') {
+			state.config.serviceExpanded = 'ferricula'
+			state.config.serviceEditId = 'ferricula_token'
+			set('')
+			state.notice = 'Paste Ferricula / Steve operator token (masked · OS keyring; "-" to clear) — Enter save · Esc cancel'
+			onChange()
+			return
+		}
+		state.config.serviceEditId = serviceId
+		if (serviceId === 'ollama') {
 			set(String(sv.ollama?.port || state.config.ollamaPort || 11434))
 			state.notice = 'Ollama port (e.g. 11434) — Enter save · Esc cancel'
-		} else if (id === 'ollaya') {
+		} else if (serviceId === 'ollaya') {
 			set(String(sv.ollaya?.url || 'http://127.0.0.1:11435'))
 			state.notice = 'Ollaya URL (empty to clear) — Enter save · Esc cancel'
-		} else if (id === 'grubcrawler') {
+		} else if (serviceId === 'grubcrawler') {
 			set(String(sv.grubcrawler?.url || sv.grub?.url || 'http://127.0.0.1:8090'))
 			state.notice = 'Grub Crawler URL (empty = internal WebPane/HTTP) — Enter save · Esc cancel'
-		} else if (id === 'ferricula') {
+		} else if (serviceId === 'ferricula') {
 			set(String(sv.ferricula?.url || 'http://127.0.0.1:18875'))
 			state.notice = 'Ferricula / Steve URL (empty to clear) — Enter save · Esc cancel'
 		}
 		onChange()
 	}
 
-	function startEditFerriculaToken() {
-		const id = SERVICE_ORDER[state.config.serviceIndex || 0] || ''
-		if (id !== 'ferricula') {
-			state.config.serviceIndex = SERVICE_ORDER.indexOf('ferricula')
+	function toggleServiceExpanded(serviceId) {
+		if (serviceId === 'nemesis8') {
+			state.notice = 'Nemesis8 runs via `n8 serve --background` on :9801 (toggle --danger above).'
+			onChange()
+			return
 		}
-		state.config.serviceEditId = 'ferricula_token'
+		state.config.serviceEditId = ''
 		set('')
-		state.notice = 'Paste Ferricula / Steve operator token (masked · OS keyring; "-" to clear) — Enter save · Esc cancel'
+		const opening = state.config.serviceExpanded !== serviceId
+		state.config.serviceExpanded = opening ? serviceId : ''
+		if (state.mode === 'config') {
+			state.config.servicesOpen = true
+			const rows = buildConfigRows(state)
+			const idx = opening
+				? rows.findIndex(r => r.kind === 'svc_field' && r.service === serviceId)
+				: rows.findIndex(r => r.kind === 'service' && r.id === serviceId)
+			if (idx >= 0) state.config.selected = idx
+		} else if (state.mode === 'services') {
+			const rows = buildServiceAccordionRows(state.config)
+			const idx = opening
+				? rows.findIndex(r => r.kind === 'svc_field' && r.service === serviceId)
+				: rows.findIndex(r => r.kind === 'service' && r.id === serviceId)
+			if (idx >= 0) state.config.serviceIndex = idx
+		}
+		state.notice = opening
+			? `Expanded ${serviceId} — ↑↓ field · Enter edit/cycle · ← collapse`
+			: `Collapsed ${serviceId}.`
 		onChange()
+	}
+
+	function startEditSelectedService() {
+		const id = serviceRowAtCursor() || 'nemesis8'
+		startEditServiceField(id, id === 'ollama' ? 'port' : 'url')
+	}
+
+	function startEditFerriculaToken() {
+		state.config.servicesOpen = true
+		state.config.serviceExpanded = 'ferricula'
+		if (state.mode === 'config') {
+			const rows = buildConfigRows(state)
+			const idx = rows.findIndex(r => r.kind === 'svc_field' && r.service === 'ferricula' && r.field === 'token')
+			if (idx >= 0) state.config.selected = idx
+		} else if (state.mode === 'services') {
+			const rows = buildServiceAccordionRows(state.config)
+			const idx = rows.findIndex(r => r.kind === 'svc_field' && r.service === 'ferricula' && r.field === 'token')
+			if (idx >= 0) state.config.serviceIndex = idx
+		}
+		startEditServiceField('ferricula', 'token')
 	}
 
 	async function saveServiceEdit() {
@@ -1780,11 +1868,10 @@ export function controller({
 		state.config.serviceEditId = ''
 		set('')
 		if (!payload) return onChange()
-		const focusId = id === 'ferricula_token' ? 'ferricula' : id
 		if (live) {
 			try {
 				await postApi('/api/agent/config', payload)
-				await openServicesConfig(state.config.returnMode, focusId)
+				await refreshServicesInPlace()
 				state.notice = id === 'ferricula_token'
 					? (val === '-' ? 'Cleared Ferricula / Steve operator token.' : 'Saved Ferricula / Steve operator token (OS keyring).')
 					: `Saved ${id} configuration.`
@@ -1801,8 +1888,7 @@ export function controller({
 		onChange()
 	}
 
-	async function cycleSelectedServiceMode() {
-		const id = SERVICE_ORDER[state.config.serviceIndex || 0] || ''
+	async function cycleServiceMode(id) {
 		const sv = state.config.services || {}
 		if (id === 'ollaya') {
 			const cur = sv.ollaya?.mode || 'offline_router'
@@ -1830,6 +1916,11 @@ export function controller({
 		}
 		state.notice = 'Mode cycling applies to Ollaya and Ferricula / Steve.'
 		onChange()
+	}
+
+	async function cycleSelectedServiceMode() {
+		const id = serviceRowAtCursor()
+		return cycleServiceMode(id)
 	}
 	// ── Phase 2: Local Web Archive (!save, !crawl, !find, ★ Bookmarks) ──────
 	function tzOffsetMins() {
@@ -3167,21 +3258,72 @@ export function controller({
 		}
 		if (mode === 'save_provider') return saveProviderChoice()
 		if (mode.startsWith('hertz_')) return runHertzAction(mode)
-		if (mode === 'services_refresh') return openServicesConfig(state.config.returnMode)
-		if (mode === 'service_edit') return startEditSelectedService()
+		if (mode === 'outside_dismiss') {
+			if (state.config.serviceEditId) {
+				state.config.serviceEditId = ''
+				set('')
+				state.notice = 'Cancelled.'
+				onChange()
+				return
+			}
+			if (state.config.promptKind) {
+				state.config.promptKind = ''
+				set('')
+				onChange()
+				return
+			}
+			return activate('back')
+		}
+		if (mode === 'services_toggle') {
+			state.config.servicesOpen = state.config.servicesOpen === false
+			if (!state.config.servicesOpen) {
+				state.config.serviceExpanded = ''
+				state.config.serviceEditId = ''
+				set('')
+			}
+			const rows = buildConfigRows(state)
+			const hdrIdx = rows.findIndex(r => r.kind === 'services_header')
+			if (hdrIdx >= 0) state.config.selected = hdrIdx
+			onChange()
+			return
+		}
+		if (mode.startsWith('svc_toggle:')) {
+			const sid = mode.slice(11)
+			return toggleServiceExpanded(sid)
+		}
+		if (mode.startsWith('svc_field:')) {
+			const parts = mode.slice(10).split(':')
+			const sid = parts[0] || ''
+			const fld = parts[1] || 'url'
+			if (sid) {
+				state.config.servicesOpen = true
+				state.config.serviceExpanded = sid
+				if (state.mode === 'config') {
+					const rows = buildConfigRows(state)
+					const idx = rows.findIndex(r => r.kind === 'svc_field' && r.service === sid && r.field === fld)
+					if (idx >= 0) state.config.selected = idx
+				} else if (state.mode === 'services') {
+					const rows = buildServiceAccordionRows(state.config)
+					const idx = rows.findIndex(r => r.kind === 'svc_field' && r.service === sid && r.field === fld)
+					if (idx >= 0) state.config.serviceIndex = idx
+				}
+				return startEditServiceField(sid, fld)
+			}
+			return
+		}
+		if (mode === 'services_refresh') return state.mode === 'config' ? refreshServicesInPlace() : openServicesConfig(state.config.returnMode)
+		if (mode === 'service_edit') {
+			const rows = buildServiceAccordionRows(state.config)
+			const r = rows[Math.max(0, Math.min(rows.length - 1, state.config.serviceIndex || 0))]
+			if (r?.kind === 'svc_field') return startEditServiceField(r.service, r.field)
+			if (r?.kind === 'service' && r.expandable) return toggleServiceExpanded(r.id)
+			return startEditSelectedService()
+		}
 		if (mode === 'service_mode') return cycleSelectedServiceMode()
 		if (mode === 'service_token') return startEditFerriculaToken()
 		if (mode.startsWith('svc:')) {
 			const sid = mode.slice(4)
-			if (state.mode === 'services') {
-				const idx = SERVICE_ORDER.indexOf(sid)
-				if (idx >= 0) {
-					state.config.serviceIndex = idx
-					startEditSelectedService()
-				}
-				return
-			}
-			return openServicesConfig(state.mode === 'config' ? 'config' : 'pick', sid)
+			return toggleServiceExpanded(sid)
 		}
 		if (mode.startsWith('cfg:')) {
 			return activate(target)
@@ -3234,9 +3376,14 @@ export function controller({
 			return choose('update', '')
 		}
 		if (mode === 'dashboard') return choose(mode, '')
+		if (mode === 'chat') {
+			state.config.serviceEditId = ''
+			state.config.promptKind = ''
+			switchTo('chat')
+			return
+		}
 		if (!modes.includes(mode)) return
 		switchTo(mode)
-		if (mode === 'chat') return
 		const id = generation
 		if (mode === 'shell' || mode === 'agent') set(state[mode] || (live ? '' : initial[mode]))
 		else if (mode === 'restore' && state.restore) set(state.restore)
@@ -3424,19 +3571,78 @@ export function controller({
 			return
 		}
 
-		// ── /config hub ──────────────────────────────────────────────────────
+		// ── /config unified hub + collapsible Local Services accordion ───────
 		if (state.mode === 'config') {
+			if (state.config.serviceEditId) {
+				if (name === 'escape') {
+					state.config.serviceEditId = ''
+					set('')
+					state.notice = 'Cancelled.'
+					onChange()
+					return
+				}
+				if (enter) return saveServiceEdit()
+				return edit(text, name, ctrl)
+			}
 			if (name === 'escape') return activate('back')
-			const items = state.config.items
-			if (name === 'up') { state.config.selected = (state.config.selected + items.length - 1) % items.length; return }
-			if (name === 'down') { state.config.selected = (state.config.selected + 1) % items.length; return }
-			if (enter) return activate(items[state.config.selected]?.id)
-			const byNum = items.find(it => it.key === text)
-			if (byNum) return activate(byNum.id)
+			const rows = buildConfigRows(state)
+			const n = Math.max(1, rows.length)
+			state.config.selected = Math.max(0, Math.min(n - 1, state.config.selected || 0))
+			const cur = rows[state.config.selected]
+			if (name === 'up' || (ctrl && name === 'p')) {
+				state.config.selected = (state.config.selected + n - 1) % n
+				onChange()
+				return
+			}
+			if (name === 'down' || (ctrl && name === 'n')) {
+				state.config.selected = (state.config.selected + 1) % n
+				onChange()
+				return
+			}
+			if (name === 'left') {
+				if (cur?.kind === 'svc_field' || (cur?.kind === 'service' && cur.expanded)) {
+					const sid = cur.kind === 'svc_field' ? cur.service : cur.id
+					state.config.serviceExpanded = ''
+					const nextRows = buildConfigRows(state)
+					const idx = nextRows.findIndex(r => r.kind === 'service' && r.id === sid)
+					if (idx >= 0) state.config.selected = idx
+					onChange()
+					return
+				}
+				if (cur?.kind === 'services_header' && cur.open) {
+					return activate('services_toggle')
+				}
+			}
+			if (name === 'right') {
+				if (cur?.kind === 'services_header' && !cur.open) return activate('services_toggle')
+				if (cur?.kind === 'service' && cur.expandable && !cur.expanded) return toggleServiceExpanded(cur.id)
+			}
+			if (enter || (ch === ' ' && (cur?.kind === 'toggle_danger' || cur?.kind === 'svc_field' && cur.cycle))) {
+				if (!cur) return
+				if (cur.kind === 'hub') return activate(cur.id)
+				if (cur.kind === 'toggle_danger') return toggleN8Danger()
+				if (cur.kind === 'services_header') return activate('services_toggle')
+				if (cur.kind === 'service') return toggleServiceExpanded(cur.id)
+				if (cur.kind === 'svc_field') return startEditServiceField(cur.service, cur.field)
+				return
+			}
+			if (text === '1') return activate('provider')
+			if (text === '2') return activate('hertz')
+			if (text === '3') {
+				state.config.servicesOpen = true
+				const nextRows = buildConfigRows(state)
+				const idx = nextRows.findIndex(r => r.kind === 'service')
+				if (idx >= 0) state.config.selected = idx
+				onChange()
+				return
+			}
 			if (text.toLowerCase() === 'p') return activate('provider')
 			if (text.toLowerCase() === 'h') return activate('hertz')
-			if (text.toLowerCase() === 's') return activate('services')
 			if (text.toLowerCase() === 'd' || ch === ' ') return toggleN8Danger()
+			if (text.toLowerCase() === 'r') return refreshServicesInPlace()
+			if (text.toLowerCase() === 'm' && (cur?.kind === 'service' || cur?.kind === 'svc_field')) return cycleSelectedServiceMode()
+			if (text.toLowerCase() === 't') return startEditFerriculaToken()
+			if (text.toLowerCase() === 'e' && (cur?.kind === 'service' || cur?.kind === 'svc_field')) return startEditSelectedService()
 			return
 		}
 
@@ -3648,17 +3854,38 @@ export function controller({
 				return edit(text, name, ctrl)
 			}
 			if (name === 'escape') return activate('back')
+			const rows = buildServiceAccordionRows(state.config)
+			const n = Math.max(1, rows.length)
+			state.config.serviceIndex = Math.max(0, Math.min(n - 1, state.config.serviceIndex || 0))
+			const cur = rows[state.config.serviceIndex]
 			if (name === 'down' || (ctrl && name === 'n')) {
-				state.config.serviceIndex = ((state.config.serviceIndex || 0) + 1) % SERVICE_ORDER.length
+				state.config.serviceIndex = (state.config.serviceIndex + 1) % n
 				onChange()
 				return
 			}
 			if (name === 'up' || (ctrl && name === 'p')) {
-				state.config.serviceIndex = ((state.config.serviceIndex || 0) + SERVICE_ORDER.length - 1) % SERVICE_ORDER.length
+				state.config.serviceIndex = (state.config.serviceIndex + n - 1) % n
 				onChange()
 				return
 			}
-			if (enter || text.toLowerCase() === 'e') return startEditSelectedService()
+			if (name === 'left' && (cur?.kind === 'svc_field' || (cur?.kind === 'service' && cur.expanded))) {
+				const sid = cur.kind === 'svc_field' ? cur.service : cur.id
+				state.config.serviceExpanded = ''
+				const nextRows = buildServiceAccordionRows(state.config)
+				const idx = nextRows.findIndex(r => r.kind === 'service' && r.id === sid)
+				if (idx >= 0) state.config.serviceIndex = idx
+				onChange()
+				return
+			}
+			if (name === 'right' && cur?.kind === 'service' && cur.expandable && !cur.expanded) {
+				return toggleServiceExpanded(cur.id)
+			}
+			if (enter) {
+				if (cur?.kind === 'svc_field') return startEditServiceField(cur.service, cur.field)
+				if (cur?.kind === 'service' && cur.expandable) return toggleServiceExpanded(cur.id)
+				return startEditSelectedService()
+			}
+			if (text.toLowerCase() === 'e') return startEditSelectedService()
 			if (text.toLowerCase() === 'm') return cycleSelectedServiceMode()
 			if (text.toLowerCase() === 't') return startEditFerriculaToken()
 			if (text.toLowerCase() === 'r') return activate('services_refresh')

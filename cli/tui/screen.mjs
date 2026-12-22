@@ -31,6 +31,105 @@ export function providerLabel(provider) {
 	}
 	return PROVIDER_LABELS[key] || key.charAt(0).toUpperCase() + key.slice(1)
 }
+export function buildServiceAccordionRows(c = {}) {
+	const sv = c.services || {}
+	const grub = sv.grubcrawler || sv.grub || {}
+	const n8 = sv.nemesis8 || {}
+	const ol = sv.ollama || {}
+	const oy = sv.ollaya || {}
+	const fc = sv.ferricula || {}
+	const expanded = c.serviceExpanded || ''
+	const defs = [
+		{
+			id: 'nemesis8',
+			name: 'Nemesis8',
+			up: n8.running === true,
+			expandable: false,
+			status: n8.running
+				? [n8.binary ? 'n8 CLI' : '', n8.mcp ? 'gateway :9801' : '', n8.v1_contract ? 'v1' : '', (n8.containers?.length || 0) + ' container(s)'].filter(Boolean).join(' · ') || 'ready'
+				: 'not running · n8 serve --background',
+			fields: []
+		},
+		{
+			id: 'ollama',
+			name: 'Ollama',
+			up: ol.running === true,
+			expandable: true,
+			status: ol.running
+				? `running · port ${ol.port || c.ollamaPort || 11434}`
+				: `offline · port ${ol.port || c.ollamaPort || 11434}`,
+			fields: [
+				{kind: 'svc_field', service: 'ollama', field: 'port', editId: 'ollama', label: 'Port', value: String(ol.port || c.ollamaPort || 11434), masked: false}
+			]
+		},
+		{
+			id: 'ollaya',
+			name: 'Ollaya',
+			up: oy.running === true,
+			expandable: true,
+			status: oy.running
+				? `running · ${oy.mode || 'offline_router'} · ${oy.url || 'http://127.0.0.1:11435'}`
+				: (oy.url ? `offline · ${oy.mode || 'offline_router'} · ${oy.url}` : `not configured · ${oy.mode || 'offline_router'}`),
+			fields: [
+				{kind: 'svc_field', service: 'ollaya', field: 'url', editId: 'ollaya', label: 'URL', value: oy.url || 'http://127.0.0.1:11435', masked: false},
+				{kind: 'svc_field', service: 'ollaya', field: 'mode', editId: '', label: 'Mode', value: oy.mode || 'offline_router', cycle: true}
+			]
+		},
+		{
+			id: 'grubcrawler',
+			name: 'Grub Crawler',
+			up: grub.running === true,
+			expandable: true,
+			status: grub.running
+				? `running · ${grub.url || grub.container || 'container'} (active)`
+				: (grub.url ? `offline · ${grub.url} · fallback: WebPane/HTTP` : 'not configured · internal WebPane/HTTP'),
+			fields: [
+				{kind: 'svc_field', service: 'grubcrawler', field: 'url', editId: 'grubcrawler', label: 'URL', value: grub.url || '(none — internal WebPane/HTTP)', masked: false}
+			]
+		},
+		{
+			id: 'ferricula',
+			name: 'Ferricula / Steve',
+			up: fc.running === true,
+			expandable: true,
+			status: `${fc.running ? 'running' : 'offline'} · ${fc.mode || 'off'}${fc.has_token ? ' · token ✓' : ' · no token'}${fc.url ? ' · ' + fc.url : ''}`,
+			fields: [
+				{kind: 'svc_field', service: 'ferricula', field: 'url', editId: 'ferricula', label: 'URL', value: fc.url || 'http://127.0.0.1:18875', masked: false},
+				{kind: 'svc_field', service: 'ferricula', field: 'mode', editId: '', label: 'Mode', value: fc.mode || 'off', cycle: true},
+				{kind: 'svc_field', service: 'ferricula', field: 'token', editId: 'ferricula_token', label: 'Operator Token', value: fc.has_token ? '● set (OS keyring) — Enter to replace' : '○ not set — Enter to paste', masked: true}
+			]
+		}
+	]
+	const out = []
+	for (const d of defs) {
+		const isExp = d.expandable && expanded === d.id
+		out.push({kind: 'service', id: d.id, name: d.name, up: d.up, expandable: d.expandable, expanded: isExp, status: d.status})
+		if (isExp) {
+			for (const f of d.fields) out.push(f)
+		}
+	}
+	return out
+}
+export function buildConfigRows(s = {}) {
+	const c = s.config || {}
+	const sv = c.services || {}
+	const activeProv = c.savedProvider || s.provider || ''
+	const provSummary = activeProv ? providerLabel(activeProv) + ' / ' + (c.savedModel || s.model || '') : 'Unconfigured'
+	const hzSummary = c.hertz ? ((c.hertz.has_token ? 'token set' : 'no token') + ' · ' + (c.hertz.bind_active || '127.0.0.1')) : 'Pi radio pairing'
+	const upCount = [sv.nemesis8?.running, sv.ollama?.running, sv.ollaya?.running, (sv.grubcrawler?.running || sv.grub?.running), sv.ferricula?.running].filter(Boolean).length
+	const svcSummary = c.services ? `${upCount}/5 running` : 'checking…'
+	const servicesOpen = c.servicesOpen !== false
+	const rows = [
+		{kind: 'hub', id: 'provider', key: '1', label: 'Ghost Provider & Model', detail: provSummary},
+		{kind: 'hub', id: 'hertz', key: '2', label: 'Hertz / Radio', detail: hzSummary},
+		{kind: 'toggle_danger', id: 'toggle_n8_danger', key: 'D', label: 'Nemesis8 --danger (unrestricted n8 runs)', checked: c.n8Danger === true},
+		{kind: 'services_header', id: 'services_toggle', key: '3', label: 'Services', open: servicesOpen, detail: svcSummary}
+	]
+	if (servicesOpen) {
+		rows.push(...buildServiceAccordionRows(c))
+	}
+	return rows
+}
 const safe = str => String(str ?? '').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/gu, '')
 function cells(s) {
 	const out = []
@@ -518,81 +617,64 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			link(inset, 0, backLabel.length, 'back')
 			if (w >= 44) right(0, rightTitle, C.dim)
 		}
+		// Clicking empty starfield outside the centered menu column dismisses / steps back.
+		for (let oy = 1; oy < base; oy++) {
+			if (start > 0) link(0, oy, start, 'outside_dismiss')
+			if (start + bodyWidth < w) link(start + bodyWidth, oy, w - (start + bodyWidth), 'outside_dismiss')
+		}
 		y = large ? 2 : 1
 		if (s.mode === 'config') {
-			const items = c.items || []
-			const activeProv = c.savedProvider || s.provider || ''
-			const provSummary = activeProv ? providerLabel(activeProv) + ' / ' + (c.savedModel || s.model || '') : 'Unconfigured'
-			const hzSummary = c.hertz ? ((c.hertz.has_token ? 'token set' : 'no token') + ' · ' + (c.hertz.bind_active || '127.0.0.1')) : 'Pi radio pairing'
-			const sv = c.services || {}
-			const upCount = [sv.nemesis8?.running, sv.ollama?.running, sv.ollaya?.running, (sv.grubcrawler?.running || sv.grub?.running), sv.ferricula?.running].filter(Boolean).length
-			const svcSummary = c.services ? `${upCount}/5 running` : 'inspect & configure'
-			const details = {provider: provSummary, hertz: hzSummary, services: svcSummary}
+			const allRows = buildConfigRows(s)
+			const selIdx = clampIdx(c.selected ?? 0, max(1, allRows.length))
 			putCol(y++, 'Hyperia Config', C.mint, undefined, true)
 			if (large && y < base - 2) y++
-			for (let i = 0; i < items.length && y < base - 1; i++) {
-				const it = items[i], active = (c.selected ?? 0) === i
-				const detail = details[it.id] ? ' · ' + details[it.id] : ''
-				const line = (active ? '› ' : '  ') + '[' + it.key + '] ' + it.label + detail
-				putCol(y, line, active ? C.mint : C.dim, active ? '12332f' : undefined, active)
-				link(start, y, bodyWidth, 'cfg:' + it.id)
-				y++
-			}
-			if (y < base - 2) y++
-			if (y < base - 1) {
-				y = putCheckbox(y, c.n8Danger === true, 'Nemesis8 --danger (unrestricted n8 runs) · [D]', 'toggle_n8_danger')
-			}
-			// Dedicated per-service status lines (one clean row per local service)
-			const svcRows = [
-				{
-					id: 'nemesis8',
-					name: 'Nemesis8',
-					up: sv.nemesis8?.running === true,
-					detail: sv.nemesis8?.running
-						? [sv.nemesis8.mcp ? 'gateway :9801' : '', (sv.nemesis8.containers?.length || 0) + ' container(s)'].filter(Boolean).join(' · ') || 'ready'
-						: 'not running'
-				},
-				{
-					id: 'ollama',
-					name: 'Ollama',
-					up: sv.ollama?.running === true,
-					detail: sv.ollama?.running ? `port ${sv.ollama.port || c.ollamaPort || 11434}` : 'offline'
-				},
-				{
-					id: 'ollaya',
-					name: 'Ollaya',
-					up: sv.ollaya?.running === true,
-					detail: sv.ollaya?.running
-						? `${sv.ollaya.url || 'local'} · ${sv.ollaya.mode || 'offline_router'}`
-						: (sv.ollaya?.configured ? `offline · ${sv.ollaya.url}` : 'not configured (offline app router)')
-				},
-				{
-					id: 'grubcrawler',
-					name: 'Grub Crawler',
-					up: (sv.grubcrawler?.running || sv.grub?.running) === true,
-					detail: (sv.grubcrawler?.running || sv.grub?.running)
-						? `${sv.grubcrawler?.url || sv.grub?.url || 'container'} · active`
-						: 'internal WebPane/HTTP active'
-				},
-				{
-					id: 'ferricula',
-					name: 'Ferricula / Steve',
-					up: sv.ferricula?.running === true,
-					detail: sv.ferricula?.running
-						? `${sv.ferricula.mode || 'off'} · ${sv.ferricula.url || 'local'}`
-						: `${sv.ferricula?.mode || 'off'}${sv.ferricula?.url ? ' · ' + sv.ferricula.url : ''}`
+			const room = max(4, base - y - (s.notice ? 3 : 2))
+			const win = scrollWindow(allRows.length, room, selIdx)
+			if (win.above > 0 && y < base - 1) putCol(y++, `↑ ${win.above} more`, C.low)
+			for (let i = win.offset; i < win.offset + win.count && y < base - 1; i++) {
+				const r = allRows[i]
+				const active = i === selIdx
+				const bg = active ? '12332f' : undefined
+				if (r.kind === 'hub') {
+					const detail = r.detail ? ' · ' + r.detail : ''
+					const line = (active ? '› ' : '  ') + '[' + r.key + '] ' + r.label + detail
+					putCol(y, line, active ? C.mint : C.ink, bg, active)
+					link(start, y, bodyWidth, 'cfg:' + r.id)
+					y++
+				} else if (r.kind === 'toggle_danger') {
+					const box = r.checked ? '[✓]' : '[ ]'
+					const line = (active ? '› ' : '  ') + box + ' ' + r.label + ' · [D]'
+					putCol(y, line, active ? C.mint : (r.checked ? C.gold : C.dim), bg, active)
+					link(start, y, bodyWidth, 'toggle_n8_danger')
+					y++
+				} else if (r.kind === 'services_header') {
+					const caret = r.open ? '▾ ' : '▸ '
+					const line = (active ? '› ' : '  ') + caret + '[3] ' + r.label + ' · ' + r.detail + (r.open ? '  (Enter collapse · R refresh)' : '  (Enter expand)')
+					putCol(y, line, active ? C.mint : C.blue, bg, active || r.open)
+					link(start, y, bodyWidth, 'services_toggle')
+					y++
+				} else if (r.kind === 'service') {
+					const caret = r.expandable ? (r.expanded ? '▾ ' : '▸ ') : '  '
+					const dot = r.up ? '● ' : '○ '
+					const line = (active ? '› ' : '  ') + '  ' + caret + dot + r.name.padEnd(17, ' ') + ' ' + r.status
+					putCol(y, line, active ? C.mint : (r.up ? C.ink : C.dim), bg, active || r.expanded)
+					link(start, y, bodyWidth, 'svc_toggle:' + r.id)
+					y++
+				} else if (r.kind === 'svc_field') {
+					const editing = Boolean(r.editId && c.serviceEditId === r.editId)
+					const labelCol = r.label.padEnd(15, ' ')
+					if (editing) {
+						const shown = r.masked ? '•'.repeat((s.input || '').length) : (s.input || '')
+						putCol(y, '      › ' + labelCol + ' ' + shown + '▎', C.mint, '12332f', true)
+					} else {
+						const hintSuffix = r.cycle ? '  (Enter cycle)' : ''
+						putCol(y, (active ? '    › ' : '      ') + labelCol + ' ' + r.value + hintSuffix, active ? C.mint : C.dim, bg, active)
+					}
+					link(start, y, bodyWidth, `svc_field:${r.service}:${r.field}`)
+					y++
 				}
-			]
-			if (y < base - 2) y++
-			if (y < base - 1) putCol(y++, 'Services', C.low)
-			for (const r of svcRows) {
-				if (y >= base - 1) break
-				const dot = r.up ? '● ' : '○ '
-				const label = r.name.padEnd(17, ' ')
-				putCol(y, '  ' + dot + label + ' ' + r.detail, r.up ? C.ink : C.dim)
-				link(start, y, bodyWidth, 'svc:' + r.id)
-				y++
 			}
+			if (win.below > 0 && y < base - 1) putCol(y++, `↓ ${win.below} more`, C.low)
 		} else if (s.mode === 'provider') {
 			const provList = c.providerList || []
 			if (c.providerStep !== 'models') {
@@ -909,64 +991,35 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			if (c.loading && !c.services) {
 				y = putLoader(y, 'Probing Nemesis8, Ollama, Ollaya, Grub Crawler & Ferricula…')
 			} else {
-				const sv = c.services || {}
-				const grub = sv.grubcrawler || sv.grub || {}
-				const n8 = sv.nemesis8 || {}
-				const ol = sv.ollama || {}
-				const oy = sv.ollaya || {}
-				const fc = sv.ferricula || {}
-				const rows = [
-					{
-						id: 'nemesis8',
-						name: 'Nemesis8',
-						up: n8.running === true,
-						status: n8.running
-							? [n8.binary ? 'n8 CLI' : '', n8.mcp ? 'gateway :9801' : '', n8.v1_contract ? 'v1' : '', (n8.containers?.length || 0) + ' container(s)'].filter(Boolean).join(' · ')
-							: 'not running · n8 serve --background'
-					},
-					{
-						id: 'ollama',
-						name: 'Ollama',
-						up: ol.running === true,
-						status: ol.running
-							? `running · port ${ol.port || c.ollamaPort || 11434}`
-							: `offline · port ${ol.port || c.ollamaPort || 11434} · run ollama serve`
-					},
-					{
-						id: 'ollaya',
-						name: 'Ollaya',
-						up: oy.running === true,
-						status: oy.running
-							? `running · ${oy.url || 'container'} · mode: ${oy.mode || 'offline_router'}`
-							: (oy.url ? `offline · ${oy.url} · mode: ${oy.mode || 'offline_router'}` : `not configured · mode: ${oy.mode || 'offline_router'} (offline app router)`)
-					},
-					{
-						id: 'grubcrawler',
-						name: 'Grub Crawler',
-						up: grub.running === true,
-						status: grub.running
-							? `running · ${grub.url || grub.container || 'container'} (active crawl backend)`
-							: (grub.url ? `offline · ${grub.url} · fallback: internal WebPane/HTTP` : 'not configured · using internal WebPane / direct HTTP')
-					},
-					{
-						id: 'ferricula',
-						name: 'Ferricula / Steve',
-						up: fc.running === true,
-						status: `${fc.running ? 'running' : 'offline'} · mode: ${fc.mode || 'off'}${fc.has_token ? ' · token ✓' : ''}${fc.url ? ' · ' + fc.url : ''}`
-					}
-				]
-				const selIdx = clampIdx(c.serviceIndex ?? 0, rows.length)
+				const rows = buildServiceAccordionRows(c)
+				const selIdx = clampIdx(c.serviceIndex ?? 0, max(1, rows.length))
 				for (let i = 0; i < rows.length && y < base - 3; i++) {
 					const r = rows[i]
 					const active = i === selIdx
 					const bg = active ? '12332f' : undefined
-					const dot = r.up ? '● ' : '○ '
-					const line = (active ? '› ' : '  ') + dot + r.name.padEnd(18, ' ') + r.status
-					putCol(y, line, active ? C.mint : (r.up ? C.ink : C.dim), bg, active)
-					link(start, y, bodyWidth, 'svc:' + r.id)
-					y++
+					if (r.kind === 'service') {
+						const caret = r.expandable ? (r.expanded ? '▾ ' : '▸ ') : '  '
+						const dot = r.up ? '● ' : '○ '
+						const line = (active ? '› ' : '  ') + caret + dot + r.name.padEnd(18, ' ') + r.status
+						putCol(y, line, active ? C.mint : (r.up ? C.ink : C.dim), bg, active || r.expanded)
+						link(start, y, bodyWidth, 'svc_toggle:' + r.id)
+						y++
+					} else if (r.kind === 'svc_field') {
+						const editing = Boolean(r.editId && c.serviceEditId === r.editId)
+						const labelCol = r.label.padEnd(15, ' ')
+						if (editing) {
+							const shown = r.masked ? '•'.repeat((s.input || '').length) : (s.input || '')
+							putCol(y, '    › ' + labelCol + ' ' + shown + '▎', C.mint, '12332f', true)
+						} else {
+							const hintSuffix = r.cycle ? '  (Enter cycle)' : ''
+							putCol(y, (active ? '  › ' : '    ') + labelCol + ' ' + r.value + hintSuffix, active ? C.mint : C.dim, bg, active)
+						}
+						link(start, y, bodyWidth, `svc_field:${r.service}:${r.field}`)
+						y++
+					}
 				}
-				if (c.serviceEditId && y < base - 1) {
+				const editingInlineField = rows.some(r => r.kind === 'svc_field' && r.editId && r.editId === c.serviceEditId)
+				if (c.serviceEditId && !editingInlineField && y < base - 1) {
 					y++
 					const isSecret = c.serviceEditId === 'ferricula_token'
 					const promptLabel = isSecret ? 'Ferricula / Steve token: ' : `Edit ${c.serviceEditId}: `
@@ -977,18 +1030,16 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 					if (y < base - 1) {
 						const subHint = isSecret
 							? 'Enter save to OS keyring   "-" clear   Esc cancel'
-							: (c.serviceEditId === 'ferricula'
-								? 'Enter save URL   Esc cancel   (press [T] on Ferricula row to paste Steve token)'
-								: 'Enter save   Esc cancel')
+							: 'Enter save   Esc cancel'
 						putCol(y, subHint, C.dim)
 						y++
 					}
-				} else if (y < base - 1) {
+				} else if (!c.serviceEditId && y < base - 1) {
 					y++
 					const rx = centeredText ? start + max(0, floor((bodyWidth - 52) / 2)) : start
 					if (y < base - 1) {
 						let cx = rx
-						cx = tip(cx, y, 'E', 'Edit URL/port', false); link(rx, y, cx - rx, 'service_edit'); cx += 2
+						cx = tip(cx, y, 'Enter', 'Expand/Edit', false); link(rx, y, cx - rx, 'service_edit'); cx += 2
 						const mx = cx
 						cx = tip(cx, y, 'M', 'Mode', false); link(mx, y, cx - mx, 'service_mode'); cx += 2
 						const tx = cx
@@ -1118,6 +1169,10 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				}
 				if (win.below > 0 && y < base - 1) putCol(y++, `↓ ${win.below} more`, C.low)
 			}
+		}
+		// Clicking empty space below menu content also steps back cleanly.
+		for (let oy = y + 1; oy < base; oy++) {
+			link(start, oy, bodyWidth, 'outside_dismiss')
 		}
 	} else {
 		if (h >= 14) {
@@ -1558,11 +1613,13 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 	// Menu/form modes and inline Ghost widgets render their own input boxes above and never hijack this box.
 	const widgetOwnsInput = Boolean(chat && s.widget)
 	const hint = widgetOwnsInput ? 'Respond in widget above · Esc dismiss'
-		: chat ? 'Ask Hyperia… (/provider, /config, /help)' : 'Ask Hyperia about this tab…'
+		: chat ? 'Ask Hyperia… (/provider, /config, /help)'
+			: cfgMode ? 'Click here to chat with Hyperia…'
+				: 'Ask Hyperia about this tab…'
 	const prompt = picker ? '[Tab]' : ''
 	const avail = w - 2 * inset - 2 - prompt.length - (prompt ? 1 : 0)
 	put(inset, inputY, '❯', (chat && !widgetOwnsInput) || picker ? C.mint : C.low, undefined, (chat && !widgetOwnsInput) || picker)
-	if (picker) link(inset, inputY, w - inset * 2, 'chat')
+	if (picker || cfgMode) link(inset, inputY, w - inset * 2, 'chat')
 	if (prompt) right(inputY, prompt, selected === 5 ? C.mint : C.blue)
 	const focus = ((chat && !widgetOwnsInput) || (picker && selected === 5)) && !working
 	const input = chat && !widgetOwnsInput ? safe(s.input || '') : ''
@@ -1579,7 +1636,7 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 		? (picker ? '↑↓ pick   Tab ask' : cfgMode ? 'Enter save  Esc back' : edit ? 'Enter open  Esc back' : working ? 'Esc stop' : 'Enter send  Esc back')
 		: picker ? '↑↓ select   Enter open   Tab ask'
 			: s.mode === 'add_profile' ? (s.addProfile?.canDelete ? '↑↓/Tab field   Ctrl+S save   Ctrl+D delete   Esc back' : '↑↓/Tab field   Enter next/save   Ctrl+S save   Esc back')
-				: s.mode === 'config' ? '↑↓ select   1-3 jump   D --danger   Esc picker'
+				: s.mode === 'config' ? (s.config?.serviceEditId ? 'Enter save   Esc cancel' : '↑↓ move   Enter expand/edit   R refresh   Esc back')
 					: s.mode === 'provider' ? (s.config?.providerStep !== 'models' ? '↑↓ provider   Enter open   D --danger   Esc back' : '↑↓ model   C config   L level   P/B pull·build   Enter save   Esc providers')
 						: s.mode === 'model_settings' ? '↑↓ field   ←→/Enter cycle   S save   R reset   Esc back'
 						: s.mode === 'hertz' ? 'M mint   R rotate   B bind   U url   Esc back'

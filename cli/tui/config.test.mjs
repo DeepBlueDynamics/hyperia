@@ -219,3 +219,74 @@ test('Chat slash commands /provider, /hertz, /services and clickable model badge
 	assert.equal(app.state.config.serviceEditId, '')
 })
 
+test('Unified /config accordion expands Ferricula inline (URL, Mode, masked Token), and click-outside / bottom chat bar escape menus', async t => {
+	const {origin, posts} = await mockSidecar(t)
+	const app = controller({live: true, inlineConfig: true, sidecarOrigin: origin})
+	await app.connect()
+
+	// Enter /config from chat so stepping back returns to chat
+	press(app, 'tab')
+	assert.equal(app.state.mode, 'chat')
+	type(app, '/config')
+	await press(app, 'return')
+	await new Promise(r => setTimeout(r, 30))
+	assert.equal(app.state.mode, 'config')
+
+	// Services section starts open inline in /config (no duplicate disappearing screen)
+	const cfgGrid = frame(app.state, 100, 30).grid
+	const cfgText = textOf(cfgGrid)
+	assert.match(cfgText, /▾ \[3\] Services/)
+	assert.match(cfgText, /Ferricula \/ Steve/)
+
+	// Walk down with arrows straight to Ferricula / Steve and hit Enter to expand URL, Mode, Operator Token inline
+	for (let i = 0; i < 8; i++) press(app, 'down')
+	await press(app, 'return')
+	assert.equal(app.state.mode, 'config', 'expanding Ferricula stays in /config')
+	assert.equal(app.state.config.serviceExpanded, 'ferricula')
+	const expText = textOf(frame(app.state, 100, 30).grid)
+	assert.match(expText, /URL/)
+	assert.match(expText, /Mode/)
+	assert.match(expText, /Operator Token/)
+
+	// Down to Mode -> Enter cycles off -> talk_only
+	press(app, 'down')
+	await press(app, 'return')
+	assert.equal(app.state.config.services.ferricula.mode, 'talk_only')
+
+	// Down to Operator Token -> Enter opens masked inline edit, renders bullets, saves via POST /api/agent/config
+	press(app, 'down')
+	await press(app, 'return')
+	assert.equal(app.state.config.serviceEditId, 'ferricula_token')
+	type(app, 'secret123')
+	const maskedText = textOf(frame(app.state, 100, 30).grid)
+	assert.match(maskedText, /•••••••••/)
+	assert.doesNotMatch(maskedText, /secret123/)
+
+	// Clicking empty starfield outside menu while editing cancels just the edit first
+	const outsideHit = hitTest(app.state, 100, 30, 0, 5)
+	assert.equal(outsideHit, 'outside_dismiss')
+	await app.activate(outsideHit)
+	assert.equal(app.state.mode, 'config')
+	assert.equal(app.state.config.serviceEditId, '')
+
+	// Re-open token edit, paste and submit cleanly
+	await press(app, 'return')
+	type(app, 'tok_live_abc')
+	await press(app, 'return')
+	assert.ok(posts.some(([p, b]) => p === '/api/agent/config' && b?.ferricula?.token === 'tok_live_abc'))
+
+	// Clicking empty starfield again steps back out of /config to chat
+	await app.activate(hitTest(app.state, 100, 30, 0, 5))
+	assert.equal(app.state.mode, 'chat')
+
+	// Re-enter /config and click the bottom chat bar directly to jump straight to Hyperia chat
+	type(app, '/config')
+	await press(app, 'return')
+	assert.equal(app.state.mode, 'config')
+	const {hits} = frame(app.state, 100, 30, 0, true)
+	const chatBar = hits.find(h => h.id === 'chat')
+	assert.ok(chatBar, 'bottom chat prompt bar must be clickable from /config')
+	await app.activate(hitTest(app.state, 100, 30, chatBar.x + 2, chatBar.y))
+	assert.equal(app.state.mode, 'chat')
+})
+
