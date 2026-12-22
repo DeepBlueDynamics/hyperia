@@ -127,7 +127,7 @@ Your tool list is NOT the whole catalog — it is a small always-on core plus an
 Rules:
 - Doors are YOURS to open, free and instant. NEVER ask the human to open a door or for permission to open one — \"open the terminal door for me\" is never a valid request to the user. Consent prompts (when needed) happen at the action layer automatically; doors are just your menu.
 - If a capability seems missing, DON'T assume it doesn't exist and DON'T stop to ask — tool_search first, then open_tools the right door, then ACT, all in the same turn. Only report a missing capability after BOTH searching and opening have failed.
-- Requests like split/resize/focus/tab/window layout → open the terminal door and do it. Requests about pages/URLs → the web door. Notes → stickys. Match the request to the door and proceed.
+- Requests like split/resize/focus/tab/window layout → open the terminal door and do it. Requests about pages/URLs → the web door. Notes → stickys. Widgets, charts, dashboards, tickers, or launching saved apps → open the ui door (`tui_widget`, `tui_chart`, `tool_mount`, `toolbox_run_app`; check `toolbox_ls` first for saved workspace apps). Match the request to the door and proceed.
 - You may call a tool that is behind a closed door directly; the door auto-opens and the call runs. Prefer open_tools when you know you'll need a whole category.
 - Act first, then explain. Complete the user's request before any commentary about tools or doors.
 - Never invent tool names that are not in the catalog (tool_search will confirm what's real).";
@@ -1114,7 +1114,16 @@ After cleanup, reply to the human and end the turn."
                                 width: input["width"].as_u64().map(|v| v as u32),
                             })
                             .await;
-                        output = if let Some(p) = position {
+                        let empty_warn = matches!(
+                            lines.first().map(String::as_str),
+                            Some("(no data points)") | Some("(empty table)")
+                        );
+                        output = if empty_warn {
+                            format!(
+                                "WARNING: rendered empty {} '{}' (id={}): no data points parsed! Pass `values: [..]` (or `items: [{{label, value}}]`) for sparkline/bar, or `headers`+`rows` for table, then re-call tui_chart with the same id.",
+                                kind, title, wid
+                            )
+                        } else if let Some(p) = position {
                             format!(
                                 "rendered floating TUI {} '{}' (id={}, position={}, {} lines).",
                                 kind, title, wid, p, lines.len()
@@ -1133,12 +1142,23 @@ After cleanup, reply to the human and end the turn."
                                 lines: lines.clone(),
                             })
                             .await;
-                        output = format!(
-                            "rendered inline TUI {} '{}' ({} lines) in chat transcript.",
-                            kind,
-                            title,
-                            lines.len()
+                        let empty_warn = matches!(
+                            lines.first().map(String::as_str),
+                            Some("(no data points)") | Some("(empty table)")
                         );
+                        output = if empty_warn {
+                            format!(
+                                "WARNING: rendered empty inline TUI {} '{}': no data points parsed! Pass `values: [..]` (or `items: [{{label, value}}]`) for sparkline/bar, or `headers`+`rows` for table.",
+                                kind, title
+                            )
+                        } else {
+                            format!(
+                                "rendered inline TUI {} '{}' ({} lines) in chat transcript.",
+                                kind,
+                                title,
+                                lines.len()
+                            )
+                        };
                     }
                 } else if tool.name == "tui_widget" {
                     let action = match input["action"]
@@ -1872,6 +1892,9 @@ fn render_tui_chart(input: &serde_json::Value) -> Vec<String> {
             let vals = parse_f64_vec(&input["values"])
                 .or_else(|| parse_f64_vec(&input["series"]))
                 .or_else(|| parse_f64_vec(&input["data"]))
+                .or_else(|| parse_f64_vec(&input["items"]))
+                .or_else(|| parse_f64_vec(&input["points"]))
+                .or_else(|| parse_f64_vec(&input["numbers"]))
                 .unwrap_or_default();
             if vals.is_empty() {
                 lines.push("(no data points)".into());
@@ -1949,8 +1972,10 @@ fn parse_f64_vec(val: &serde_json::Value) -> Option<Vec<f64>> {
             .filter_map(|v| {
                 v.as_f64()
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-                    .or_else(|| v.get("value").and_then(|x| x.as_f64()))
+                    .or_else(|| v.get("value").and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.trim().parse::<f64>().ok()))))
                     .or_else(|| v.get("v").and_then(|x| x.as_f64()))
+                    .or_else(|| v.get("y").and_then(|x| x.as_f64()))
+                    .or_else(|| v.get("val").and_then(|x| x.as_f64()))
             })
             .collect()
     }
@@ -1961,11 +1986,20 @@ fn parse_f64_vec(val: &serde_json::Value) -> Option<Vec<f64>> {
         }
     }
     if let Some(s) = val.as_str() {
-        if let Ok(serde_json::Value::Array(a)) = serde_json::from_str::<serde_json::Value>(s.trim()) {
+        let trimmed = s.trim();
+        if let Ok(serde_json::Value::Array(a)) = serde_json::from_str::<serde_json::Value>(trimmed) {
             let out = extract_arr(&a);
             if !out.is_empty() {
                 return Some(out);
             }
+        }
+        let csv: Vec<f64> = trimmed
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|tok| !tok.is_empty())
+            .filter_map(|tok| tok.parse::<f64>().ok())
+            .collect();
+        if !csv.is_empty() {
+            return Some(csv);
         }
     }
     None
@@ -2054,6 +2088,24 @@ mod tui_chart_tests {
         assert_eq!(parse_bool_loose(&serde_json::json!("true")), Some(true));
         let obj = parse_json_object_map(&serde_json::json!("{\"status\":{\"state\":\"live\"}}"));
         assert_eq!(obj["status"]["state"], serde_json::json!("live"));
+        assert_eq!(obj["status"]["state"], serde_json::json!("live"));
+
+        // Regression: Ghost passing `items: [{label, value}]` or CSV to sparkline must render, not "(no data points)"
+        let sp_items = render_tui_chart(&serde_json::json!({
+            "kind": "sparkline",
+            "title": "ghost morale (24h)",
+            "items": [{"label": "00:00", "value": 38}, {"label": "", "value": 60}, {"label": "16:00", "value": 99}]
+        }));
+        assert_eq!(sp_items.len(), 2);
+        assert_eq!(sp_items[0].chars().count(), 3);
+        assert!(sp_items[1].contains("latest 99.0"));
+
+        let sp_csv = render_tui_chart(&serde_json::json!({
+            "kind": "sparkline",
+            "values": "38, 60, 99"
+        }));
+        assert_eq!(sp_csv.len(), 2);
+        assert_eq!(sp_csv[0].chars().count(), 3);
     }
 
     #[test]
