@@ -72,6 +72,20 @@ pub fn resolve_operator_token(cfg: &serde_json::Value) -> Option<String> {
         }
     }
 
+    for file_env in ["FERRICULA_OPERATOR_TOKEN_FILE", "FERRICULA_TOKEN_FILE"] {
+        if let Ok(p) = std::env::var(file_env) {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                if let Ok(raw) = std::fs::read_to_string(trimmed) {
+                    let t = raw.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     let explicit_path = cfg["config"]["ferricula"]["token_path"]
         .as_str()
         .map(str::trim)
@@ -95,6 +109,14 @@ pub fn resolve_operator_token(cfg: &serde_json::Value) -> Option<String> {
             if !t.is_empty() {
                 return Some(t.to_string());
             }
+        }
+    }
+
+    let docker_secret = PathBuf::from("/run/secrets/ferricula_operator_token");
+    if let Ok(raw) = std::fs::read_to_string(&docker_secret) {
+        let t = raw.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
         }
     }
     None
