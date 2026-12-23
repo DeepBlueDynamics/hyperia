@@ -979,9 +979,20 @@ export function controller({
 					state.busyLabel = 'Running ' + single(ev.name).slice(0, 40) + '…'
 					record('tool', single(ev.name).slice(0, 120))
 				} else if (ev.type === 'watercooler') {
+					handleWatercooler(ev)
 				} else if (ev.type === 'tool_result') {
 					if (ev.name === 'change_directory') applyGhostChangeDirectory(ev.output)
-					handleWatercooler(ev)
+					const target = safeToolTarget(ev.input)
+					if (target) {
+						const name = single(ev.name).slice(0, 120)
+						for (let i = state.history.length - 1; i >= 0; i--) {
+							const row = state.history[i]
+							if (row.kind === 'tool' && row.text === name) {
+								row.text = `${name} → ${target}`
+								break
+							}
+						}
+					}
 				} else if (ev.type === 'tool_mount') {
 					if (typeof onToolMount === 'function') {
 						const name = single(ev.name || 'Widget')
