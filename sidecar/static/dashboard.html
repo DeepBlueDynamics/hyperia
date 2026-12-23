@@ -763,6 +763,246 @@ const pvTouches = (e) => !PV.sel || e.from === PV.sel || e.to === PV.sel;
 const PV_PITCH_3D = 1.0, PV_PITCH_2D = Math.PI / 2;
 try { if (localStorage.getItem("pv.dim") === "2d") { PV.dim = "2d"; PV.cam.pitch = PV.cam.want = PV_PITCH_2D; } } catch (_e) {}
 
+// ---- 3D Winter Snowfall + Persistent Accumulation on Circle & Bars ----
+const PVSNOW = {on: true, flakes: [], settled: [], depth: .26, lastR: 0, lastT: 0};
+try { PVSNOW.on = localStorage.getItem("pv.snow") !== "off"; } catch (_e) {}
+
+function pvSnowSpawnFlake(R, randomY){
+  const a = Math.random() * Math.PI * 2;
+  const rad = Math.sqrt(Math.random()) * R * 2.05;
+  return {
+    x: Math.cos(a) * rad,
+    y: randomY ? Math.random() * R * 1.95 : R * (1.55 + Math.random() * .55),
+    z: -Math.sin(a) * rad,
+    vy: R * (.13 + Math.random() * .20),
+    driftAmp: R * (.025 + Math.random() * .055),
+    driftFreq: .55 + Math.random() * 1.15,
+    phase: Math.random() * Math.PI * 2,
+    size: 1.1 + Math.random() * 2.2,
+    alpha: .5 + Math.random() * .48,
+    sparkle: Math.random()
+  };
+}
+
+function pvSnowEnsure(R){
+  if (PVSNOW.flakes.length && Math.abs(PVSNOW.lastR - R) < R * .35) return;
+  PVSNOW.lastR = R;
+  PVSNOW.flakes = [];
+  for (let i = 0; i < 280; i++) PVSNOW.flakes.push(pvSnowSpawnFlake(R, true));
+  if (!PVSNOW.settled.length) {
+    // Seed a light natural dusting so snow is visible on the circle & bars right away,
+    // then let landing flakes build a thick, long-lasting winter coat.
+    for (let i = 0; i < 140; i++) {
+      const th = Math.random() * Math.PI * 2;
+      const u = Math.random();
+      const rf = u < .45 ? (.91 + Math.random() * .17) : u < .78 ? (.25 + Math.random() * .68) : (1.04 + Math.random() * .62);
+      PVSNOW.settled.push({th, rf, sz: 1.1 + Math.random() * 2.4, a: .38 + Math.random() * .48, lift: .5 + Math.random() * 2.4});
+    }
+  }
+}
+
+function pvStepSnow(now, R){
+  pvSnowEnsure(R);
+  const dt = PVSNOW.lastT ? Math.min(.1, (now - PVSNOW.lastT) / 1000) : .033;
+  PVSNOW.lastT = now;
+  const ts = now / 1000;
+  if (PVSNOW.on) {
+    // Accumulate steadily over ~35s to full depth 1.0 and hold persistently.
+    PVSNOW.depth = Math.min(1, PVSNOW.depth + dt * .022);
+  } else {
+    // Very slow melt (~35s) if toggled off so settled snow lingers.
+    PVSNOW.depth = Math.max(0, PVSNOW.depth - dt * .028);
+  }
+  if (!PVSNOW.on && PVSNOW.depth <= .005) return;
+  const maxBandR = R + PV_BAND_OUT + 14;
+  for (let i = 0; i < PVSNOW.flakes.length; i++) {
+    const f = PVSNOW.flakes[i];
+    if (PV_REDUCE) continue;
+    const swirl = Math.sin(ts * f.driftFreq + f.phase);
+    const cross = Math.cos(ts * f.driftFreq * .77 + f.phase);
+    f.y -= f.vy * dt;
+    f.x += (swirl * f.driftAmp + R * .022) * dt;
+    f.z += (cross * f.driftAmp * .8) * dt;
+    if (f.y <= 0) {
+      const rad = Math.hypot(f.x, f.z);
+      if (PVSNOW.on && rad <= maxBandR) {
+        const th = Math.atan2(-f.z, f.x);
+        const entry = {th, rf: rad / Math.max(1, R), sz: Math.min(3.4, f.size * 1.15), a: .48 + Math.random() * .44, lift: .8 + Math.random() * 2.8};
+        if (PVSNOW.settled.length < 480) PVSNOW.settled.push(entry);
+        else PVSNOW.settled[Math.floor(Math.random() * PVSNOW.settled.length)] = entry;
+      }
+      if (PVSNOW.on) PVSNOW.flakes[i] = pvSnowSpawnFlake(R, false);
+      else f.y = -999;
+    }
+  }
+}
+
+function pvDrawFloorSnow(ctx, P3, pos, R){
+  const d = PVSNOW.depth;
+  if (d <= .01) return;
+  const poly3 = (pts) => { ctx.beginPath(); pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); ctx.closePath(); };
+  ctx.save();
+  // Soft snow-dusted floor disk blanket.
+  const rimPts = [];
+  for (let i = 0; i < 72; i++) {
+    const th = i / 72 * Math.PI * 2;
+    rimPts.push(P3(Math.cos(th) * R * 1.08, 0.8 * d, -Math.sin(th) * R * 1.08));
+  }
+  poly3(rimPts);
+  ctx.fillStyle = "rgba(226,240,255," + (.15 * d).toFixed(3) + ")";
+  ctx.fill();
+
+  // Sculpted 3D snowdrifts piled along the main circle & inner concentric rings.
+  const ringSpecs = [
+    {s: 1.0,  n: 96, w: 4.4, lift: 3.6, a: .82},
+    {s: .93,  n: 84, w: 3.2, lift: 2.6, a: .68},
+    {s: .66,  n: 64, w: 2.2, lift: 1.8, a: .45},
+    {s: .33,  n: 48, w: 1.7, lift: 1.3, a: .38}
+  ];
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  for (const rs of ringSpecs) {
+    const r = R * rs.s;
+    // Soft icy under-glow
+    ctx.beginPath();
+    for (let i = 0; i <= rs.n; i++) {
+      const th = (i / rs.n) * Math.PI * 2;
+      const wave = .65 + .35 * Math.sin(th * 5 + rs.s * 11) + .2 * Math.cos(th * 11 - rs.s * 7);
+      const p = P3(Math.cos(th) * r, rs.lift * d * wave, -Math.sin(th) * r);
+      i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y);
+    }
+    ctx.strokeStyle = "rgba(186,230,253," + (rs.a * .42 * d).toFixed(3) + ")";
+    ctx.lineWidth = (rs.w + 2.4) * (.4 + .6 * d);
+    ctx.stroke();
+
+    // Crisp snow crest sitting atop the circle line
+    ctx.beginPath();
+    for (let i = 0; i <= rs.n; i++) {
+      const th = (i / rs.n) * Math.PI * 2;
+      const wave = .65 + .35 * Math.sin(th * 5 + rs.s * 11) + .2 * Math.cos(th * 11 - rs.s * 7);
+      const p = P3(Math.cos(th) * r, (rs.lift + .9) * d * wave, -Math.sin(th) * r);
+      i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y);
+    }
+    ctx.strokeStyle = "rgba(248,250,252," + (rs.a * d).toFixed(3) + ")";
+    ctx.lineWidth = rs.w * (.35 + .65 * d);
+    ctx.stroke();
+  }
+
+  // Light frost along the 12 floor spokes.
+  ctx.strokeStyle = "rgba(224,242,254," + (.24 * d).toFixed(3) + ")";
+  ctx.lineWidth = 1.4 * (.4 + .6 * d);
+  for (let i = 0; i < 12; i++) {
+    const th = i / 12 * Math.PI * 2;
+    const a = P3(Math.cos(th) * R * .12, 1.1 * d, -Math.sin(th) * R * .12);
+    const b = P3(Math.cos(th) * R * .93, 1.4 * d, -Math.sin(th) * R * .93);
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+
+  // Persistent settled snow specks & small drifts scattered across the circle & outer band.
+  for (const s of PVSNOW.settled) {
+    const rad = s.rf * R;
+    const p = P3(Math.cos(s.th) * rad, s.lift * d, -Math.sin(s.th) * rad);
+    const rpx = Math.max(.7, s.sz * p.p * (.45 + .55 * d));
+    ctx.globalAlpha = s.a * d * (.5 + .5 * pvDepth(p.z));
+    ctx.fillStyle = s.sz > 2.2 ? "#f8fafc" : "#e0f2fe";
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y, rpx * 1.25, Math.max(.6, rpx * .72), 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function pvDrawBandSnow(ctx, P3, R){
+  const d = PVSNOW.depth;
+  if (d <= .02) return;
+  const r1 = R + PV_BAND_OUT + 3;
+  ctx.save();
+  ctx.lineCap = "round";
+  for (const g of PV.tabGroups || []) {
+    const as = g.ids.map((id) => PV.anim.get(id)).filter(Boolean);
+    for (const a of as) {
+      if (!a.node.color) continue;
+      const sp = PV.span * (a.node.wt || 1), half = sp * .5, inset = Math.min(.02, sp * .06);
+      const t0 = a.theta - half + inset, t1 = a.theta + half - inset;
+      const steps = Math.max(4, Math.ceil(Math.abs(t1 - t0) / .04));
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const th = t0 + (t1 - t0) * i / steps;
+        const bump = 1.6 + 2.8 * d * (.7 + .3 * Math.sin(th * 9));
+        const p = P3(Math.cos(th) * r1, bump, -Math.sin(th) * r1);
+        i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y);
+      }
+      ctx.globalAlpha = a.alpha * .82 * d;
+      ctx.strokeStyle = "#f1f5f9";
+      ctx.lineWidth = 2.6 * (.4 + .6 * d);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function pvDrawBarSnow(ctx, P3, t0, t1, r1, r2, alpha){
+  const d = PVSNOW.depth;
+  if (d <= .02 || r2 <= r1) return;
+  const steps = Math.max(3, Math.ceil(Math.abs(t1 - t0) / .035));
+  const arc3 = (a0, a1, r, lift) => {
+    const pts = [];
+    for (let i = 0; i <= steps; i++) {
+      const th = a0 + (a1 - a0) * i / steps;
+      const wave = .82 + .18 * Math.sin(th * 17 + r * .13);
+      pts.push(P3(Math.cos(th) * r, lift * wave, -Math.sin(th) * r));
+    }
+    return pts;
+  };
+  const thickness = Math.min(r2 - r1, Math.max(1.8, (r2 - r1) * (.48 + .42 * d)));
+  const rInner = Math.max(r1, r2 - thickness);
+  const lift = 1.6 + 4.2 * d;
+  const q = [...arc3(t0, t1, rInner, lift * .85), ...arc3(t1, t0, r2, lift)];
+  ctx.save();
+  ctx.globalAlpha = Math.min(.94, alpha * (.55 + .45 * d)) * d;
+  ctx.fillStyle = "#f1f5f9";
+  ctx.beginPath();
+  q.forEach((p, j) => j ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+  ctx.closePath();
+  ctx.fill();
+  // Crisp frosted highlight along the outer lip of the snow-capped bar.
+  const crest = arc3(t0, t1, r2, lift + .8 * d);
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 1.15 * (.5 + .5 * d);
+  ctx.beginPath();
+  crest.forEach((p, j) => j ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+  ctx.stroke();
+  ctx.restore();
+}
+
+function pvDrawSnowFlakes(ctx, P3, R){
+  if (!PVSNOW.on && PVSNOW.depth <= .01) return;
+  const fade = PVSNOW.on ? 1 : Math.min(1, PVSNOW.depth * 2);
+  ctx.save();
+  for (const f of PVSNOW.flakes) {
+    if (f.y < 0) continue;
+    const p = P3(f.x, f.y, f.z);
+    if (p.p <= .1 || p.p > 4) continue;
+    const r = Math.max(.7, f.size * p.p);
+    const dep = .35 + .65 * pvDepth(p.z);
+    const a = f.alpha * dep * fade;
+    if (a < .04) continue;
+    if (r > 1.7) {
+      ctx.globalAlpha = a * .32;
+      ctx.fillStyle = "#bae6fd";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r * 2.05, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = a;
+    ctx.fillStyle = f.sparkle > .65 ? "#ffffff" : "#e0f2fe";
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
 function pvDrawRing(){
   const c = $("pv-ring"); if (!c || !PV.on) return;
   const {ctx, w, h} = pvFit(c);
@@ -798,6 +1038,8 @@ function pvDrawRing(){
   for (const s of [.33, .66]) { poly(floor(R * s, 48)); ctx.stroke(); }
   for (let i = 0; i < 12; i++) { const a = pos(i / 12 * Math.PI * 2, R * .1), b = pos(i / 12 * Math.PI * 2, R * .93); ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); }
   PV.geom.pos = pos;
+  pvStepSnow(now, R);
+  pvDrawFloorSnow(ctx, P3, pos, R);
 
   // Nodes ease to their slot; new ones fade in, gone ones fade out.
   const present = new Set();
@@ -810,10 +1052,11 @@ function pvDrawRing(){
   for (const [id, a] of PV.anim) if (!present.has(id)) { a.alpha -= a.alpha * k; if (a.alpha < .02) { PV.anim.delete(id); PV.fibAnim.delete(id); } }
   for (const a of PV.anim.values()) { const p = pos(a.theta, R); a.sx = p.x; a.sy = p.y; }
   const drawn = [...PV.anim.values()];
-  if (!drawn.length) { pvCanvasNote(ctx, w, h, PV.mode === "live" ? "no open panes" : "no panes reported"); return; }
+  if (!drawn.length) { pvDrawSnowFlakes(ctx, P3, R); pvCanvasNote(ctx, w, h, PV.mode === "live" ? "no open panes" : "no panes reported"); return; }
   const spanT = Math.PI * 2 / (PV.ringTotal || Math.max(6, PV.nodes.length || 6));
   PV.span = PV.span ? PV.span + (spanT - PV.span) * k : spanT;
   pvDrawBand(ctx, pos, R);
+  pvDrawBandSnow(ctx, P3, R);
   pvDrawScreens(ctx, R);
   const sel = PV.sel;
 
@@ -876,6 +1119,7 @@ function pvDrawRing(){
         ...pvBandArc(pos, a.theta + sp / 2 - ins, a.theta - sp / 2 + ins, R + PV_STRIP_IN + PV_STRIP_W)];
       ctx.globalAlpha = (.25 + .5 * nl) * a.alpha * dimN; ctx.fillStyle = nl > .05 ? "#94a3b8" : "#475569";
       ctx.beginPath(); q.forEach((p, j) => j ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); ctx.closePath(); ctx.fill();
+      pvDrawBarSnow(ctx, P3, a.theta - sp / 2 + ins, a.theta + sp / 2 - ins, R + PV_STRIP_IN, R + PV_STRIP_IN + PV_STRIP_W, a.alpha * dimN);
     }
     // Ease all bars, collect active ones for stacking.
     const active = [];
@@ -910,6 +1154,7 @@ function pvDrawRing(){
         acc += (hs[i] + .8) * sc;
         const q = [...pvBandArc(pos, t0, t1, r1), ...pvBandArc(pos, t1, t0, r2)];
         ctx.beginPath(); q.forEach((p, j) => j ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)); ctx.closePath(); ctx.fill();
+        pvDrawBarSnow(ctx, P3, t0, t1, r1, r2, (.45 + .55 * depth) * a.alpha * dimN);
       });
       if (wall - (col[0].ts || 0) < 60000) { const p = pos((t0 + t1) / 2, R + PV_STACK_R - 1); ctx.fillStyle = "#f8fafc"; ctx.fillRect(p.x-1.2, p.y-1.2, 2.4, 2.4); }
       // Label along the stack, at right angles to the rim.
@@ -938,6 +1183,7 @@ function pvDrawRing(){
       ctx.beginPath(); ctx.arc(p.x, p.y, 2.6, 0, Math.PI*2); ctx.fill(); }
   }
   ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+  pvDrawSnowFlakes(ctx, P3, R);
 
   // Node names outside the ring, past the bars. Screen space at a fixed size;
   // a name is skipped only if it would overlap a busier one or the selection,
@@ -2727,6 +2973,14 @@ function pvRenderMode(){
     pvRenderMode();
   });
   snd.appendChild(sb); box.appendChild(snd);
+  const snw = pvEl("span", "pv-seg"), snb = pvEl("button", PVSNOW.on ? "on" : null, PVSNOW.on ? "❄ snow" : "❄ off");
+  snb.type = "button"; snb.title = "Toggle 3D snowfall & snow accumulation on the circle and bars";
+  snb.addEventListener("click", () => {
+    PVSNOW.on = !PVSNOW.on;
+    try { localStorage.setItem("pv.snow", PVSNOW.on ? "on" : "off"); } catch (_e) {}
+    pvRenderMode(); if (PV_REDUCE || !PV.raf) pvDrawRing();
+  });
+  snw.appendChild(snb); box.appendChild(snw);
   if (PV.sel) {
     const n = PV.alias.get(PV.sel), chip = pvEl("span", "pv-selbox", "● "+(n ? n.label : PV.sel)+"  ×");
     chip.title = "Clear selection (Esc)"; chip.addEventListener("click", () => pvSelect(null));
