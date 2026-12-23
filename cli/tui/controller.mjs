@@ -139,6 +139,7 @@ export function controller({
 	motion = true,
 	inlineConfig = false,
 	sessionId = '',
+	paneId = '',
 	/** @type {() => string} */
 	getWorkspace = () => '',
 	/** @type {((workspace: string) => void) | null} */
@@ -728,7 +729,8 @@ export function controller({
 
 	async function check(signal) {
 		const id = ++probe
-		const dbg = await (await fetchGhost('debug?session_id=' + encodeURIComponent(sid), {signal})).json()
+		const paneQ = paneId ? '&pane_id=' + encodeURIComponent(paneId) : ''
+		const dbg = await (await fetchGhost('debug?session_id=' + encodeURIComponent(sid) + paneQ, {signal})).json()
 		const {state: status, provider, model} = dbg
 		const prov = typeof provider === 'string' ? provider.trim().toLowerCase() : ''
 		if (!prov || prov === 'none' || typeof model !== 'string' || !model.trim()) {
@@ -853,19 +855,11 @@ export function controller({
 	async function switchDirectory(rawPath) {
 		const cleanPath = String(rawPath || '').trim()
 		if (!cleanPath) return false
-		const prevWs = state.session.workspace || ''
-		const dirChanged = prevWs.toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '') !==
-			cleanPath.toLowerCase().replace(/\\/g, '/').replace(/\/+$/, '')
 		state.session.workspace = cleanPath
 		state.session.workspaceLabel = folderLabel(cleanPath)
-		// If we already have conversation history in a different directory, rotate to a
-		// fresh session ID so prior-directory turns stay cleanly filed under their own folder.
-		if (dirChanged && state.history.length > 0) {
-			sid = 'sess_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6)
-			state.session.id = sid
-			state.session.generation = 0
-			state.session.lastSeq = 0
-		}
+		notifyWorkspaceChanged(cleanPath)
+		// Multi-workspace sessions: keep the same continuous session_id and history
+		// when changing directories; starting a fresh session is always explicit (/new or Sessions).
 		if (live) {
 			try {
 				await post('v2/workspaces', {action: 'touch', path: cleanPath})

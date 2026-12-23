@@ -328,7 +328,7 @@ pub const DOORS: &[Door] = &[
         // (preview/restore/export/import land in later chunks).
         name: "workspace",
         description: "Named workspaces: save, list, preview, restore, rename, delete layouts",
-        ghost_tools: &[],
+        ghost_tools: &["workspace_list", "workspace_save", "workspace_restore"],
         mcp_tools: &[
             "workspace_save",
             "workspace_list",
@@ -777,7 +777,7 @@ mod tests {
 
     #[test]
     fn expected_door_counts_per_surface() {
-        assert_eq!(doors_for(Surface::Ghost).count(), 11, "ghost door count");
+        assert_eq!(doors_for(Surface::Ghost).count(), 12, "ghost door count");
         assert_eq!(doors_for(Surface::Mcp).count(), 14, "mcp door count");
         assert_eq!(GHOST_CORE.len(), 13, "ghost core count");
         assert_eq!(MCP_CORE.len(), 14, "mcp core count");

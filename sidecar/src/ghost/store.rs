@@ -114,6 +114,12 @@ pub struct SessionRecord {
     pub id: String,
     pub workspace_id: String,
     pub workspace_path: String,
+    /// All workspace IDs this session has actively worked in (multi-workspace sessions).
+    #[serde(default)]
+    pub workspace_ids: Vec<String>,
+    /// Display paths corresponding to `workspace_ids`.
+    #[serde(default)]
+    pub workspace_paths: Vec<String>,
     pub title: String,
     #[serde(default)]
     pub provider: String,
@@ -131,6 +137,25 @@ pub struct SessionRecord {
     pub updated_ms: u64,
     #[serde(default)]
     pub message_count: usize,
+}
+
+impl SessionRecord {
+    /// True if this session belongs to or has actively worked in `wid`.
+    pub fn touches_workspace(&self, wid: &str) -> bool {
+        self.workspace_id == wid || self.workspace_ids.iter().any(|x| x == wid)
+    }
+
+    pub fn ensure_workspace_listed(&mut self, wid: &str, path: &str) {
+        if wid.is_empty() || wid == "ws_unassigned" {
+            return;
+        }
+        if !self.workspace_ids.iter().any(|x| x == wid) {
+            self.workspace_ids.push(wid.to_string());
+        }
+        if !path.is_empty() && !self.workspace_paths.iter().any(|p| p.eq_ignore_ascii_case(path)) {
+            self.workspace_paths.push(path.to_string());
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -219,6 +244,9 @@ impl GhostStore {
                 for mut s in list {
                     // Any active_turn_id persisted before a sidecar restart is no longer running.
                     s.active_turn_id = None;
+                    let wid = s.workspace_id.clone();
+                    let wpath = s.workspace_path.clone();
+                    s.ensure_workspace_listed(&wid, &wpath);
                     data.sessions.insert(s.id.clone(), s);
                 }
             }
@@ -352,7 +380,7 @@ impl GhostStore {
                 let sessions: Vec<&SessionRecord> = data
                     .sessions
                     .values()
-                    .filter(|s| s.workspace_id == w.id)
+                    .filter(|s| s.touches_workspace(&w.id))
                     .collect();
                 let active_count = sessions.iter().filter(|s| s.active_turn_id.is_some()).count();
                 let last_activity = sessions
@@ -395,37 +423,57 @@ impl GhostStore {
             .and_modify(|s| {
                 if let Some(ref w) = ws_rec {
                     if s.workspace_id.is_empty() || s.workspace_id == "ws_unassigned" || s.message_count == 0 {
+                        // Cleanly re-home a 0-message session that was started in the wrong folder.
                         s.workspace_id = w.id.clone();
                         s.workspace_path = w.display_path.clone();
+                        s.workspace_ids = vec![w.id.clone()];
+                        s.workspace_paths = vec![w.display_path.clone()];
+                    } else {
+                        // Multi-workspace session: keep one continuous session_id while recording
+                        // every folder it actively works in and tracking the current active folder.
+                        let prev_id = s.workspace_id.clone();
+                        let prev_path = s.workspace_path.clone();
+                        s.ensure_workspace_listed(&prev_id, &prev_path);
+                        s.workspace_id = w.id.clone();
+                        s.workspace_path = w.display_path.clone();
+                        s.ensure_workspace_listed(&w.id, &w.display_path);
                     }
                 }
                 if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
                     s.title = t.chars().take(80).collect();
                 }
             })
-            .or_insert_with(|| SessionRecord {
-                id: sid,
-                workspace_id: ws_rec
+            .or_insert_with(|| {
+                let wid = ws_rec
                     .as_ref()
                     .map(|w| w.id.clone())
-                    .unwrap_or_else(|| "ws_unassigned".to_string()),
-                workspace_path: ws_rec
+                    .unwrap_or_else(|| "ws_unassigned".to_string());
+                let wpath = ws_rec
                     .as_ref()
                     .map(|w| w.display_path.clone())
-                    .unwrap_or_default(),
-                title: title
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    .map(|t| t.chars().take(80).collect())
-                    .unwrap_or_else(|| "New session".to_string()),
-                provider: String::new(),
-                model: String::new(),
-                generation: 0,
-                last_seq: 0,
-                active_turn_id: None,
-                created_ms: now,
-                updated_ms: now,
-                message_count: 0,
+                    .unwrap_or_default();
+                let workspace_ids = if wid != "ws_unassigned" { vec![wid.clone()] } else { Vec::new() };
+                let workspace_paths = if !wpath.is_empty() { vec![wpath.clone()] } else { Vec::new() };
+                SessionRecord {
+                    id: sid,
+                    workspace_id: wid,
+                    workspace_path: wpath,
+                    workspace_ids,
+                    workspace_paths,
+                    title: title
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(|t| t.chars().take(80).collect())
+                        .unwrap_or_else(|| "New session".to_string()),
+                    provider: String::new(),
+                    model: String::new(),
+                    generation: 0,
+                    last_seq: 0,
+                    active_turn_id: None,
+                    created_ms: now,
+                    updated_ms: now,
+                    message_count: 0,
+                }
             })
             .clone();
         Self::persist_sessions(&self.root, &data.sessions);
@@ -448,11 +496,12 @@ impl GhostStore {
         let mut out: Vec<SessionRecord> = data
             .sessions
             .values()
-            .filter(|s| workspace_id.map_or(true, |wid| s.workspace_id == wid))
+            .filter(|s| workspace_id.map_or(true, |wid| s.touches_workspace(wid)))
             .filter(|s| {
                 q.is_empty()
                     || s.title.to_ascii_lowercase().contains(&q)
                     || s.workspace_path.to_ascii_lowercase().contains(&q)
+                    || s.workspace_paths.iter().any(|p| p.to_ascii_lowercase().contains(&q))
                     || s.id.to_ascii_lowercase().contains(&q)
             })
             .cloned()
@@ -942,6 +991,37 @@ mod tests {
         assert!(disk.contains("sk-ant-[REDACTED]"));
         assert!(disk.contains("Bearer [REDACTED]"));
         assert!(disk.contains("hyp_agent_[REDACTED]"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn multi_workspace_session_rehomes_empty_and_retains_all_visited_folders() {
+        let dir = std::env::temp_dir().join(format!("hyperia-multiws-{}", now_ms()));
+        let store = GhostStore::open(dir.clone());
+
+        // Start in hertz by mistake, then move to trawl before running any turn -> cleanly re-homes to trawl
+        let s0 = store.create_session("/ws/hertz", Some("Whippet")).await;
+        let s1 = store.ensure_session(&s0.id, Some("/ws/trawl"), None).await;
+        let hertz_id = workspace_id_for(&normalize_workspace_key("/ws/hertz"));
+        let trawl_id = workspace_id_for(&normalize_workspace_key("/ws/trawl"));
+        let dbd_id = workspace_id_for(&normalize_workspace_key("/ws/DeepBlueDynamics"));
+        assert_eq!(s1.workspace_id, trawl_id);
+        assert_eq!(store.list_sessions(Some(&hertz_id), None).await.len(), 0);
+        assert_eq!(store.list_sessions(Some(&trawl_id), None).await.len(), 1);
+
+        // Run a turn in trawl, then scout DeepBlueDynamics -> session carries BOTH workspace IDs
+        let rec = store
+            .begin_turn(&s0.id, Some("/ws/trawl"), "kickoff trawl", "ollama", "glm-5.3-flash:cloud", None, None)
+            .await
+            .unwrap();
+        let _ = store.finish_turn(&s0.id, &rec.turn_id, rec.generation).await;
+        let s2 = store.ensure_session(&s0.id, Some("/ws/DeepBlueDynamics"), None).await;
+        assert_eq!(s2.id, s0.id);
+        assert!(s2.touches_workspace(&trawl_id));
+        assert!(s2.touches_workspace(&dbd_id));
+        assert_eq!(store.list_sessions(Some(&trawl_id), None).await.len(), 1);
+        assert_eq!(store.list_sessions(Some(&dbd_id), None).await.len(), 1);
+
         let _ = fs::remove_dir_all(dir);
     }
 }

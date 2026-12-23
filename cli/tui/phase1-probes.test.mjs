@@ -135,7 +135,7 @@ test('Main picker shows Harness and Sessions cards, Harness excludes sessions, a
 	}
 })
 
-test('Ghost approval wake-up records notice in transcript, /cd rotates session, and change_directory syncs host picker', async () => {
+test('Ghost approval wake-up records notice in transcript, /cd keeps continuous multi-workspace session, and change_directory syncs host picker', async () => {
 	const workspaceChanges = []
 	const app = controller({
 		motion: false,
@@ -148,13 +148,13 @@ test('Ghost approval wake-up records notice in transcript, /cd rotates session, 
 	assert.ok(app.state.history.at(-1)?.text.includes('approved'))
 	assert.ok(app.state.notice.includes('approved'))
 
-	// Switching directory after history exists rotates sid and notifies host picker
+	// Switching directory keeps the same continuous session_id (multi-workspace) and notifies host picker
 	const prevSid = app.state.session.id
 	await app.activate('chat')
 	for (const ch of '/cd /workspace/dbd-site') await app.key(ch, {name: ch})
 	await enter(app)
 	assert.equal(app.state.session.workspaceLabel, 'dbd-site')
-	assert.notEqual(app.state.session.id, prevSid)
+	assert.equal(app.state.session.id, prevSid)
 	assert.equal(workspaceChanges.at(-1), '/workspace/dbd-site')
 
 	// External sync from the pane header directory picker updates TUI state without echoing back

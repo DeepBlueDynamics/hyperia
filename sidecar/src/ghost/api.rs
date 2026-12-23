@@ -19,11 +19,13 @@ use super::registry::ToolRegistry;
 use super::types::{ChatRequest, GhostEvent};
 use super::widget::{WidgetAction, WidgetError};
 
-/// Optional `?session_id=...` query parameter used by Ghost status/debug/control endpoints.
+/// Optional `?session_id=...&pane_id=...` query parameters used by Ghost status/debug/control endpoints.
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct SessionQuery {
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub pane_id: Option<String>,
 }
 
 fn normalize_session_id(raw: Option<&str>) -> String {
@@ -514,7 +516,7 @@ pub async fn ghost_debug(
         "ollama_reachable": ollama_reachable,
         "model_installed": model_installed,
         "installed_models": installed_models,
-        "unread_mail": crate::messaging::ghost_unread_count(),
+        "unread_mail": crate::messaging::ghost_unread_count_for_pane(q.pane_id.as_deref()),
         "v2_sessions": true,
         "turns": super::agent::ghost_debug_snapshot(),
     }))

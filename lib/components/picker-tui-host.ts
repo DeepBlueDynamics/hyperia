@@ -136,6 +136,7 @@ export interface PickerTuiHostCallbacks {
   getDefaultProfile: () => string | undefined;
   launchProfile: (profile: string, cwd?: string) => void;
   launchN8Provider: (provider: string, n8Path?: string, cwd?: string) => void;
+  attachN8Container?: (containerName: string, n8Path?: string, cwd?: string) => void;
   launchLocalAgent: (name: string, binPath: string, cwd?: string) => void;
   runTerminalCommand: (command: string, cwd?: string) => void;
   submitUrl: (url: string) => void;
@@ -212,6 +213,7 @@ export class PickerTuiHost {
   private prevMs = performance.now();
   private savedWorkspaces: Array<{name: string; updatedAt?: string}> = [];
   private n8Providers: string[] = [];
+  private n8RunningContainers: Array<{name: string; status: string}> = [];
   private n8Path = '';
   private localAgents: LocalAgentEntry[] = [];
   private pendingCustom: Array<{kind: 'shell' | 'agent'; name: string}> = [];
@@ -228,6 +230,7 @@ export class PickerTuiHost {
   private onGhostMailbox: (payload: {
     unread: number;
     incoming: boolean;
+    targetPane?: string;
     messageId?: string;
     from?: string;
     subject?: string;
@@ -350,8 +353,10 @@ export class PickerTuiHost {
       live: true,
       inlineConfig: true,
       sessionId: restoredSid,
-      getWorkspace: () => restoredWorkspace || cb.getWorkspace?.() || '',
+      paneId: cb.sessionId || '',
+      getWorkspace: () => cb.getWorkspace?.() || restoredWorkspace || '',
       onWorkspaceChange: (cwd: string) => {
+        restoredWorkspace = cwd;
         this.persistPaneSession();
         cb.onWorkspaceChange?.(cwd);
       },
@@ -412,11 +417,15 @@ export class PickerTuiHost {
     };
     this.onGhostMailbox = (payload) => {
       if (this.disposed) return;
+      const myPane = this.cb.sessionId || '';
+      const targetPane = String(payload?.targetPane || '').trim();
+      // Per-pane isolation: if mail is scoped to another Ghost pane, ignore it here.
+      if (targetPane && myPane && targetPane !== myPane) return;
       const primary =
         (lastActiveGhostHost && activeGhostHosts.has(lastActiveGhostHost) && lastActiveGhostHost) ||
         activeGhostHosts.values().next().value ||
         this;
-      const allowAutoWake = primary === this;
+      const allowAutoWake = targetPane ? targetPane === myPane : primary === this;
       if (typeof (this.app as any).handleMailboxEvent === 'function') {
         (this.app as any).handleMailboxEvent(payload, allowAutoWake);
       }
@@ -479,7 +488,19 @@ export class PickerTuiHost {
             )
             .map((a: LocalAgentEntry) => ({name: a.name.trim(), bin: a.bin.trim(), path: a.path.trim()}))
         : [];
+      const running: Array<{name: string; status: string}> = Array.isArray(data?.running_containers)
+        ? data.running_containers
+            .filter(
+              (c: any): c is {name: string; status?: string} =>
+                c && typeof c.name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(c.name.trim())
+            )
+            .map((c: {name: string; status?: string}) => ({
+              name: c.name.trim(),
+              status: typeof c.status === 'string' ? c.status.trim() : ''
+            }))
+        : [];
       this.n8Providers = list;
+      this.n8RunningContainers = running;
       this.n8Path = typeof data?.path === 'string' ? data.path.trim() : '';
       this.localAgents = locals;
       this.syncDefaults();
@@ -558,7 +579,13 @@ export class PickerTuiHost {
         }
       }
     }
-    return [...metal, ...container];
+    const runningAttach: PickerChoiceOption[] = this.n8RunningContainers.map((c) => ({
+      value: `attach: ${c.name}`,
+      label: c.status ? `${c.name} (${c.status})` : c.name,
+      group: 'Running Containers (n8 attach)',
+      badge: '[attach]'
+    }));
+    return [...runningAttach, ...metal, ...container];
   }
 
   private agentNames(): string[] {
@@ -736,6 +763,18 @@ export class PickerTuiHost {
     if (mode === 'agent') {
       if (value === ADD_AGENT_LABEL || value === '+ add an agent') {
         this.app.openAddProfile('agent');
+        return null;
+      }
+      if (value.startsWith('attach: ')) {
+        const container = value.slice(8).trim();
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(container)) {
+          throw new Error('Invalid Nemesis8 container name.');
+        }
+        if (this.cb.attachN8Container) {
+          this.cb.attachN8Container(container, this.n8Path || undefined, this.activeCwd());
+        } else {
+          this.cb.runTerminalCommand(`${this.n8Path || 'n8'} attach ${container}`, this.activeCwd());
+        }
         return null;
       }
       if (value.startsWith('n8: ')) {

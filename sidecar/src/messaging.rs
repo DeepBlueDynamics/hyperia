@@ -354,10 +354,51 @@ pub async fn store_approved(bridge: &Bridge, msg: &PreparedMessage) -> Result<St
 /// Canonical registered agent name for Hyperia's built-in Ghost agent.
 pub const GHOST_AGENT_NAME: &str = "Ghost 👻";
 
+/// Bound registered agent identity for `pane` (e.g. `nemesis8/rune`), if any.
+pub fn agent_for_pane(pane: &str) -> Option<String> {
+    context().ok().and_then(|s| s.bindings.agent_for_pane(pane))
+}
+
 /// Current unread count in built-in Ghost's mailbox (0 if mail store is uninitialized).
 pub fn ghost_unread_count() -> usize {
     let Ok(store) = context() else { return 0 };
     ghost_unread_count_in(store)
+}
+
+/// Pane-scoped unread count for a specific Ghost pane (`pane_id`).
+/// Counts pane-addressed unread mail for `pane_id`, and includes global
+/// `Ghost 👻` mail ONLY if `Ghost 👻` is currently bound to `pane_id` (or
+/// unbound). Prevents a fresh Ghost pane in a new directory from inheriting
+/// stale unread counts owned by another bound Ghost pane.
+pub fn ghost_unread_count_for_pane(pane_id: Option<&str>) -> usize {
+    let Ok(store) = context() else { return 0 };
+    ghost_unread_count_for_pane_in(store, pane_id)
+}
+
+pub(crate) fn ghost_unread_count_for_pane_in(store: &MailContext, pane_id: Option<&str>) -> usize {
+    let Some(uid) = pane_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ghost_unread_count_in(store);
+    };
+    let pane_unread = mailbox::inbox(
+        &store.messages,
+        &store.reads,
+        &Principal::Pane(uid.to_string()),
+        None,
+        true,
+        200,
+    )
+    .map(|v| v.len())
+    .unwrap_or(0);
+    let ghost_bound_pane = store.bindings.pane_for_agent(GHOST_AGENT_NAME);
+    let include_agent = match ghost_bound_pane.as_deref() {
+        Some(bound) => bound == uid,
+        None => false,
+    };
+    if include_agent {
+        pane_unread + ghost_unread_count_in(store)
+    } else {
+        pane_unread
+    }
 }
 
 pub(crate) fn ghost_unread_count_in(store: &MailContext) -> usize {
@@ -380,12 +421,29 @@ pub(crate) async fn notify_ghost_mailbox_in(
     store: &MailContext,
     incoming: Option<(&str, &str, &str)>,
 ) {
-    let unread = ghost_unread_count_in(store);
+    let bound_pane = store.bindings.pane_for_agent(GHOST_AGENT_NAME);
+    notify_ghost_mailbox_for_pane_in(bridge, store, bound_pane.as_deref(), incoming).await;
+}
+
+pub(crate) async fn notify_ghost_mailbox_for_pane_in(
+    bridge: &Bridge,
+    store: &MailContext,
+    target_pane: Option<&str>,
+    incoming: Option<(&str, &str, &str)>,
+) {
+    let unread = if target_pane.is_some() {
+        ghost_unread_count_for_pane_in(store, target_pane)
+    } else {
+        ghost_unread_count_in(store)
+    };
     let mut event = serde_json::json!({
         "type": "GhostMailbox",
         "unread": unread,
         "incoming": incoming.is_some(),
     });
+    if let Some(p) = target_pane.map(str::trim).filter(|s| !s.is_empty()) {
+        event["targetPane"] = serde_json::json!(p);
+    }
     if let Some((msg_id, from, subject)) = incoming {
         event["messageId"] = serde_json::json!(msg_id);
         event["from"] = serde_json::json!(from);
@@ -422,7 +480,26 @@ pub(crate) async fn store_approved_in(
         } else {
             Some((id.as_str(), msg.sender.label.as_str(), msg.subject.as_str()))
         };
-        notify_ghost_mailbox_in(bridge, store, wake_info).await;
+        let bound_pane = msg
+            .target_pane
+            .clone()
+            .or_else(|| store.bindings.pane_for_agent(GHOST_AGENT_NAME));
+        notify_ghost_mailbox_for_pane_in(bridge, store, bound_pane.as_deref(), wake_info).await;
+    } else if let Principal::Pane(ref uid) = msg.recipient {
+        let is_ghost_pane = bridge
+            .sessions()
+            .await
+            .get(uid)
+            .map(|s| s.name == "hyperia-ghost")
+            .unwrap_or(false);
+        if is_ghost_pane && msg.sender.pane.as_deref() != Some(uid.as_str()) {
+            let wake_info = if msg.sender.principal == Principal::System {
+                None
+            } else {
+                Some((id.as_str(), msg.sender.label.as_str(), msg.subject.as_str()))
+            };
+            notify_ghost_mailbox_for_pane_in(bridge, store, Some(uid.as_str()), wake_info).await;
+        }
     }
     Ok(id)
 }

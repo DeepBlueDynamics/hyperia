@@ -2315,6 +2315,7 @@ impl Bridge {
                             "title": info.title,
                             "state": state,
                             "app": app_val,
+                            "agent": crate::messaging::agent_for_pane(uid),
                             "lastExit": info.shell_last_exit,
                             // BSP bounding box in 0–100 % — lets tab_image
                             // draw the layout to scale.

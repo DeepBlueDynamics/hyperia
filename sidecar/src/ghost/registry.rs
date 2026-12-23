@@ -960,6 +960,33 @@ impl ToolRegistry {
                     .send()
                     .await
             }
+            "workspace_list" => {
+                self.client
+                    .get(format!("{}/api/workspace/list", base))
+                    .send()
+                    .await
+            }
+            "workspace_save" => {
+                let body = serde_json::json!({
+                    "name": input["name"].as_str().unwrap_or("").trim(),
+                    "overwrite": input["overwrite"].as_bool().unwrap_or(false),
+                });
+                self.client
+                    .post(format!("{}/api/workspace/save", base))
+                    .json(&body)
+                    .send()
+                    .await
+            }
+            "workspace_restore" => {
+                let body = serde_json::json!({
+                    "name": input["name"].as_str().unwrap_or("").trim(),
+                });
+                self.client
+                    .post(format!("{}/api/workspace/restore", base))
+                    .json(&body)
+                    .send()
+                    .await
+            }
             "terminal_focus" => {
                 let body = serde_json::json!({
                     "window": input["window"],
@@ -2913,19 +2940,51 @@ fn builtin_tool_defs() -> Vec<ToolDef> {
         },
         {
             "name": "terminal_split",
-            "description": "Split a pane into two — a shell by default, or a web/widget pane when you pass `url`. This is how you put a web page or mounted widget (`/api/ghost/widget/<id>/page`) side-by-side inside an existing tab without opening a separate tab. Pass `pane` (paneId or label from terminal_status) and/or `tab`/`window` to split a specific pane directly without stealing focus; omit them to split the focused pane.",
+            "description": "Split a pane into two — a shell by default, or a web/widget pane when you pass `url`. Pass `cwd` to spawn a new shell directly in a target directory. Pass `pane` (friendly pane name like 'Domestic Albatross', 8-char paneId prefix, or full paneId from terminal_status) to split beside a neighbor without stealing focus; avoid splitting Ghost's own pane when laying out worker panes.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "direction": { "type": "string", "enum": ["vertical", "horizontal"], "description": "'vertical' (left/right, default) or 'horizontal' (top/bottom)." },
-                    "pane": { "type": "string", "description": "Target paneId or label from terminal_status to split beside (no focus change needed)." },
+                    "pane": { "type": "string", "description": "Target pane name, 8-char paneId prefix, or full paneId from terminal_status to split beside." },
                     "tab": { "type": "string", "description": "Target tab name (e.g. 'clock') or index from terminal_status." },
                     "window": { "type": "integer", "description": "Target window index from terminal_status." },
-                    "url": { "type": "string", "description": "Optional URL to open as a WebPane in the new split (e.g. 'https://...' or '/api/ghost/widget/<mount_id>/page'). When set, profile/command are ignored." },
+                    "cwd": { "type": "string", "description": "Optional starting working directory for the newly spawned shell pane." },
+                    "url": { "type": "string", "description": "Optional URL to open as a WebPane in the new split (e.g. 'https://...' or '/api/ghost/widget/<mount_id>/page'). When set, profile/command/cwd are ignored." },
                     "profile": { "type": "string", "description": "Optional shell profile name for a shell split (ignored when url is set)." },
                     "command": { "type": "string", "description": "Optional startup command for a shell split (ignored when url is set)." },
                     "label": { "type": "string", "description": "Legacy alias for `pane`." }
                 }
+            }
+        },
+        {
+            "name": "workspace_list",
+            "description": "List saved named Hyperia window/tab/split layout snapshots (newest first) from ~/.hyperia/workspaces/.",
+            "input_schema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "workspace_save",
+            "description": "Save the current Hyperia window/tab/split layout (geometry, tabs, splits, pane profiles + cwds, web panes) as a named snapshot so it can be restored in one call after a restart.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Snapshot name (e.g. 'trawl-mesh')." },
+                    "overwrite": { "type": "boolean", "description": "Replace existing snapshot with the same name (default false)." }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "workspace_restore",
+            "description": "Restore a saved named Hyperia layout snapshot additively into new window(s) (never touches existing panes or executes saved commands; consent-gated).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Saved snapshot name from workspace_list." }
+                },
+                "required": ["name"]
             }
         },
         {
@@ -4266,6 +4325,9 @@ pub fn build_terminal_split_payload(input: &serde_json::Value, http_port: u16) -
     }
     if let Some(command) = input["command"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         obj.insert("command".into(), serde_json::Value::String(command.into()));
+    }
+    if let Some(cwd) = input["cwd"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("cwd".into(), serde_json::Value::String(cwd.into()));
     }
     serde_json::Value::Object(obj)
 }

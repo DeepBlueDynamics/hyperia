@@ -122,7 +122,7 @@ export type MainEvents = {
     subject?: string;
   };
   'permission resolved': {targetPane: string; decision: string; id?: string; requester?: string; action?: string; message?: string};
-  'ghost mailbox': {unread: number; incoming: boolean; messageId?: string; from?: string; subject?: string};
+  'ghost mailbox': {unread: number; incoming: boolean; targetPane?: string; messageId?: string; from?: string; subject?: string};
   'agent toast': {id: string; requester: string; action: string};
   'audio notice': {id: string; name: string; active: boolean};
   'tab bell': {uid: string};
@@ -288,7 +288,7 @@ export type RendererEvents = {
     subject?: string;
   };
   'permission resolved': {targetPane: string; decision: string; id?: string; requester?: string; action?: string; message?: string};
-  'ghost mailbox': {unread: number; incoming: boolean; messageId?: string; from?: string; subject?: string};
+  'ghost mailbox': {unread: number; incoming: boolean; targetPane?: string; messageId?: string; from?: string; subject?: string};
   'agent toast': {id: string; requester: string; action: string};
   'audio notice': {id: string; name: string; active: boolean};
   'tab bell': {uid: string};

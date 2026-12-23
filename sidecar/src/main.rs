@@ -1132,6 +1132,7 @@ async fn post_split(
     let direction = parsed["direction"].as_str().unwrap_or("vertical").to_string();
     let profile = parsed["profile"].as_str().unwrap_or("").to_string();
     let command = parsed["command"].as_str().unwrap_or("").to_string();
+    let cwd = parsed["cwd"].as_str().unwrap_or("").trim().to_string();
 
     // Resolve the split target to a session uid. #119: even when window/tab/pane
     // are ALL omitted we now resolve to sane defaults — the focused window's
@@ -1173,6 +1174,7 @@ async fn post_split(
         "direction": direction,
         "profile": profile,
         "command": command,
+        "cwd": cwd,
         "uid": target_uid,
         "url": url
     });

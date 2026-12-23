@@ -396,6 +396,8 @@ pub struct SplitRequest {
     pub command: Option<String>,
     /// Shell profile to use for the new split pane. If omitted, uses default shell.
     pub profile: Option<String>,
+    /// Starting working directory for the newly spawned shell pane (ignored when `url` is set).
+    pub cwd: Option<String>,
     /// Window ID of the pane to split — the `id` field from terminal_status. Omit to use the focused window.
     pub window: Option<u32>,
     /// Tab name of the pane to split. Omit for the active tab.
@@ -1759,6 +1761,7 @@ impl HyperiaMcp {
             "direction": req.direction.unwrap_or_else(|| "vertical".into()),
             "command": req.command,
             "profile": req.profile,
+            "cwd": req.cwd,
             "window": req.window,
             "tab": req.tab,
             "pane": req.pane,

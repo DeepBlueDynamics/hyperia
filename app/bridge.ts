@@ -756,7 +756,8 @@ function handleCommand(msg: Record<string, unknown>) {
           // Web pane has no PTY to wait on — acknowledge the open immediately.
           sendResult(seq, JSON.stringify({ok: true, type: 'web-pane', url}));
         } else {
-          const startupCwd = parseStartupCwd(command);
+          const explicitCwd = typeof msg.cwd === 'string' && msg.cwd.trim() ? msg.cwd.trim() : undefined;
+          const startupCwd = explicitCwd || parseStartupCwd(command);
           const splitOpts = {
             profile,
             activeUid: splitTargetUid ?? undefined,
@@ -871,6 +872,7 @@ function handleCommand(msg: Record<string, unknown>) {
       const payload = {
         unread: Math.max(0, Number(msg.unread ?? 0) || 0),
         incoming: Boolean(msg.incoming),
+        targetPane: (msg.targetPane as string) || undefined,
         messageId: (msg.messageId as string) || undefined,
         from: (msg.from as string) || undefined,
         subject: (msg.subject as string) || undefined

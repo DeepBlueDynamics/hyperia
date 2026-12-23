@@ -438,10 +438,48 @@ fn locate_local_agents() -> Vec<LocalAgent> {
     detect_local_agents(std::env::var("PATH").ok().as_deref(), home.as_deref(), appdata.as_deref())
 }
 
+async fn docker_running_n8_containers() -> Vec<Value> {
+    let fut = tokio::task::spawn_blocking(|| {
+        let mut cmd = std::process::Command::new("docker");
+        cmd.args(["ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut list = Vec::new();
+        for line in text.lines() {
+            let mut parts = line.split('\t');
+            let name = parts.next().unwrap_or("").trim();
+            let image = parts.next().unwrap_or("").trim();
+            let status = parts.next().unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            if name.starts_with("n8-") || image.to_ascii_lowercase().contains("nemesis8") {
+                list.push(json!({"name": name, "image": image, "status": status}));
+            }
+        }
+        Some(list)
+    });
+    tokio::time::timeout(Duration::from_millis(1600), fut)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten()
+        .unwrap_or_default()
+}
+
 /// GET /api/n8/providers — loopback-only discovery of built Nemesis8 providers
 /// and locally installed ("metal") coding harnesses for the Hyperia picker's
 /// New Agent menu. Queries the local n8 gateway's `/providers` (when running),
-/// locally built `nemesis8-*` Docker images, and local host CLIs in parallel.
+/// locally built `nemesis8-*` Docker images, running `n8-*` containers, and
+/// local host CLIs in parallel.
 pub async fn get_providers(
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> ApiResult {
@@ -459,7 +497,8 @@ pub async fn get_providers(
             _ => None,
         }
     };
-    let (gw_val, docker_provs) = tokio::join!(gw_fut, docker_built_n8_providers());
+    let (gw_val, docker_provs, running_containers) =
+        tokio::join!(gw_fut, docker_built_n8_providers(), docker_running_n8_containers());
     let providers = extract_built_providers(gw_val.as_ref(), &docker_provs);
     let mut provider_models = serde_json::Map::new();
     for base_name in ["antigravity", "claude", "codex", "grok", "opencode"] {
@@ -482,6 +521,7 @@ pub async fn get_providers(
             "providers": providers,
             "provider_models": provider_models,
             "local_agents": local_agents,
+            "running_containers": running_containers,
         })),
     )
 }

@@ -367,6 +367,22 @@ export default class Term extends React.PureComponent<
           groupUid: (this.props as any).groupUid
         } as any);
       },
+      attachN8Container: (containerName: string, n8Path?: string, cwd?: string) => {
+        const bin = n8Path || 'n8';
+        const args = ['attach', containerName];
+        const useCmdWrap = isWindows && (!n8Path || /\.(cmd|bat)$/i.test(n8Path));
+        const launchShell = useCmdWrap ? 'C:\\Windows\\System32\\cmd.exe' : bin;
+        const shellArgs = useCmdWrap ? ['/c', bin, ...args] : args;
+        rpc.emit('new', {
+          isNewGroup: false,
+          cwd: cwd || (this.props as any).sessionCwd || (this.props as any).cwd,
+          activeUid: this.props.uid,
+          profile: `n8: ${containerName}`,
+          shell: launchShell,
+          shellArgs,
+          groupUid: (this.props as any).groupUid
+        } as any);
+      },
       launchLocalAgent: (name: string, binPath: string, cwd?: string) => {
         const useCmdWrap = isWindows && (!binPath.includes('\\') || /\.(cmd|bat)$/i.test(binPath));
         const launchShell = useCmdWrap ? 'C:\\Windows\\System32\\cmd.exe' : binPath;
