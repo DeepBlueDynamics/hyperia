@@ -928,8 +928,7 @@ export class PickerTuiHost {
     const {grid} = renderFrame({...st, motion: false}, cols, rows, 0);
     const plain = grid
       .map((row: any[]) =>
-        row
-          .map((cell: any) => (cell && cell[0] ? cell[0] : ' '))
+        Array.from(row, (cell: any) => (cell ? (cell[0] || '') : ' '))
           .join('')
           .replace(/\s+$/, '')
       )

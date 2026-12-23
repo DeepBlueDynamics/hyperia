@@ -1,5 +1,7 @@
 // The frame is a grid of terminal cells. All ambient art fits the same grid.
 // Tap F2 to leave the space completely blank. No terminal image protocol.
+import {renderMarkdownLines} from './markdown.mjs'
+
 const C = {
 	ink: 'e9edf4', dim: '9aa4b6', low: '727d90', line: '343941', field: '101318',
 	mint: '6cf8d4', blue: '81baff', purple: 'be9bff', gold: 'ffc579', red: 'ff8c8c', green: '3fb950', dark: '071115'
@@ -1489,6 +1491,13 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				info: ['·', C.purple, C.dim]
 			})[kind] || ['·', C.low, C.dim]
 			if (transcript.length && kind !== 'tool') transcript.push(null)
+			if (kind === 'assistant') {
+				const mdRows = renderMarkdownLines(message.text || '', textW, C, cells)
+				for (const [i, runs] of mdRows.entries()) {
+					transcript.push({tag: i ? '' : tag, fg, runs, content})
+				}
+				continue
+			}
 			const displayLines = kind === 'tool'
 				? words(`${toolEmoji(message.text)} ${message.text}`, textW)
 				: messageLines(message, textW)
@@ -1537,7 +1546,19 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 				return
 			}
 			put(inset, rowY, row.tag, row.fg)
-			if (row.hint && textW >= cells(row.hint).length + 8) {
+			if (row.runs) {
+				let rx = inset + 3
+				const maxX = inset + 3 + textW
+				for (const run of row.runs) {
+					if (rx >= maxX) break
+					const chs = cells(run.text)
+					if (!chs.length) continue
+					const avail = maxX - rx
+					const txt = chs.length > avail ? clip(run.text, avail) : run.text
+					put(rx, rowY, txt, run.fg ?? row.content, run.bg, Boolean(run.bold))
+					rx += min(avail, chs.length)
+				}
+			} else if (row.hint && textW >= cells(row.hint).length + 8) {
 				const hW = cells(row.hint).length
 				const lineMax = max(1, textW - hW - 2)
 				put(inset + 3, rowY, clip(row.line, lineMax), row.content)
