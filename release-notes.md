@@ -1,37 +1,32 @@
-# Hyperia v0.21.11 — overwatch: your agents, their files and their network in 3D 🛰️
+# Hyperia v1.0.0 — The Agentic Terminal: Native TUI Ghost, Evolving Toolbox & 3D Overwatch 🚀
 
-The dashboard's proto_viz becomes a live 3D overwatch of everything your agents do: the files they touch, the network they use, what's on their screens and what they say on the radio. Hyperia also learns what agents running directly on your machine are doing, and mail notices stop getting stuck.
+Hyperia 1.0.0 brings the entire agentic terminal architecture together in one cohesive release: a native, zero-PTY ANSI TUI engine for the Picker and built-in Ghost agent, durable multi-workspace sessions, a local Lume-indexed web archive, a directory-scoped evolving toolbox with offline Ollaya routing, host-brokered Ferricula / Steve integration with full telemetry, Hertz-on-Pi radio security, loqui-g2p neural voice synthesis, and a unified 3D Overwatch deck.
 
-## Overwatch (dashboard → proto_viz)
+## Native TUI Picker & Built-in Ghost Agent
 
-- **A 3D floor.** Agents and panes stand on a disk, each in a slice of its own Hyperia colour, grouped by tab, with the tab's name on the rim. Drag to move around, **Ctrl+drag** to tip and orbit, scroll to zoom. **3D/2D** buttons switch between the tilted view and straight down. Names keep their place on the ring.
-- **Files above the floor.** Files agents touched in the last 15 minutes float above the disk as a directory tree, with folders as junctions (`crates/` links its crates). Threads drop to the panes that changed them, and dotted threads to the panes that only read them. History mode shows the last 24 hours or 7 days.
-- **Edit in place.** Double-click a file to open it in an editor window: tabs, line numbers, syntax colours, find/replace, go to line. Saves are conflict-checked against changes an agent made meanwhile. Markdown (and text files that read as Markdown) has a **Rendered** view, including README HTML like `<div align="center">`. Links in it work.
-- **Screens.** Hover a pane's slice to see its live terminal on a little retro monitor at the rim. Click it and the camera flies in until the screen fills the view; the ring keeps turning below. Click again to fly out. **▣ screens** turns them off.
-- **Web panes on the ring.** A web pane stands on the floor like any other, with a live picture of the page, where it's browsing and when it's busy.
-- **Activity.** A working pane's name gets a halo that pulses with its output and spins while it prints.
-- **Network.** Containers hang off a blue marble (Docker or Podman) below a NET uplink. Received traffic drops down into the marble and branches out to each container; sent traffic rises. Agents running directly on your machine link straight to the uplink. Idle chatter looks idle; busy traffic stands out.
-- **Radio.** Every spoken transmission is logged with its audio. While one plays, waves and a live audio spectrum radiate from the agent that sent it. The radio panel lists them, newest first, with the summary and a replay button.
-- **Sound.** Optional sound effects for comms, file changes and selections (♪ to toggle).
+- **Shared ANSI TUI Engine in xterm.js & CLI (`hyperia tui`):** Replaced legacy HTML picker, `/shell`, and `/agent/config` pages with one shared zero-dependency ANSI TUI engine running directly in Electron and standalone terminals, complete with native xterm.js selection, DOM click hit-testing, inline profile editing, and animated loaders.
+- **Zero-Dependency Markdown Renderer & Collapsible Thinking:** Assistant replies render headings, bold/italic, inline code chips, links, hanging-indent lists, blockquotes, fenced code blocks, and Unicode box tables while preserving `snake_case`. Thinking blocks collapse to 2 lines with UUID-backed click-to-expand and auto-scroll.
+- **Multi-Provider & Model Control:** First-class Anthropic, OpenAI, Gemini, Grok, Ollama (local & Ollama Cloud including Nemotron 3 Cloud / Nemotron 3.5 local with XML tool-call fallback), and Nemesis8 container backends — with per-model settings UI, OS keyring credential storage, and live `/config`, `/provider`, `/hertz`, `/services`, `/toolbox`, and `!monitor` views.
+- **Inline & Floating TUI Widgets + Sandboxed WebPanes:** Interactive `show_input` (masked passwords), `show_form`, `show_picker`, and `show_button` prompts; inline chat apps (`tui_block`, `tui_app`) and 8-anchor floating TUI overlays (`top-left` through `bottom-right`) with live ticking clock/date tokens; plus sandboxed `tool_mount` WebPanes (both Ghost and container MCP `app_mount` / `app_update` / `app_read`).
+- **Smooth Renderer Performance:** Cached `WeakMap` Markdown/thinking/tool layouts, ASCII fast-path cell sizing, O(hits) cached `mousemove` hit-testing, paused background-tab ticks, alt-screen Ghost mirroring, and throttled `UserActivity` bridge chatter.
 
-## Agents on your machine, not just in containers
+## Durable Sessions, Recovery & Inter-Agent Messaging
 
-- **Their files.** Hyperia watches the folder of each agent pane, and of any terminal an agent is driving, so a build an agent runs shows up. The view keeps its file history through restarts.
-- **Their network.** New agent panes route HTTPS through a small byte-counting proxy inside Hyperia (local only, nothing is decrypted), so each pane's traffic is exact. Panes already running show an approximation from process I/O, marked `~`. A proxy you set yourself always wins. Set `agentNetworkProxy: false` to turn it off.
-- **Claude Code telemetry.** Claude Code in a pane reports tokens and file edits to Hyperia, and Hyperia forwards file activity to the n8 gateway.
+- **Phase 1 Durable Workspace Sessions (`/api/ghost/v2`):** Reload-safe JSONL event journals under `~/.hyperia/ghost/sessions/` with generation locking, idempotent turns, fast `/cd` / `change_directory` picker sync, and multi-workspace sessions that keep one continuous history across directories.
+- **Harness & Container Recovery:** Grouped Local (metal), Nemesis8 (container), and one-click **Running Containers (`n8 attach`)** in the Harness picker; `cwd` support on `terminal_split`; Ghost `workspace` door (`workspace_list` / `workspace_save` / `workspace_restore`); `"agent"` identity surfaced on every pane in `terminal_status`; and Ghost pane identity + screen mirrored live to the sidecar.
+- **Intrinsic Ghost Mailbox & Hardened Consent:** Per-pane mailbox isolation with live clickable `✉ N` count badge, auto-activation on incoming mail, automatic approval wake-up across all consent flows, reclaimed pane codenames & parked mail on agent reconnect, and real AgentToast consent gates on host file/Docker/exec/cross-pane actions.
 
-## Radio call signs
+## Local Web Archive, Evolving Toolbox & Service Integrations
 
-When hertz radio may reach an agent pane, the pane gets a two-word call sign (like BRAVO TANGO) in a gold badge, shown while the radio is in use. Say it on the radio to reach that pane. Each sign works once and is replaced the moment it's used, so a sign heard over the air or replayed can't be reused. Signs no longer change while an agent is busy running a tool.
+- **Phase 2 Local Web Archive (`!save`, `!crawl`, `!find`, `!bookmarks`, `!open`, `!tag`):** Bounded web crawling (via Grub Crawler when running, with automatic WebPane/HTTP fallback and backend provenance), clean Markdown-by-default `web_fetch` & `web_pane_content` (with explicit reason + approval required for raw HTML or `web_pane_eval`), and Lume BM25 search with powermarks and date-range timewarp.
+- **Phase 5 Directory-Scoped Evolving Toolbox:** Project-scoped approved Rust `fn_*` tools (via isolated `evolve-mcp` stdio worker pool with regression replay and rollback), declarative saved workspace app manifests, `!ollaya` zero-arg offline router (`http://127.0.0.1:11435`), and zero-secret `.mcp.json` Project MCP Server export for Nemesis8 containers.
+- **Host-Brokered Ferricula / Steve & Telemetry:** Live-reloaded `/services` configuration (`off` / `talk_only` / `read_only` / `read_write`) with OS keyring / `FERRICULA_OPERATOR_TOKEN_FILE` auth, Ferricula 3.0 routes (`/chat`, `/memory/recall`, `/life?journal=10`, `/control/wake`), durable `steve-events.jsonl` telemetry journal, 2-second state-delta watcher, OTLP `/otel/v1/traces` & `/otel/v1/metrics` with Lume TI disk bridge, and `steve_telemetry` experiment marks.
+- **Unified 3D Overwatch Deck:** 3D Overwatch is now the sole `/dashboard` (legacy `#proto_viz` and `/guide` retired), with seasonal 3D falling snow and accumulation on rings and bars.
 
-## Fixes
+## Voice, Radio & Security Hardening
 
-- **Mail notices** no longer get held when you've left Hyperia for another app. Hyperia now reports whether it's in front every couple of seconds, so one missed focus change can't leave a pane's notices waiting.
-- **Shell state survives a sidecar reconnect.** A reconnect no longer wipes what each pane is running, which had stopped mail notices to agents.
-- **Web panes report the page they're on**, not an internal id, so a web-only tab reads as the site it's showing.
-- **A program that left mouse or focus reporting on** no longer strands the terminal in that mode after it exits.
-- **Host agent counts are right:** reads register, a save isn't counted as a new file, and nothing is counted twice.
-- **Pane names** survive a sidecar restart.
-- **Renaming a tab:** selecting text in the rename box no longer ends the rename.
+- **loqui-g2p Neural TTS & Kokoro-Dev Lexicon:** Upgraded voice synthesis to `loqui-g2p` 0.4.0 neural OOV fallback + 30,831-key developer phonetic lexicon with FIFO playback queueing and heteronym disambiguation.
+- **Hertz-on-Pi Radio Security:** Dedicated `hertz-radio` token provisioning, atomic `expected_pane_id` delivery guards, non-loopback auth gating, and full untruncated token / `.env` copy actions in `/hertz`.
+- **Platform Reliability:** `open_in_browser` MCP tool, secret redaction across logs and JSONL session stores, `nuts.services` migration to `deepbluedynamics.com`, reliable last-session restore, and Windows ASAR/signtool build hardening.
 
-Coming from further back? [v0.21.8](https://github.com/DeepBlueDynamics/hyperia/releases/tag/v0.21.8) brought web-pane downloads, the first proto_viz and mail notices for agents in n8 containers.
+Coming from earlier? See [v0.21.11](https://github.com/DeepBlueDynamics/hyperia/releases/tag/v0.21.11) for the first 3D Overwatch release.
