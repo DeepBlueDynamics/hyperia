@@ -1,22 +1,23 @@
 ![Hyperia](assets/hyperia.png)
 
-Hyperia is an agent-native terminal emulator. Forked from [Hyper](https://github.com/vercel/hyper) and extended with a Rust sidecar, it turns the terminal into a first-class platform for AI orchestration. Agents connect over the Model Context Protocol (MCP) and operate terminal sessions as peers — opening tabs, splitting panes, running commands, reading screens, and reporting status — while the human stays in control at all times.
+Hyperia is an agent-native terminal emulator. Forked from [Hyper](https://github.com/vercel/hyper) and extended with a Rust sidecar (`hyperia-sidecar`), it turns the terminal into a first-class platform for AI orchestration. Agents connect over the Model Context Protocol (MCP) and operate terminal sessions as peers — opening tabs, splitting panes, running commands, reading screens, mounting live apps, and coordinating over durable mail — while the human stays in control at all times.
 
 An open source project from [DeepBlue Dynamics](https://github.com/deepbluedynamics/), which builds open source agentic tooling for the marine electronics market. DeepBlue's promise: agents and people can ask questions of a boat's instruments, logs and documents, on board and without a connection.
 
 ---
 
-## Highlights
+## Highlights (v1.0.0)
 
-- **Agent-native MCP server**
-- **Built-in agent harness**
-- **Markdown document rendering**
-- **Shell integration**
-- **Shell profiles**
-- **Pane Pulse (agent watchdog)**
-- **Human-in-control by design**
-- **Telemetry dashboard**
-- **Stickys (notes)**
+- **Agent-native MCP server** — 105 tools exposed over streamable HTTP (`/mcp`) with progressive-disclosure tool doors, per-pane identity bindings, and explicit consent toasts
+- **Built-in Ghost agent & native ANSI TUI** — zero-PTY shared TUI engine in xterm.js and standalone `hyperia tui`, supporting Anthropic, OpenAI, Gemini, Grok, Ollama (local & Cloud, including Nemotron 3/3.5), and Nemesis8 containers with OS keyring credentials
+- **Zero-dependency Markdown & collapsible thinking** — renders headings, tables, code blocks, lists, and inline code chips natively in the terminal with cached layout and instant hit-testing
+- **Durable multi-workspace sessions & recovery** — reload-safe JSONL session journals (`~/.hyperia/ghost/sessions/`), fast `/cd` directory switching, intrinsic `✉` Ghost mailbox, and one-click `Running Containers (n8 attach)` Harness recovery
+- **Directory-scoped Evolving Toolbox (`/toolbox`)** — project-scoped Rust `fn_*` tools via isolated `evolve-mcp` workers, saved workspace app manifests, `!ollaya` offline zero-arg routing, and zero-secret `.mcp.json` export for containers
+- **Inline, floating & WebPane apps** — interactive `show_input`/`show_form`/`show_picker`/`show_button` prompts, inline & 8-anchor floating TUI widgets, plus sandboxed `tool_mount` / MCP `app_mount` WebPanes
+- **Local Web Archive & Markdown-first web** — `!save`, `!crawl`, `!find`, `!bookmarks` backed by in-tree Lume BM25 search, Grub Crawler integration with provenance, and Markdown-by-default web reading
+- **Unified 3D Overwatch (`/dashboard`)** — live 3D view of panes, file trees, container/host network traffic, live terminal previews, radio audio waves, and OTLP telemetry
+- **Neural Voice & Hertz-on-Pi Radio** — local Kokoro-82M + `loqui-g2p` TTS with a 30,831-key developer phonetic lexicon and one-time radio call signs
+- **Human-in-control by design** — approval prompts, eyes-off widget defaults, host-brokered Ferricula / Steve modes (`off` / `talk_only` / `read_only` / `read_write`), and secret redaction across logs and stores
 
 ### Screenshot
 
@@ -85,24 +86,21 @@ git clone https://github.com/DeepBlueDynamics/hyperia.git
 cd hyperia
 yarn install
 
-cd sidecar && cargo build && cd ..
+# Rust sidecar (vendored crates included; pass --no-default-features if building without ALSA/TTS)
+cd sidecar && cargo build --release && cd ..
 
 yarn start
 ```
 
-See [docs/developing.md](docs/developing.md) for prerequisites and full build instructions.
+See [docs/developing.md](docs/developing.md) for prerequisites and [docs/building.md](docs/building.md) for release packaging and signing.
 
 ---
 
 ## Customization
 
-Hyperia can be customized manually via `~/.hyperia/hyperia.json` or programmatically by any connected agent.
+Hyperia can be configured directly inside any Ghost pane via `/config` (Provider & Model, Hertz / Radio, Nemesis8 `--danger`, and collapsible Services for Nemesis8, Ollama, Ollaya, Grub Crawler, and Ferricula / Steve), manually via `~/.hyperia/hyperia.json`, or programmatically by any connected agent.
 
-Through Hyperia's MCP tools (such as `settings_set` and `settings_get`), any connected agent (Claude, Codex, Antigravity, Grok, etc.) can inspect and modify terminal settings in real time:
-
-- **Colors & Themes**: Change background/foreground colors, cursor styles, and color palettes (`config.backgroundColor`, `config.foregroundColor`, `config.cursorColor`).
-- **Typography & Profiles**: Adjust font sizes (`config.fontSize`), change font families, or switch default shell profiles on the fly.
-- **Custom Styling & Rendering**: Create custom UI styles (`style_create`), floating notes (`sticky_note_create`), and render rich markdown documents with live-reloading highlights (`render`).
+Through Hyperia's MCP tools (`settings_set`, `settings_get`, `style_create`, `sticky_note_create`, `app_mount`, `render`), connected agents can inspect and modify terminal settings, mount live apps, and create floating notes in real time — with API keys and operator tokens stored in the OS credential store rather than plaintext config files.
 
 See [docs/configuration.md](docs/configuration.md) for full configuration schema details.
 
@@ -111,17 +109,18 @@ See [docs/configuration.md](docs/configuration.md) for full configuration schema
 ## Architecture
 
 ```
-Electron (UI + PTY sessions)
+Electron (UI + PTY sessions + zero-PTY xterm.js TUI host)
     │
     │── WebSocket bridge ──▶ hyperia-sidecar (Rust, :9800)
                                   │
-                                  ├── HTTP API (terminal, agent, notes, telemetry)
-                                  ├── MCP server (streamable HTTP at /mcp, 63 tools)
-                                  ├── Built-in agent harness (streaming, tool loop)
-                                  ├── lume — local BM25 over shell logs + notes
-                                  │     └── ~/.hyperia/lume/
-                                  ├── Ferricula client (optional external memory service)
-                                  └── Telemetry + dashboard
+                                  ├── HTTP API (terminal, Ghost v2 sessions, web archive, toolbox, telemetry)
+                                  ├── MCP server (streamable HTTP at /mcp, 105 tools via progressive doors)
+                                  ├── Built-in Ghost harness (multi-provider streaming, tool doors, widgets)
+                                  ├── Evolving Toolbox (per-directory fn_* workers, saved apps, Ollaya router)
+                                  ├── Vendored crates: lume (BM25), aegis-edit (piece-table), grub-md (HTML→MD)
+                                  ├── Kokoro-82M + loqui-g2p TTS + Hertz radio call signs
+                                  ├── Host-brokered Ferricula / Steve client (optional, off by default)
+                                  └── 3D Overwatch deck (/dashboard) + OTLP telemetry
 ```
 
 ---
@@ -192,11 +191,13 @@ The prompt references the parent terminal application (e.g., Hyperia or Terminal
 |----------|-------------|
 | [Developing Hyperia](docs/developing.md) | Build from source, prerequisites, and dev environment |
 | [MCP Tools](docs/mcp-tools.md) | Complete tool reference |
-| [Built-in Agent Harness](docs/ghost-agent.md) | Built-in assistant — models, memory, behavior |
-| [Configuration](docs/configuration.md) | Config file reference and keyboard shortcuts |
-| [Memory & Search](docs/memory.md) | Local search (lume) + optional external recall (Ferricula) |
+| [MCP Tool Doors](docs/doors.md) | Progressive-disclosure door model for Ghost and MCP |
+| [Built-in Agent Harness](docs/ghost-agent.md) | Built-in Ghost assistant — models, sessions, widgets, behavior |
+| [Configuration](docs/configuration.md) | Config file reference, `/config` TUI, and keyboard shortcuts |
+| [Memory & Search](docs/memory.md) | Local search (lume) + optional external recall (Ferricula / Steve) |
+| [Hertz Radio Relay](docs/hertz-relay.md) | Hertz-on-Pi token provisioning, call signs, and radio delivery |
 | [Architecture](docs/architecture.md) | Codebase structure and component overview |
-| [Building](docs/building.md) | Release builds — Windows (Azure Trusted Signing) and macOS |
+| [Building](docs/building.md) | Release builds — Windows (Azure Trusted Signing), macOS, and Linux |
 | [Apple Signing](docs/signing-apple.md) | macOS code signing and notarization |
 
 ---

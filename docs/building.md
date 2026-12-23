@@ -58,17 +58,16 @@ For the end-to-end release flow (CI + signing + GitHub release + auto-update cha
 
 ## Prerequisites
 
-- **Node.js** + **Yarn**
-- **Rust** (stable toolchain via rustup)
-- **Windows SDK** — `signtool.exe` must exist at:
-  `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe`
-- **Azure Trusted Signing** — one env var required at build time:
+- **Node.js 22+** (`>= 22.12`) + **Yarn**
+- **Rust** (stable toolchain via rustup; vendored crates under `sidecar/crates/{lume,aegis-edit,grub-md}` are in-tree — no sibling checkouts required)
+- **Windows:** Visual Studio Build Tools (C++ workload) + **Windows SDK** (`build/win/sign.js` dynamically locates `signtool.exe` from `SIGNTOOL_PATH` or the newest installed `Windows Kits\10\bin\*\x64\signtool.exe`)
+- **Linux (Debian/Ubuntu):** `build-essential libx11-dev libxkbfile-dev python3 pkg-config libasound2-dev` (`libasound2-dev` is required by the default `tts` feature via `rodio`/`alsa-sys`; omit with `--no-default-features`)
+- **Azure Trusted Signing (Windows releases)** — one env var required at build time:
   ```
   AZURE_CLIENT_SECRET=<value>
   ```
-  Tenant ID, Client ID, endpoint, and account name are hardcoded in `build/win/sign.js`.
-  If `AZURE_CLIENT_SECRET` is not set, signing is skipped with a warning — the build still completes unsigned.
-
+  Tenant ID, Client ID, endpoint, and account name are configured in `build/win/sign.js`.
+  `bin/build-local.ps1` requires valid Authenticode signing; manual `yarn run dist` without `AZURE_CLIENT_SECRET` warns and completes unsigned.
 ## Check which Hyperia is running
 
 An installed Hyperia under `AppData\\Local\\Programs` uses its own sidecar and
@@ -96,11 +95,18 @@ cargo build --release
 cd ..
 ```
 
-Output: `sidecar/target/release/hyperia-sidecar.exe`
+Output: `sidecar/target/release/hyperia-sidecar.exe` (Windows) or `sidecar/target/release/hyperia-sidecar` (Linux).
 
-This must complete before packaging. `electron-builder` picks up the binary via `extraResources`
-in `electron-builder.json`.
+- **Without TTS (`--no-default-features`):** On headless Linux without ALSA (`alsa.pc`) or Intel macOS (`x86_64-apple-darwin`, where `ort` has no prebuilt ONNX Runtime), build and test with `--no-default-features`.
+- **Pre-release verification (recommended before packaging):**
+  ```bash
+  node ./bin/verify-version.js
+  node --test cli/tui/*.test.mjs
+  npx tsc --build && npx webpack --mode production
+  cargo test --manifest-path sidecar/Cargo.toml              # or --no-default-features without ALSA
+  ```
 
+The sidecar build must complete before packaging. `electron-builder` picks up the binary via `extraResources` in `electron-builder.json`.
 ## Step 3 — Build and Package
 
 ```bash
@@ -193,18 +199,17 @@ The `afterPack` script (`bin/cp-sidecar.js`) copies the sidecar from
 A bare `cargo build --release` puts the binary at `sidecar/target/release/hyperia-sidecar`
 (no target triple in the path) and the script **will not find it**.
 
-### Step 1 — Bump version (same three files as Windows)
+### Step 1 — Bump version (same four files as Windows)
 
 ### Step 2 — Build the Rust sidecar with the correct target
 
 ```bash
-# Apple Silicon (arm64):
+# Apple Silicon (arm64, full Kokoro + loqui-g2p TTS):
 cd sidecar && cargo build --release --target aarch64-apple-darwin && cd ..
 
-# Intel (x64):
-cd sidecar && cargo build --release --target x86_64-apple-darwin && cd ..
+# Intel (x64 — pass --no-default-features because ort has no x86_64-apple-darwin runtime):
+cd sidecar && cargo build --release --no-default-features --target x86_64-apple-darwin && cd ..
 ```
-
 ### Step 3 — Package
 
 ```bash
