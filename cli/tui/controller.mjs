@@ -1474,7 +1474,9 @@ export function controller({
 							{id: 'qwen3:8b', label: 'qwen3:8b (installed)', installed: true, cloud: false},
 							{id: 'gemma4:12b', label: 'gemma4:12b (installed)', installed: true, cloud: false},
 							{id: 'gemma4:31b-cloud', label: 'gemma4:31b-cloud (cloud · verified)', installed: false, cloud: true, verified_cloud: true},
-							{id: 'glm-5.3-flash:cloud', label: 'glm-5.3-flash:cloud (cloud · verified)', installed: false, cloud: true, verified_cloud: true}
+							{id: 'glm-5.3-flash:cloud', label: 'glm-5.3-flash:cloud (cloud · verified)', installed: false, cloud: true, verified_cloud: true},
+							{id: 'nemotron-3-super:cloud', label: 'nemotron-3-super:cloud (cloud · verified)', installed: false, cloud: true, verified_cloud: true},
+							{id: 'nemotron-3-ultra:cloud', label: 'nemotron-3-ultra:cloud (cloud · verified)', installed: false, cloud: true, verified_cloud: true}
 						]
 					}
 				}

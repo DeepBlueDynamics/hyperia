@@ -55,6 +55,8 @@ pub const OLLAMA_LOCAL_RECOMMENDED: &[&str] = &[
     "qwen3:14b",
     "gemma4:e4b",
     "gemma4:12b",
+    "nemotron-3.5-lightning",
+    "nemotron-3.5-bolt",
     "ministral-3:3b",
     "llama3.1:8b",
 ];
@@ -68,6 +70,8 @@ pub const OLLAMA_CLOUD_MODELS: &[&str] = &[
     "glm-5.3:cloud",
     "glm-5.4:cloud",
     "deepseek-v4.1-flash:cloud",
+    "nemotron-3-super:cloud",
+    "nemotron-3-ultra:cloud",
     "gpt-oss:120b-cloud",
     "gpt-oss:20b-cloud",
     "kimi-k2.7-code:cloud",
@@ -97,6 +101,8 @@ pub const OLLAMA_CURATED: &[&str] = &[
     "qwen3:14b",
     "gemma4:e4b",
     "gemma4:12b",
+    "nemotron-3.5-lightning",
+    "nemotron-3.5-bolt",
     "ministral-3:3b",
     "llama3.1:8b",
     "gemma4:31b-cloud",
@@ -104,6 +110,8 @@ pub const OLLAMA_CURATED: &[&str] = &[
     "glm-5.3:cloud",
     "glm-5.4:cloud",
     "deepseek-v4.1-flash:cloud",
+    "nemotron-3-super:cloud",
+    "nemotron-3-ultra:cloud",
     "gpt-oss:120b-cloud",
     "gpt-oss:20b-cloud",
     "kimi-k2.7-code:cloud",
@@ -169,7 +177,8 @@ pub fn default_model_settings(provider: &str, model: &str, endpoint: &str) -> Mo
         || m.contains("glm")
         || m.contains("qwen")
         || m.contains("deepseek")
-        || m.contains("minimax");
+        || m.contains("minimax")
+        || m.contains("nemotron");
     ModelSettings {
         think: None,
         temperature: None,
@@ -322,8 +331,17 @@ mod tests {
     fn per_model_settings_merge_and_cloud_base_name() {
         assert_eq!(ollama_cloud_base_name("gemma4:31b-cloud"), "gemma4:31b");
         assert_eq!(ollama_cloud_base_name("glm-5.3-flash:cloud"), "glm-5.3-flash");
+        assert_eq!(ollama_cloud_base_name("nemotron-3-super:cloud"), "nemotron-3-super");
+        assert_eq!(ollama_cloud_base_name("nemotron-3-ultra:cloud"), "nemotron-3-ultra");
         assert!(OLLAMA_CLOUD_MODELS.contains(&"gemma4:31b-cloud"));
+        assert!(OLLAMA_CLOUD_MODELS.contains(&"nemotron-3-super:cloud"));
+        assert!(OLLAMA_CLOUD_MODELS.contains(&"nemotron-3-ultra:cloud"));
         assert!(!OLLAMA_CLOUD_MODELS.contains(&"gemma4:cloud"));
+        assert!(!is_small_model("ollama", "nemotron-3-super:cloud", "http://localhost:11434"));
+        assert!(is_small_model("ollama", "nemotron-3.5-lightning", "http://localhost:11434"));
+        let nemo_eff = default_model_settings("ollama", "nemotron-3-super:cloud", "http://localhost:11434");
+        assert_eq!(nemo_eff.max_output_tokens, Some(16384));
+        assert_eq!(nemo_eff.xml_tool_fallback, Some(true));
 
         let cfg = serde_json::json!({
             "model_settings": {
