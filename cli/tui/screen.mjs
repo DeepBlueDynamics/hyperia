@@ -134,8 +134,21 @@ export function buildConfigRows(s = {}) {
 }
 const safe = str => String(str ?? '').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/gu, '')
 function cells(s) {
+	const str = String(s ?? '')
+	const len = str.length
+	if (len === 0) return []
+	let ascii = true
+	for (let i = 0; i < len; i++) {
+		const code = str.charCodeAt(i)
+		if (code < 0x20 || code >= 0x7f) { ascii = false; break }
+	}
+	if (ascii) {
+		const out = new Array(len)
+		for (let i = 0; i < len; i++) out[i] = str[i]
+		return out
+	}
 	const out = []
-	for (const c of Array.from(safe(s))) {
+	for (const c of Array.from(safe(str))) {
 		if (c === '\uFE0F') {
 			if (out.length) {
 				const lastIdx = out[out.length - 1] === '\x00' ? out.length - 2 : out.length - 1
@@ -144,6 +157,11 @@ function cells(s) {
 					if (out[out.length - 1] !== '\x00') out.push('\x00')
 				}
 			}
+			continue
+		}
+		const code = c.charCodeAt(0)
+		if (code >= 0x20 && code < 0x7f) {
+			out.push(c)
 			continue
 		}
 		if (/\p{Mark}/u.test(c)) continue
@@ -269,6 +287,8 @@ function stars(grid, w, y1, t) {
 	}
 }
 const wrapped = new WeakMap()
+const wrappedMd = new WeakMap()
+const wrappedTool = new WeakMap()
 function messageLines(message, width) {
 	const hit = wrapped.get(message)
 	if (hit && hit.text === message.text && hit.width === width) return hit.lines
@@ -276,14 +296,36 @@ function messageLines(message, width) {
 	wrapped.set(message, {lines, width, text: message.text})
 	return lines
 }
+function markdownLinesCached(message, width) {
+	const text = message.text || ''
+	const hit = wrappedMd.get(message)
+	if (hit && hit.text === text && hit.width === width) return hit.rows
+	const rows = renderMarkdownLines(text, width, C, cells)
+	wrappedMd.set(message, {rows, width, text})
+	return rows
+}
+function toolLinesCached(message, width) {
+	const text = message.text || ''
+	const hit = wrappedTool.get(message)
+	if (hit && hit.text === text && hit.width === width) return hit.lines
+	const lines = words(`${toolEmoji(text)} ${text}`, width)
+	wrappedTool.set(message, {lines, width, text})
+	return lines
+}
 function words(str, width) {
 	const result = []
 	for (let para of safe(str).split('\n')) {
 		let line = '', used = 0
 		for (const part of para.split(/(\s+)/u)) {
+			if (!part) continue
 			const size = cells(part).length
 			if (used && used + size > width) { result.push(line); line = ''; used = 0 }
 			if (!used && !part.trim()) continue
+			if (used + size <= width) {
+				line += part
+				used += size
+				continue
+			}
 			for (const ch of part) {
 				const add = cells(ch).length
 				if (used + add > width) { result.push(line); line = ''; used = 0 }
@@ -1454,8 +1496,9 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			}
 			if (kind === 'thinking') {
 				if (transcript.length) transcript.push(null)
-				const rawText = message.text || (message.streaming ? 'Thinking…' : '')
-				const allLines = messageLines({text: rawText}, textW)
+				const allLines = message.text
+					? messageLines(message, textW)
+					: (message.streaming ? ['Thinking…'] : [''])
 				const expanded = Boolean(message.expanded)
 				const hidden = max(0, allLines.length - 2)
 				const shownLines = expanded || allLines.length <= 2
@@ -1492,14 +1535,14 @@ export function frame(s, columns, rows, t = 0, layoutOnly = false) {
 			})[kind] || ['·', C.low, C.dim]
 			if (transcript.length && kind !== 'tool') transcript.push(null)
 			if (kind === 'assistant') {
-				const mdRows = renderMarkdownLines(message.text || '', textW, C, cells)
+				const mdRows = markdownLinesCached(message, textW)
 				for (const [i, runs] of mdRows.entries()) {
 					transcript.push({tag: i ? '' : tag, fg, runs, content})
 				}
 				continue
 			}
 			const displayLines = kind === 'tool'
-				? words(`${toolEmoji(message.text)} ${message.text}`, textW)
+				? toolLinesCached(message, textW)
 				: messageLines(message, textW)
 			for (const [i, line] of displayLines.entries()) transcript.push({tag: i ? '' : tag, fg, line, content})
 		}
@@ -1771,10 +1814,40 @@ function rgb(c) {
 }
 export function createRenderer() {
 	let previous = []
+	let lastHits = []
+	let lastCols = 0
+	let lastRows = 0
+	let lastMotion = true
 	return {
-		reset() { previous = [] },
+		reset() { previous = []; lastHits = []; lastCols = 0; lastRows = 0 },
+		hitAt(x, y, cols = lastCols, rows = lastRows) {
+			if (!lastHits.length || cols !== lastCols || rows !== lastRows) return null
+			for (let i = lastHits.length - 1; i >= 0; i--) {
+				const b = lastHits[i]
+				if (b.y === y && x >= b.x && x < b.x + b.width) return b.id
+			}
+			return null
+		},
+		hasLayout(cols, rows) {
+			return lastCols === cols && lastRows === rows && previous.length > 0
+		},
+		plainScreen(cols, rows) {
+			if (lastMotion || lastCols !== cols || lastRows !== rows || !previous.length) return null
+			return previous
+				.map(row =>
+					Array.from(row, cell => (cell ? (cell[0] || '') : ' '))
+						.join('')
+						.replace(/\s+$/, '')
+				)
+				.join('\n')
+				.replace(/\n+$/, '')
+		},
 		render(s, cols, rows, t = 0) {
-			const {grid} = frame(s, cols, rows, t)
+			const {grid, hits} = frame(s, cols, rows, t)
+			lastHits = hits
+			lastCols = cols
+			lastRows = rows
+			lastMotion = s.motion !== false
 			const full = previous.length !== grid.length || previous[0]?.length !== grid[0]?.length
 			let out = full ? '\x1b[0m\x1b[2J\x1b[H' : ''
 			for (let j = 0; j < grid.length; j++) {

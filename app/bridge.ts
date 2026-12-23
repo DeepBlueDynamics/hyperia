@@ -96,7 +96,7 @@ let focusedWindowId: number | null = null;
 
 // Agent input queue: per-session deferral when user is active
 const lastUserActivity = new Map<string, number>();
-
+const lastSentUserActivity = new Map<string, number>();
 interface QueuedWrite {
   keys: string;
   seq: number | undefined;
@@ -279,9 +279,9 @@ function sendSessionRegister(uid: string, tracked: TrackedSession) {
       app: {name: 'hyperia-ghost', path: '', cmdline: 'Hyperia Ghost · picker', pid: 0}
     };
     send({type: 'SessionShellState', uid, state: gs.state, lastExit: null, app: gs.app});
-    if (tracked.ghostScreenB64) {
-      send({type: 'SessionData', uid, data: tracked.ghostScreenB64});
-    }
+      if (tracked.ghostScreenB64) {
+        send({type: 'SessionData', uid, data: tracked.ghostScreenB64, mirror: true});
+      }
   }
   if (tracked.layoutTitle) send({type: 'SessionTitle', uid, title: tracked.layoutTitle});
   if (tracked.layoutName) send({type: 'SessionName', uid, name: tracked.layoutName});
@@ -1947,14 +1947,19 @@ export function updateGhostPaneMirror(
       pid: 0
     }
   };
+  const prevGs = tracked.ghostShellState;
+  const shellChanged =
+    !prevGs || prevGs.state !== shellState.state || prevGs.app.cmdline !== shellState.app.cmdline;
   tracked.ghostShellState = shellState;
-  send({
-    type: 'SessionShellState',
-    uid,
-    state: shellState.state,
-    lastExit: null,
-    app: shellState.app
-  });
+  if (shellChanged) {
+    send({
+      type: 'SessionShellState',
+      uid,
+      state: shellState.state,
+      lastExit: null,
+      app: shellState.app
+    });
+  }
   const rows = Number(info.rows) || 0;
   const cols = Number(info.cols) || 0;
   if (rows > 0 && cols > 0 && (tracked.rows !== rows || tracked.cols !== cols)) {
@@ -1963,10 +1968,10 @@ export function updateGhostPaneMirror(
     send({type: 'Resize', uid, rows, cols});
   }
   if (typeof info.screen === 'string') {
-    const frameText = `\x1b[0m\x1b[2J\x1b[H${info.screen.replace(/\r?\n/g, '\r\n')}`;
+    const frameText = `\x1b[?1049h\x1b[0m\x1b[2J\x1b[H${info.screen.replace(/\r?\n/g, '\r\n')}`;
     const b64 = Buffer.from(frameText, 'utf8').toString('base64');
     tracked.ghostScreenB64 = b64;
-    send({type: 'SessionData', uid, data: b64});
+    send({type: 'SessionData', uid, data: b64, mirror: true});
   }
 }
 
@@ -1976,8 +1981,8 @@ export function forceRemoveSession(uid: string) {
     console.log(`[bridge] Force removing session: ${uid}`);
     trackedSessions.delete(uid);
     lastUserActivity.delete(uid);
+    lastSentUserActivity.delete(uid);
     agentQueues.delete(uid);
-    send({type: 'SessionExit', uid});
   }
 }
 
@@ -1989,10 +1994,14 @@ export function getSessionRootTab(uid: string): string {
 
 /** Signal user activity on a session. Defers agent input for AGENT_DEFER_MS. */
 export function notifyUserActivity(uid: string) {
-  lastUserActivity.set(uid, Date.now());
-  send({type: 'UserActivity', uid});
+  const now = Date.now();
+  lastUserActivity.set(uid, now);
+  const prev = lastSentUserActivity.get(uid) || 0;
+  if (now - prev >= 500) {
+    lastSentUserActivity.set(uid, now);
+    send({type: 'UserActivity', uid});
+  }
 }
-
 /** Set an external command handler for custom downstream messages. */
 export function setCommandHandler(handler: CommandHandler) {
   commandHandler = handler;

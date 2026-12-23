@@ -244,6 +244,8 @@ export class PickerTuiHost {
   private lastMirroredMode = '';
   private downPos: {x: number; y: number} | null = null;
   private boundEl: HTMLElement | null = null;
+  private cachedRect: {rect: DOMRect; ts: number} | null = null;
+  private lastHoverKey = '';
   private onDomMouseDown = (e: MouseEvent) => {
     lastActiveGhostHost = this;
     if (e.button !== 0) return;
@@ -257,9 +259,12 @@ export class PickerTuiHost {
       const dy = Math.abs(e.clientY - this.downPos.y);
       if (dx > 4 || dy > 4) return;
     }
+    this.cachedRect = null;
     const cell = this.cellFromClient(e.clientX, e.clientY);
     if (!cell) return;
-    const hit = hitTest(this.app.state, cell.cols, cell.rows, cell.col, cell.row);
+    const hit = this.renderer.hasLayout(cell.cols, cell.rows)
+      ? this.renderer.hitAt(cell.col, cell.row, cell.cols, cell.rows)
+      : hitTest(this.app.state, cell.cols, cell.rows, cell.col, cell.row);
     if (hit) {
       const prevMotion = this.app.state.motion;
       const prevAlign = this.app.state.menuAlign;
@@ -278,8 +283,14 @@ export class PickerTuiHost {
   private onDomMouseMove = (e: MouseEvent) => {
     if (this.disposed || !this.boundEl) return;
     const cell = this.cellFromClient(e.clientX, e.clientY);
-    const hit = cell ? hitTest(this.app.state, cell.cols, cell.rows, cell.col, cell.row) : null;
-    this.boundEl.style.cursor = hit ? 'pointer' : '';
+    const key = cell ? `${cell.col},${cell.row},${cell.cols},${cell.rows}` : '';
+    if (key === this.lastHoverKey) return;
+    this.lastHoverKey = key;
+    const hit = cell ? this.renderer.hitAt(cell.col, cell.row, cell.cols, cell.rows) : null;
+    const want = hit ? 'pointer' : '';
+    if (this.boundEl.style.cursor !== want) {
+      this.boundEl.style.cursor = want;
+    }
   };
   private onDomWheel = (e: WheelEvent) => {
     if (this.disposed || e.deltaY === 0) return;
@@ -305,8 +316,15 @@ export class PickerTuiHost {
   ): {col: number; row: number; cols: number; rows: number} | null {
     const root = this.term.element;
     if (!root) return null;
-    const screen = root.querySelector('.xterm-screen') || root;
-    const rect = screen.getBoundingClientRect();
+    const now = performance.now();
+    let rect: DOMRect;
+    if (this.cachedRect && now - this.cachedRect.ts < 250) {
+      rect = this.cachedRect.rect;
+    } else {
+      const screen = root.querySelector('.xterm-screen') || root;
+      rect = screen.getBoundingClientRect();
+      this.cachedRect = {rect, ts: now};
+    }
     const cols = Math.max(1, this.term.cols || 80);
     const rows = Math.max(1, this.term.rows || 24);
     if (rect.width <= 0 || rect.height <= 0) return null;
@@ -924,6 +942,8 @@ export class PickerTuiHost {
 
   handleResize() {
     if (this.disposed) return;
+    this.cachedRect = null;
+    this.lastHoverKey = '';
     this.renderer.reset();
     this.term.write('\x1b[0m\x1b[2J\x1b[H');
     this.dirty = true;
@@ -964,15 +984,18 @@ export class PickerTuiHost {
     const busy = Boolean(st.busy);
     const provider = String(st.provider || '');
     const model = String(st.model || '');
-    const {grid} = renderFrame({...st, motion: false}, cols, rows, 0);
-    const plain = grid
-      .map((row: any[]) =>
-        Array.from(row, (cell: any) => (cell ? (cell[0] || '') : ' '))
-          .join('')
-          .replace(/\s+$/, '')
-      )
-      .join('\n')
-      .replace(/\n+$/, '');
+    let plain = this.renderer.plainScreen(cols, rows);
+    if (plain === null) {
+      const {grid} = renderFrame({...st, motion: false}, cols, rows, 0);
+      plain = grid
+        .map((row: any[]) =>
+          Array.from(row, (cell: any) => (cell ? (cell[0] || '') : ' '))
+            .join('')
+            .replace(/\s+$/, '')
+        )
+        .join('\n')
+        .replace(/\n+$/, '');
+    }
     const meta = `${mode}|${busy ? 1 : 0}|${provider}|${model}|${cols}x${rows}`;
     const screenChanged = plain !== this.lastMirroredScreen;
     const metaChanged = meta !== this.lastMirroredMeta;
@@ -994,6 +1017,9 @@ export class PickerTuiHost {
 
   private paint() {
     if (this.disposed) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const el = this.term.element;
+    if (el && el.offsetWidth === 0 && el.offsetHeight === 0) return;
     const now = performance.now();
     const isLoading = this.app.state.busy || this.app.state.loadingOptions || Boolean(this.app.state.config?.loading);
     const hasLiveWidgets = Array.isArray(this.app.state.floatingWidgets) && this.app.state.floatingWidgets.length > 0;
@@ -1004,6 +1030,7 @@ export class PickerTuiHost {
     const rows = this.term.rows || 0;
     if (cols < 1 || rows < 1) return;
     this.dirty = false;
+    this.lastHoverKey = '';
     const frame = this.renderer.render(this.app.state, cols, rows, this.elapsed);
     if (frame) this.term.write(frame);
   }

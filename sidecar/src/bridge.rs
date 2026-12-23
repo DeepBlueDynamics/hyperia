@@ -2653,6 +2653,7 @@ impl Bridge {
 
             "SessionData" => {
                 let uid = msg["uid"].as_str().unwrap_or("");
+                let is_mirror = msg["mirror"].as_bool().unwrap_or(false);
                 if let Some(data_b64) = msg["data"].as_str() {
                     if let Ok(bytes) = base64::Engine::decode(
                         &base64::engine::general_purpose::STANDARD,
@@ -2669,9 +2670,11 @@ impl Bridge {
                             self.inner.replaced_incarnations.lock().await.remove(uid);
                         }
                         // Append ANSI-stripped text to the lume per-shell log
-                        // (the searchable store of record beyond the screen ring).
-                        self.inner.lume.append_shell_bytes(uid, &bytes).await;
-                        // Forward raw bytes to any waiting output subscribers
+                        // (skip mirrored Ghost TUI snapshots; Ghost has its own
+                        // structured JSONL journal under ~/.hyperia/ghost/sessions/).
+                        if !is_mirror {
+                            self.inner.lume.append_shell_bytes(uid, &bytes).await;
+                        }
                         let mut subs = self.inner.output_subs.lock().await;
                         if let Some(txs) = subs.get_mut(uid) {
                             txs.retain(|tx| tx.send(bytes.clone()).is_ok());
