@@ -19,9 +19,15 @@ An open source project from [DeepBlue Dynamics](https://github.com/deepbluedynam
 - **Neural Voice & Hertz-on-Pi Radio** — local Kokoro-82M + `loqui-g2p` TTS with a 30,831-key developer phonetic lexicon and one-time radio call signs
 - **Human-in-control by design** — approval prompts, eyes-off widget defaults, host-brokered Ferricula / Steve modes (`off` / `talk_only` / `read_only` / `read_write`), and secret redaction across logs and stores
 
-### Screenshot
+### Screenshots
 
-![Hyperia Screenshot](assets/two.png)
+#### Built-in Ghost Agent (Native ANSI TUI, Markdown, Collapsible Thinking & Multi-Agent Orchestration)
+
+![Hyperia Ghost Agent & Multi-Pane Orchestration](assets/ghost-chat.png)
+
+#### Native Provider Picker & Multi-Pane Workspace
+
+![Hyperia Multi-Pane Workspace & Ghost Provider Picker](assets/two.png)
 
 ---
 
